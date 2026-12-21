@@ -363,13 +363,24 @@ public sealed unsafe class TeddLlmTests
     public void AllVulkanComputeShadersCompileToValidSpirv15()
     {
         var all = VulkanComputeShaders.GetAll();
-        Assert.Equal(32, all.Count);
+        Assert.Equal(40, all.Count);
         var spirvs = VulkanShaderLibrary.CompileAllToSpirv(all);
         Assert.Equal(all.Count, spirvs.Length);
         for (var i = 0; i < spirvs.Length; i++)
         {
             Assert.True(spirvs[i].Length >= 20, $"Shader {all[i].Name} produced empty SPIR-V.");
             var magic = BinaryPrimitives.ReadUInt32LittleEndian(spirvs[i]);
+            Assert.Equal(0x07230203u, magic);
+        }
+
+        var coop = VulkanComputeShaders.GetCooperativeMatrixShaders();
+        Assert.Equal(7, coop.Count);
+        var coopSpirvs = VulkanShaderLibrary.CompileAllToSpirv(coop);
+        Assert.Equal(coop.Count, coopSpirvs.Length);
+        for (var i = 0; i < coopSpirvs.Length; i++)
+        {
+            Assert.True(coopSpirvs[i].Length >= 20, $"Shader {coop[i].Name} produced empty SPIR-V.");
+            var magic = BinaryPrimitives.ReadUInt32LittleEndian(coopSpirvs[i]);
             Assert.Equal(0x07230203u, magic);
         }
     }

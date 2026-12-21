@@ -11,8 +11,9 @@ internal sealed unsafe class CpuWorkerPool
 {
     public static readonly CpuWorkerPool Shared = new();
 
-    // ~2 ms of hardware PAUSE on Zen 3 before workers sleep on Monitor.Wait (stays hot across consecutive layers/tokens).
-    private const int HotSpinIterations = 120_000;
+    // Short ~25 us PAUSE spin keeps consecutive layer barriers hot on idle machines without convoy collapse under oversubscription (PAR-04).
+    private const int HotSpinIterations = 2_000;
+    private const int YieldIterations = 64;
     private const int WorkerDoneStrideLongs = 8; // 64 bytes per worker -> zero false sharing!
 
     // Cache-line isolated hot read-mostly dispatch state (workers read on every dispatch).
@@ -102,19 +103,27 @@ internal sealed unsafe class CpuWorkerPool
     private static void YieldCold() => Thread.Yield();
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SleepZeroCold() => Thread.Sleep(0);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void WaitForWorkerSlow(long* doneSlot, long targetGen)
     {
         var spins = 0;
         while (Volatile.Read(ref *doneSlot) != targetGen)
         {
-            if (spins < 100_000)
+            if (spins < 1_500)
             {
                 if (X86Base.IsSupported) X86Base.Pause();
                 spins++;
             }
-            else
+            else if (spins < 1_564)
             {
                 YieldCold();
+                spins++;
+            }
+            else
+            {
+                SleepZeroCold();
             }
         }
     }
@@ -272,6 +281,11 @@ internal sealed unsafe class CpuWorkerPool
                     if (spins < HotSpinIterations)
                     {
                         if (X86Base.IsSupported) X86Base.Pause();
+                        spins++;
+                    }
+                    else if (spins < HotSpinIterations + YieldIterations)
+                    {
+                        YieldCold();
                         spins++;
                     }
                     else

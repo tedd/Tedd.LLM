@@ -44,22 +44,29 @@ public sealed unsafe class VulkanShaderLibrary : IDisposable
             {
                 Shaderc shaderc = null;
                 Compiler* compiler = null;
-                CompileOptions* options = null;
+                CompileOptions* options15 = null;
+                CompileOptions* options16 = null;
                 try
                 {
                     shaderc = Shaderc.GetApi();
                     compiler = shaderc.CompilerInitialize();
-                    options = shaderc.CompileOptionsInitialize();
-                    shaderc.CompileOptionsSetTargetEnv(options, TargetEnv.Vulkan, (uint)EnvVersion.Vulkan12);
-                    shaderc.CompileOptionsSetTargetSpirv(options, SpirvVersion.Shaderc15);
-                    shaderc.CompileOptionsSetOptimizationLevel(options, OptimizationLevel.Performance);
+                    options15 = shaderc.CompileOptionsInitialize();
+                    shaderc.CompileOptionsSetTargetEnv(options15, TargetEnv.Vulkan, (uint)EnvVersion.Vulkan12);
+                    shaderc.CompileOptionsSetTargetSpirv(options15, SpirvVersion.Shaderc15);
+                    shaderc.CompileOptionsSetOptimizationLevel(options15, OptimizationLevel.Performance);
+
+                    options16 = shaderc.CompileOptionsInitialize();
+                    shaderc.CompileOptionsSetTargetEnv(options16, TargetEnv.Vulkan, (uint)EnvVersion.Vulkan13);
+                    shaderc.CompileOptionsSetTargetSpirv(options16, SpirvVersion.Shaderc16);
+                    shaderc.CompileOptionsSetOptimizationLevel(options16, OptimizationLevel.Performance);
 
                     while (true)
                     {
                         var idx = Interlocked.Increment(ref nextIdx);
                         if (idx >= shaders.Count) break;
                         var (name, src) = shaders[idx];
-                        compiled[idx] = CompileOne(shaderc, compiler, options, name, src);
+                        var opts = src.Contains("GL_KHR_cooperative_matrix", StringComparison.Ordinal) ? options16 : options15;
+                        compiled[idx] = CompileOne(shaderc, compiler, opts, name, src);
                     }
                 }
                 catch (Exception ex)
@@ -68,7 +75,8 @@ public sealed unsafe class VulkanShaderLibrary : IDisposable
                 }
                 finally
                 {
-                    if (options != null) shaderc?.CompileOptionsRelease(options);
+                    if (options16 != null) shaderc?.CompileOptionsRelease(options16);
+                    if (options15 != null) shaderc?.CompileOptionsRelease(options15);
                     if (compiler != null) shaderc?.CompilerRelease(compiler);
                 }
             }, maxStackSize: 8 * 1024 * 1024)

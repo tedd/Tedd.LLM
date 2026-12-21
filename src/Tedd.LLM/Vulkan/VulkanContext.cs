@@ -64,10 +64,13 @@ public sealed unsafe class VulkanContext : IDisposable
     public uint ComputeQueueFamily { get; }
     public CommandPool CommandPool { get; }
     public CommandBuffer CommandBuffer { get; }
+    public CommandBuffer DecodeCommandBuffer { get; }
+    public CommandBuffer PrefillCommandBuffer { get; }
     public Fence Fence { get; }
     public string DeviceName { get; }
     public ulong DeviceLocalMemoryBytes { get; }
     public uint SubgroupSize { get; }
+    public bool SupportsCooperativeMatrix { get; }
     public VulkanBuffer Staging { get; }
 
     private readonly PhysicalDeviceMemoryProperties _memProps;
@@ -82,10 +85,13 @@ public sealed unsafe class VulkanContext : IDisposable
         uint computeQueueFamily,
         CommandPool commandPool,
         CommandBuffer commandBuffer,
+        CommandBuffer decodeCommandBuffer,
+        CommandBuffer prefillCommandBuffer,
         Fence fence,
         string deviceName,
         ulong deviceLocalMemoryBytes,
         uint subgroupSize,
+        bool supportsCooperativeMatrix,
         PhysicalDeviceMemoryProperties memProps)
     {
         Vk = vk;
@@ -96,10 +102,13 @@ public sealed unsafe class VulkanContext : IDisposable
         ComputeQueueFamily = computeQueueFamily;
         CommandPool = commandPool;
         CommandBuffer = commandBuffer;
+        DecodeCommandBuffer = decodeCommandBuffer;
+        PrefillCommandBuffer = prefillCommandBuffer;
         Fence = fence;
         DeviceName = deviceName;
         DeviceLocalMemoryBytes = deviceLocalMemoryBytes;
         SubgroupSize = subgroupSize;
+        SupportsCooperativeMatrix = supportsCooperativeMatrix;
         _memProps = memProps;
         Staging = AllocateBuffer(StagingSizeBytes, deviceLocal: false, mapHost: true);
     }
@@ -118,6 +127,11 @@ public sealed unsafe class VulkanContext : IDisposable
             vk = Vk.GetApi();
             var appName = Encoding.UTF8.GetBytes("Tedd.LLM\0");
             var engName = Encoding.UTF8.GetBytes("Tedd.LLM\0");
+            uint instApiVer = Vk.Version12;
+            uint loaderVer = 0;
+            if (vk.EnumerateInstanceVersion(&loaderVer) == Result.Success && loaderVer >= Vk.Version13)
+                instApiVer = Vk.Version13;
+
             fixed (byte* pApp = appName)
             fixed (byte* pEng = engName)
             {
@@ -128,7 +142,7 @@ public sealed unsafe class VulkanContext : IDisposable
                     ApplicationVersion = new Version32(1, 0, 0),
                     PEngineName = pEng,
                     EngineVersion = new Version32(1, 0, 0),
-                    ApiVersion = Vk.Version12
+                    ApiVersion = instApiVer
                 };
                 var instInfo = new InstanceCreateInfo
                 {
@@ -152,6 +166,7 @@ public sealed unsafe class VulkanContext : IDisposable
             string chosenName = null;
             ulong chosenVram = 0;
             uint chosenSubgroup = 32;
+            var chosenCoopMat = false;
             var bestScore = -1;
 
             foreach (var pd in devices)
@@ -161,7 +176,28 @@ public sealed unsafe class VulkanContext : IDisposable
                 vk.GetPhysicalDeviceProperties2(pd, &props2);
                 if (props2.Properties.ApiVersion < Vk.Version12) continue;
 
-                var feat11 = new PhysicalDeviceVulkan11Features { SType = StructureType.PhysicalDeviceVulkan11Features };
+                // Check whether VK_KHR_cooperative_matrix is advertised before chaining its features struct.
+                var hasCoopExt = false;
+                uint extCount = 0;
+                if (vk.EnumerateDeviceExtensionProperties(pd, (byte*)null, &extCount, null) == Result.Success && extCount > 0)
+                {
+                    var exts = new ExtensionProperties[extCount];
+                    fixed (ExtensionProperties* pExts = exts)
+                    {
+                        vk.EnumerateDeviceExtensionProperties(pd, (byte*)null, &extCount, pExts);
+                        for (var ei = 0; ei < exts.Length; ei++)
+                        {
+                            if (string.Equals(Marshal.PtrToStringUTF8((nint)pExts[ei].ExtensionName), "VK_KHR_cooperative_matrix", StringComparison.Ordinal))
+                            {
+                                hasCoopExt = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                var coopFeat = new PhysicalDeviceCooperativeMatrixFeaturesKHR { SType = StructureType.PhysicalDeviceCooperativeMatrixFeaturesKhr };
+                var feat11 = new PhysicalDeviceVulkan11Features { SType = StructureType.PhysicalDeviceVulkan11Features, PNext = hasCoopExt ? &coopFeat : null };
                 var feat12 = new PhysicalDeviceVulkan12Features { SType = StructureType.PhysicalDeviceVulkan12Features, PNext = &feat11 };
                 var feat2 = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &feat12 };
                 vk.GetPhysicalDeviceFeatures2(pd, &feat2);
@@ -173,6 +209,15 @@ public sealed unsafe class VulkanContext : IDisposable
                 if ((subgroupProps.SupportedOperations & SubgroupFeatureFlags.ArithmeticBit) == 0
                     || (subgroupProps.SupportedStages & ShaderStageFlags.ComputeBit) == 0)
                     continue;
+
+                var supportsCoop16 = hasCoopExt
+                    && instApiVer >= Vk.Version13
+                    && props2.Properties.ApiVersion >= Vk.Version13
+                    && coopFeat.CooperativeMatrix
+                    && feat12.ShaderFloat16
+                    && feat12.VulkanMemoryModel
+                    && feat12.VulkanMemoryModelDeviceScope
+                    && SupportsCoopMatrix16x16x16F16F32(vk, instance, pd);
 
                 uint qCount = 0;
                 vk.GetPhysicalDeviceQueueFamilyProperties(pd, &qCount, null);
@@ -208,6 +253,7 @@ public sealed unsafe class VulkanContext : IDisposable
                     chosenName = Marshal.PtrToStringUTF8((nint)props2.Properties.DeviceName) ?? "Vulkan GPU";
                     chosenVram = vram;
                     chosenSubgroup = subgroupProps.SubgroupSize;
+                    chosenCoopMat = supportsCoop16;
                 }
             }
 
@@ -226,9 +272,15 @@ public sealed unsafe class VulkanContext : IDisposable
                 QueueCount = 1,
                 PQueuePriorities = &priority
             };
+            var enableCoop = new PhysicalDeviceCooperativeMatrixFeaturesKHR
+            {
+                SType = StructureType.PhysicalDeviceCooperativeMatrixFeaturesKhr,
+                CooperativeMatrix = chosenCoopMat
+            };
             var enable11 = new PhysicalDeviceVulkan11Features
             {
                 SType = StructureType.PhysicalDeviceVulkan11Features,
+                PNext = chosenCoopMat ? &enableCoop : null,
                 StorageBuffer16BitAccess = true
             };
             var enable12 = new PhysicalDeviceVulkan12Features
@@ -237,19 +289,29 @@ public sealed unsafe class VulkanContext : IDisposable
                 PNext = &enable11,
                 BufferDeviceAddress = true,
                 ShaderInt8 = true,
-                StorageBuffer8BitAccess = true
+                StorageBuffer8BitAccess = true,
+                ShaderFloat16 = chosenCoopMat,
+                VulkanMemoryModel = chosenCoopMat,
+                VulkanMemoryModelDeviceScope = chosenCoopMat
             };
             var coreFeat = new PhysicalDeviceFeatures { ShaderInt64 = true };
-            var devInfo = new DeviceCreateInfo
+            var coopExtBytes = Encoding.UTF8.GetBytes("VK_KHR_cooperative_matrix\0");
+            Result devRes;
+            fixed (byte* pCoopExt = coopExtBytes)
             {
-                SType = StructureType.DeviceCreateInfo,
-                PNext = &enable12,
-                QueueCreateInfoCount = 1,
-                PQueueCreateInfos = &queueInfo,
-                PEnabledFeatures = &coreFeat
-            };
-
-            var devRes = vk.CreateDevice(chosen, &devInfo, null, &device);
+                byte* ppCoopExt = pCoopExt;
+                var devInfo = new DeviceCreateInfo
+                {
+                    SType = StructureType.DeviceCreateInfo,
+                    PNext = &enable12,
+                    QueueCreateInfoCount = 1,
+                    PQueueCreateInfos = &queueInfo,
+                    EnabledExtensionCount = chosenCoopMat ? 1u : 0u,
+                    PpEnabledExtensionNames = chosenCoopMat ? &ppCoopExt : null,
+                    PEnabledFeatures = &coreFeat
+                };
+                devRes = vk.CreateDevice(chosen, &devInfo, null, &device);
+            }
             if (devRes != Result.Success)
             {
                 diagnostic = $"vkCreateDevice failed: {devRes}";
@@ -272,16 +334,16 @@ public sealed unsafe class VulkanContext : IDisposable
                 SType = StructureType.CommandBufferAllocateInfo,
                 CommandPool = pool,
                 Level = CommandBufferLevel.Primary,
-                CommandBufferCount = 1
+                CommandBufferCount = 3
             };
-            CommandBuffer cmd = default;
-            Check(vk.AllocateCommandBuffers(device, &allocInfo, &cmd), "vkAllocateCommandBuffers");
+            var cmds = stackalloc CommandBuffer[3];
+            Check(vk.AllocateCommandBuffers(device, &allocInfo, cmds), "vkAllocateCommandBuffers");
 
             var fenceInfo = new FenceCreateInfo { SType = StructureType.FenceCreateInfo };
             Check(vk.CreateFence(device, &fenceInfo, null, &fence), "vkCreateFence");
 
             vk.GetPhysicalDeviceMemoryProperties(chosen, out var memProps);
-            return new VulkanContext(vk, instance, chosen, device, queue, chosenQueueFamily, pool, cmd, fence, chosenName, chosenVram, chosenSubgroup, memProps);
+            return new VulkanContext(vk, instance, chosen, device, queue, chosenQueueFamily, pool, cmds[0], cmds[1], cmds[2], fence, chosenName, chosenVram, chosenSubgroup, chosenCoopMat, memProps);
         }
         catch (Exception ex)
         {
@@ -399,18 +461,44 @@ public sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    public void BeginCommandBuffer()
+    public void BeginCommandBuffer() => BeginCommandBuffer(CommandBuffer, oneTime: true);
+
+    public void BeginCommandBuffer(CommandBuffer cmd, bool oneTime = true)
     {
-        Check(Vk.ResetCommandBuffer(CommandBuffer, 0), "vkResetCommandBuffer");
+        Check(Vk.ResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
         var beginInfo = new CommandBufferBeginInfo
         {
             SType = StructureType.CommandBufferBeginInfo,
-            Flags = CommandBufferUsageFlags.OneTimeSubmitBit
+            Flags = oneTime ? CommandBufferUsageFlags.OneTimeSubmitBit : 0
         };
-        Check(Vk.BeginCommandBuffer(CommandBuffer, &beginInfo), "vkBeginCommandBuffer");
+        Check(Vk.BeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer");
     }
 
-    public void ComputeBarrier()
+    public void EndCommandBuffer(CommandBuffer cmd) =>
+        Check(Vk.EndCommandBuffer(cmd), "vkEndCommandBuffer");
+
+    /// <summary>Compute-to-compute memory barrier (no TransferBit overhead between consecutive compute dispatches).</summary>
+    public void ComputeBarrier() => ComputeBarrier(CommandBuffer);
+
+    public void ComputeBarrier(CommandBuffer cmd)
+    {
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.ShaderWriteBit,
+            DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit
+        };
+        Vk.CmdPipelineBarrier(
+            cmd,
+            PipelineStageFlags.ComputeShaderBit,
+            PipelineStageFlags.ComputeShaderBit,
+            0, 1, &barrier, 0, null, 0, null);
+    }
+
+    /// <summary>Compute/Transfer memory barrier used strictly around CmdCopyBuffer upload/download operations.</summary>
+    public void TransferBarrier() => TransferBarrier(CommandBuffer);
+
+    public void TransferBarrier(CommandBuffer cmd)
     {
         var barrier = new MemoryBarrier
         {
@@ -419,7 +507,7 @@ public sealed unsafe class VulkanContext : IDisposable
             DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit | AccessFlags.TransferReadBit
         };
         Vk.CmdPipelineBarrier(
-            CommandBuffer,
+            cmd,
             PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit,
             PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit,
             0, 1, &barrier, 0, null, 0, null);
@@ -427,10 +515,14 @@ public sealed unsafe class VulkanContext : IDisposable
 
     public void EndSubmitAndWait()
     {
-        Check(Vk.EndCommandBuffer(CommandBuffer), "vkEndCommandBuffer");
+        EndCommandBuffer(CommandBuffer);
+        SubmitAndWait(CommandBuffer);
+    }
+
+    public void SubmitAndWait(CommandBuffer cmd)
+    {
         var fence = Fence;
         Check(Vk.ResetFences(Device, 1, &fence), "vkResetFences");
-        var cmd = CommandBuffer;
         var submit = new SubmitInfo
         {
             SType = StructureType.SubmitInfo,
@@ -438,7 +530,49 @@ public sealed unsafe class VulkanContext : IDisposable
             PCommandBuffers = &cmd
         };
         Check(Vk.QueueSubmit(ComputeQueue, 1, &submit, fence), "vkQueueSubmit");
+        // Why: bounded fence-status polling avoids Windows WDDM kernel-event wakeup latency (~100-200 us) on sub-2 ms decode tokens
+        // while still yielding cleanly to blocking vkWaitForFences on longer prefill submissions.
+        for (var spin = 0; spin < 2000; spin++)
+        {
+            var st = Vk.GetFenceStatus(Device, fence);
+            if (st == Result.Success) return;
+            if (st != Result.NotReady) Check(st, "vkGetFenceStatus");
+            Thread.SpinWait(16);
+        }
         Check(Vk.WaitForFences(Device, 1, &fence, true, ulong.MaxValue), "vkWaitForFences");
+    }
+
+    private static bool SupportsCoopMatrix16x16x16F16F32(Vk vk, Instance instance, PhysicalDevice pd)
+    {
+        var fnBytes = Encoding.UTF8.GetBytes("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR\0");
+        fixed (byte* pFn = fnBytes)
+        {
+            var proc = vk.GetInstanceProcAddr(instance, pFn);
+            var procPtr = *(void**)&proc;
+            if (procPtr == null) return false;
+            var getProps = (delegate* unmanaged[Stdcall]<PhysicalDevice, uint*, CooperativeMatrixPropertiesKHR*, Result>)procPtr;
+            uint count = 0;
+            if (getProps(pd, &count, null) != Result.Success || count == 0) return false;
+            var list = new CooperativeMatrixPropertiesKHR[count];
+            for (var i = 0; i < list.Length; i++)
+                list[i].SType = StructureType.CooperativeMatrixPropertiesKhr;
+            fixed (CooperativeMatrixPropertiesKHR* pList = list)
+            {
+                if (getProps(pd, &count, pList) != Result.Success) return false;
+            }
+            for (var i = 0; i < list.Length; i++)
+            {
+                var p = list[i];
+                if (p.MSize == 16u && p.NSize == 16u && p.KSize == 16u
+                    && p.AType == ComponentTypeKHR.Float16Khr
+                    && p.BType == ComponentTypeKHR.Float16Khr
+                    && p.CType == ComponentTypeKHR.Float32Khr
+                    && p.ResultType == ComponentTypeKHR.Float32Khr
+                    && p.Scope == ScopeKHR.SubgroupKhr)
+                    return true;
+            }
+            return false;
+        }
     }
 
     private int FindMemoryType(uint typeBits, MemoryPropertyFlags required)
