@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7faf9">
+  <meta name="description" content="Pure-C# .NET native CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute) GGUF LLM inference engine with zero llama.cpp or LLamaSharp native C++ binaries.">
+  <meta property="og:title" content="Tedd.LLM — pure-C# GGUF LLM inference for .NET">
+  <meta property="og:description" content="Standalone .NET GGUF inference library with AVX2/FMA CPU kernels, 21 Vulkan 1.2 SPIR-V compute shaders, BPE/SPM tokenizers, GBNF grammar sampling, and prefix fork/rewind.">
+  <meta property="og:type" content="website">
+  <title>Tedd.LLM — pure-C# GGUF LLM inference for .NET</title>
+  <link rel="icon" href="assets/llm-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="https://tedd.no/shared/project.css">
+  <script src="https://tedd.no/shared/project.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <a class="brand" href="#top" aria-label="Tedd.LLM home">
+      <img src="assets/llm-icon.svg" width="34" height="34" alt="">
+      <span>TEDD<span class="brand-slash">/</span>LLM</span>
+    </a>
+    <nav aria-label="Primary navigation">
+      <a href="#architectures">Architectures</a>
+      <a href="#backends">Backends</a>
+      <a href="#serving">Serving</a>
+      <a href="#examples">Examples</a>
+      <a href="#quantization">Quantization</a>
+      <a class="nav-cta" href="https://github.com/tedd/Tedd.LLM">Source ↗</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="hero-grid" aria-hidden="true"></div>
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> Pure-C# GGUF inference · .NET 8 / 10 / 11</p>
+        <h1>Native .NET LLM inference.<br><em>Zero llama.cpp binaries.</em></h1>
+        <p class="lede">Load and run quantized GGUF v2/v3 Large Language Models directly inside .NET on CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute via Silk.NET)—with built-in BPE/SPM tokenizers, 3-tier GBNF grammar sampling, prefix fork/rewind, and lockstep batching.</p>
+        <div class="hero-badges">
+          <a href="https://www.nuget.org/packages/Tedd.LLM"><img src="https://img.shields.io/nuget/v/Tedd.LLM?logo=nuget&amp;label=NuGet" alt="NuGet package version" height="20"></a>
+          <a href="https://github.com/tedd/Tedd.LLM/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-087f78" alt="Apache 2.0 License" height="20"></a>
+        </div>
+        <div class="hero-actions">
+          <a class="button primary" href="#examples">Quick start ↓</a>
+          <a class="button secondary" href="#architectures">Supported models ↓</a>
+        </div>
+        <ul class="hero-checks">
+          <li>.NET 8 · .NET 10 · .NET 11</li>
+          <li>Zero llama.cpp / LLamaSharp binaries</li>
+          <li>Apache-2.0</li>
+        </ul>
+      </div>
+
+      <figure class="index-figure">
+        <div class="window-bar" aria-hidden="true">
+          <span></span><span></span><span></span>
+          <b data-pipeline-bar>Vulkan 1.2 · Full GPU Offload</b>
+          <i>C# + GLSL</i>
+        </div>
+        <div class="diagram-panel">
+          <div class="diagram-heading">
+            <span>EXECUTION PIPELINE</span>
+            <div class="backend-toggle" role="group" aria-label="Inspect execution backend">
+              <button type="button" data-backend-mode="vulkan" aria-pressed="true">Vulkan 1.2 GPU</button>
+              <button type="button" data-backend-mode="cpu" aria-pressed="false">AVX2 / FMA CPU</button>
+            </div>
+          </div>
+          <div class="pipeline-stages">
+            <div class="pipeline-stage">
+              <span class="stage-num">01</span>
+              <div class="stage-copy">
+                <strong>Memory-mapped GGUF v2/v3 loader</strong>
+                <small>Zero-copy tensor views, metadata &amp; architecture geometry via <code>GgufFile</code></small>
+              </div>
+              <span class="stage-tag">mmap</span>
+            </div>
+            <div class="pipeline-stage">
+              <span class="stage-num">02</span>
+              <div class="stage-copy">
+                <strong>GPT-2 BPE &amp; Gemma 4 SPM tokenizer</strong>
+                <small>Architecture-exact pre-tokenizers, special-token trie, zero-alloc <code>TokenToSpan</code></small>
+              </div>
+              <span class="stage-tag">UTF-8 Span</span>
+            </div>
+            <div class="pipeline-stage is-active">
+              <span class="stage-num">03</span>
+              <div class="stage-copy">
+                <strong data-compute-title>Vulkan 1.2 SPIR-V 1.5 compute</strong>
+                <small data-compute-detail>21 GLSL shaders · 128 B BDA push constants · subgroup MatMul · single-submit fusion</small>
+              </div>
+              <span class="stage-tag" data-compute-tag>VRAM · Silk.NET</span>
+            </div>
+            <div class="pipeline-stage is-active">
+              <span class="stage-num">04</span>
+              <div class="stage-copy">
+                <strong data-cache-title>GPU sequence slots + FP16 checkpoints</strong>
+                <small data-cache-detail>VRAM KV/conv/SSM slots · device-side copy/rewind · RAM checkpoint serialization</small>
+              </div>
+              <span class="stage-tag" data-cache-tag>GPU Slots</span>
+            </div>
+            <div class="pipeline-stage">
+              <span class="stage-num">05</span>
+              <div class="stage-copy">
+                <strong>3-tier AVX2 GBNF grammar sampler</strong>
+                <small>Tier 1 AVX2 argmax → Tier 2 SIMD top-64 → Tier 3 zero-alloc full-vocab scan</small>
+              </div>
+              <span class="stage-tag">GBNF IR</span>
+            </div>
+          </div>
+          <div class="diagram-result">
+            <span>PLACEMENT</span>
+            <code data-pipeline-placement>Vulkan (GPU); GPU layers N/N · automatic CPU fallback</code>
+          </div>
+        </div>
+        <figcaption>All math, KV/recurrent caching, tokenization, GBNF acceptance, and SPIR-V compute shaders are owned directly in managed C# and GLSL.</figcaption>
+      </figure>
+    </section>
+
+    <section class="fact-strip" aria-label="Library characteristics">
+      <p><strong>Pure C# + GLSL</strong><span>Zero <code>llama.cpp</code> or <code>LLamaSharp</code> native C++ inference binaries</span></p>
+      <p><strong>6 architectures</strong><span>Llama, Qwen2, Qwen3, Qwen3.5 DeltaNet, LFM2 ShortConv, Gemma 4</span></p>
+      <p><strong>13 weight formats</strong><span><code>Q4_0</code>–<code>Q8_0</code>, <code>Q2_K</code>–<code>Q6_K</code>, <code>BF16</code>, <code>F16</code>, and <code>F32</code> kernels</span></p>
+      <p><strong>21 SPIR-V shaders</strong><span>Vulkan 1.2 BDA push constants with subgroup-cooperative MatMul</span></p>
+    </section>
+
+    <section class="section-shell algorithms-section" id="architectures">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">Model architectures</p>
+          <h2>Six modern families.<br>One unified engine.</h2>
+        </div>
+        <p><code>LlmHyperParams.FromGguf</code> parses and validates per-layer attention, recurrent state, sliding-window, KV-sharing, and RoPE geometry directly from GGUF metadata.</p>
+      </div>
+      <div class="algorithm-grid">
+        <article>
+          <span class="step">01 / llama</span>
+          <h3>Llama &amp; SmolLM2</h3>
+          <p>Standard GQA/MHA transformer blocks with normal RoPE, RMSNorm, and SwiGLU feed-forward layers. Supports Llama 3 and SmolLM pre-tokenizer rules.</p>
+        </article>
+        <article>
+          <span class="step">02 / qwen2</span>
+          <h3>Qwen2 &amp; Qwen2.5</h3>
+          <p>NeoX-style RoPE with Q/K/V attention biases, GQA, and architecture-exact Qwen2 regex pre-tokenization.</p>
+        </article>
+        <article>
+          <span class="step">03 / qwen3</span>
+          <h3>Qwen3</h3>
+          <p>Per-head Q/K RMSNorm (<code>attn_q_norm</code> / <code>attn_k_norm</code>), NeoX RoPE, and full CPU and Vulkan 1.2 parity.</p>
+        </article>
+        <article>
+          <span class="step">04 / qwen35</span>
+          <h3>Qwen3.5 Hybrid</h3>
+          <p>Hybrid Gated DeltaNet recurrent layers with Conv1D + SSM state, QG attention, partial NeoX RoPE, and dedicated Qwen3.5 pre-tokenizer.</p>
+        </article>
+        <article>
+          <span class="step">05 / lfm2</span>
+          <h3>LFM2 ShortConv</h3>
+          <p>Hybrid architecture combining ShortConv recurrent layers (<code>ShortConvLCache</code>) with per-layer variable KV head counts.</p>
+        </article>
+        <article>
+          <span class="step">06 / gemma4</span>
+          <h3>Gemma 4</h3>
+          <p>Sliding-Window Attention (SWA), shared KV layers, dual/proportional RoPE, Per-Layer Embeddings (PLE), SPM-BPE tokenizer, and final logit softcapping.</p>
+        </article>
+      </div>
+      <p class="algorithm-note">All six architectures run on both the multi-threaded AVX2/FMA CPU backend and the full-offload Vulkan 1.2 compute backend with shared <code>LlmEngine</code> APIs.</p>
+    </section>
+
+    <section class="section-shell model-section" id="backends">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">Architecture &amp; backends</p>
+          <h2>CPU SIMD &amp; Vulkan 1.2<br>owned in managed code.</h2>
+        </div>
+        <p>Every subsystem—from memory-mapped GGUF reading to SPIR-V shader compilation and grammar-constrained sampling—lives inside one clean .NET assembly.</p>
+      </div>
+      <div class="api-detail-grid">
+        <article class="api-detail">
+          <span class="step">01 / Loader &amp; Tokenizer</span>
+          <h3>Zero-copy GGUF &amp; UTF-8 spans</h3>
+          <p><code>GgufFile</code> memory-maps GGUF v2/v3 weights without duplicating tensors on CPU. <code>LlmTokenizer</code> handles GPT-2 BPE and Gemma 4 SPM-BPE with special-token tries and zero-allocation <code>TokenToSpan</code> decoding.</p>
+        </article>
+        <article class="api-detail">
+          <span class="step">02 / CPU SIMD Backend</span>
+          <h3>AVX2 / FMA quantized kernels</h3>
+          <p><code>CpuTensorOps</code> and <code>GgmlQuant</code> execute quantized vector-dot products, RMSNorm, RoPE, ShortConv, and Gated DeltaNet across configurable <code>decodeThreads</code> and <code>batchThreads</code> with reusable scratch buffers.</p>
+        </article>
+        <article class="api-detail">
+          <span class="step">03 / Vulkan 1.2 Compute</span>
+          <h3>21 runtime-compiled SPIR-V shaders</h3>
+          <p><code>VulkanComputeBackend</code> compiles 21 GLSL 450 kernels to SPIR-V 1.5 in parallel via <code>Silk.NET.Shaderc</code>, using 128-byte Buffer Device Address push constants (no per-tensor descriptor sets), subgroup MatMul, and single-submit command buffers.</p>
+        </article>
+        <article class="api-detail">
+          <span class="step">04 / Grammar Sampling</span>
+          <h3>3-tier AVX2 GBNF sampler</h3>
+          <p><code>GbnfGrammar</code> compiles llama.cpp-compatible GBNF rules into an immutable IR. <code>GreedyGrammarSampler</code> tests AVX2 <code>SimdArgMax</code> first (~95%+ hit rate), falls back to SIMD Top-64, then a zero-alloc full-vocab scan.</p>
+        </article>
+      </div>
+      <p class="model-note"><strong>Automatic CPU fallback:</strong> <code>VulkanComputeBackend.TryCreate</code> probes Vulkan 1.2 + Buffer Device Address support and VRAM headroom, returning <code>null</code> with a diagnostic message so <code>LlmEngine</code> seamlessly falls back to CPU execution.</p>
+    </section>
+
+    <section class="section-shell serving-section" id="serving">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">Production serving</p>
+          <h2>Prefix reuse, checkpoints,<br>and lockstep batching.</h2>
+        </div>
+        <p>Built for real application workloads that share system prompts, branch conversations, persist warm prefixes, or decode multiple sequences concurrently.</p>
+      </div>
+      <div class="serving-grid">
+        <article class="serving-card">
+          <span class="step">01 / Prefix branching</span>
+          <h3><code>ForkSequence</code> &amp; <code>RewindSequence</code></h3>
+          <p>Prefill a shared system prompt once, then fork independent <code>LlmSequenceState</code> branches on either GPU VRAM or host RAM. Standard KV-cache models rewind back to any prefix length in O(1).</p>
+        </article>
+        <article class="serving-card">
+          <span class="step">02 / Warm prefix snapshots</span>
+          <h3>FP16 KV &amp; recurrent checkpoints</h3>
+          <p><code>SerializeCheckpoint</code> compacts active KV caches (FP16) and recurrent conv/SSM states into a portable <code>byte[]</code> snapshot, and <code>DeserializeCheckpoint</code> restores directly into a CPU or GPU slot.</p>
+        </article>
+        <article class="serving-card">
+          <span class="step">03 / Multi-sequence throughput</span>
+          <h3><code>ForwardBatchSingleToken</code></h3>
+          <p>Advance multiple active sequences in lockstep with a single batched forward pass, amortizing weight bandwidth across concurrent slots on both CPU and Vulkan 1.2.</p>
+        </article>
+        <article class="serving-card">
+          <span class="step">04 / Structured output</span>
+          <h3>Cloneable GBNF grammar states</h3>
+          <p>Compile a JSON or custom GBNF grammar once with <code>GbnfGrammar.Parse</code>, then call <code>sampler.Clone()</code> per concurrent batch slot and <code>sampler.Reset()</code> between turns with zero reparsing.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section-shell examples-section" id="examples">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">Quick start</p>
+          <h2>Load. Offload.<br>Generate.</h2>
+        </div>
+        <p>Add the NuGet package and point <code>LlmWeights.Load</code> at any supported GGUF v2/v3 model. The library targets <code>net8.0</code>, <code>net10.0</code>, and <code>net11.0</code>.</p>
+      </div>
+
+      <div class="install-command">
+        <code id="install">dotnet add package Tedd.LLM</code>
+        <button type="button" data-copy-target="install">Copy</button>
+      </div>
+
+      <div class="example-grid">
+        <div class="code-window">
+          <div class="window-bar">
+            <span></span><span></span><span></span>
+            <b>Load GGUF with Vulkan GPU + CPU fallback</b>
+            <button type="button" data-copy-target="example-quickstart">Copy</button>
+          </div>
+          <pre><code id="example-quickstart">using Tedd.LLM.Model;
+using Tedd.LLM.Vulkan;
+
+using var weights = LlmWeights.Load("model.gguf");
+using var gpu = VulkanComputeBackend.TryCreate(
+    weights, requestedGpuLayers: -1, out var gpuDiagnostic);
+
+using var engine = new LlmEngine(
+    weights,
+    maxContextTokens: 4096,
+    decodeThreads: 8,
+    batchThreads: 8,
+    gpuBackend: gpu);
+
+using var seq = engine.CreateSequence();
+var tokens = weights.Tokenizer.Tokenize(
+    "Hello, world!", addBos: true, parseSpecial: true);
+
+var logits = new float[weights.Params.VocabSize];
+engine.ForwardTokens(seq, tokens, logits, computeLogits: true);</code></pre>
+        </div>
+
+        <div class="code-window">
+          <div class="window-bar">
+            <span></span><span></span><span></span>
+            <b>GBNF grammar-constrained decoding</b>
+            <button type="button" data-copy-target="example-grammar">Copy</button>
+          </div>
+          <pre><code id="example-grammar">using System.Text;
+using Tedd.LLM.Grammar;
+
+var grammar = GbnfGrammar.Parse("""
+    root   ::= "{" ws "\"ok\":" ws ("true" | "false") ws "}"
+    ws     ::= [ \t\n]*
+    """);
+var sampler = new GreedyGrammarSampler(weights.Tokenizer, grammar);
+
+Span&lt;byte&gt; utf8Buf = stackalloc byte[256];
+var output = new StringBuilder();
+
+for (int step = 0; step &lt; 64; step++)
+{
+    int next = sampler.Sample(logits);
+    if (weights.Tokenizer.IsEndOfGeneration(next)) break;
+
+    int written = weights.Tokenizer.TokenToSpan(next, utf8Buf);
+    output.Append(Encoding.UTF8.GetString(utf8Buf[..written]));
+    engine.ForwardTokens(seq, [next], logits, computeLogits: true);
+}</code></pre>
+        </div>
+
+        <div class="code-window">
+          <div class="window-bar">
+            <span></span><span></span><span></span>
+            <b>Prefix fork, rewind &amp; FP16 checkpoints</b>
+            <button type="button" data-copy-target="example-checkpoint">Copy</button>
+          </div>
+          <pre><code id="example-checkpoint">// Prefill shared system prompt once (skip logits to save compute)
+var sysTokens = weights.Tokenizer.Tokenize(systemPrompt, addBos: true);
+engine.ForwardTokens(seq, sysTokens, Span&lt;float&gt;.Empty, computeLogits: false);
+
+// Save compact FP16 KV + recurrent checkpoint to RAM
+byte[] checkpoint = engine.SerializeCheckpoint(seq, seq.TokenCount);
+
+// Fork an independent branch from the warm prefix
+using var branch = engine.ForkSequence(seq);
+engine.ForwardTokens(branch, userTokens, logits, computeLogits: true);
+
+// Rewind non-recurrent KV sequence back to the system prompt in O(1)
+engine.RewindSequence(branch, sysTokens.Length);
+
+// Or restore a fresh sequence from the saved RAM checkpoint
+using var restored = engine.DeserializeCheckpoint(checkpoint, sysTokens.Length);</code></pre>
+        </div>
+
+        <div class="code-window">
+          <div class="window-bar">
+            <span></span><span></span><span></span>
+            <b>Lockstep multi-sequence batched decode</b>
+            <button type="button" data-copy-target="example-batch">Copy</button>
+          </div>
+          <pre><code id="example-batch">using var seqA = engine.ForkSequence(seq);
+using var seqB = engine.ForkSequence(seq);
+var batch = new[] { seqA, seqB };
+
+var batchLogits = new[]
+{
+    new float[weights.Params.VocabSize],
+    new float[weights.Params.VocabSize],
+};
+
+// Clone compiled GBNF sampler per slot without reparsing
+var samplers = new[] { sampler.Clone(), sampler.Clone() };
+int[] nextTokens = [firstTokenA, firstTokenB];
+
+engine.ForwardBatchSingleToken(batch, nextTokens, batchLogits);
+nextTokens[0] = samplers[0].Sample(batchLogits[0]);
+nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
+        </div>
+      </div>
+
+      <div class="source-note">
+        <div>
+          <strong>Build &amp; verify from source.</strong>
+          <p>Run <code>dotnet test src\Tedd.LLM.sln -c Release</code> to verify GGML quantization round-trips, AVX2 argmax/top-K parity, GBNF grammar acceptance, synthetic GGUF forward/fork/checkpoint tests, and SPIR-V 1.5 shader compilation.</p>
+        </div>
+        <a href="https://github.com/tedd/Tedd.LLM/tree/main/src/Tedd.LLM">API source ↗</a>
+      </div>
+    </section>
+
+    <section class="section-shell quant-section" id="quantization">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">GGML tensor formats</p>
+          <h2>13 quantized &amp; float<br>weight formats.</h2>
+        </div>
+        <p>Exact binary parity with upstream GGML block layouts across both CPU AVX2/FMA kernels and Vulkan 1.2 subgroup compute shaders.</p>
+      </div>
+      <div class="results-panel">
+        <div class="results-heading">
+          <div>
+            <h3>Supported weight quantization types</h3>
+            <p>Defined in <code>GgmlType</code> &amp; <code>GgmlTypeInfo</code> · exact block geometry for GGUF v2/v3 tensors</p>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <caption>GGML quantization block sizes, byte sizes, and backend support in Tedd.LLM</caption>
+            <thead>
+              <tr>
+                <th scope="col">GGML Type</th>
+                <th scope="col">Family</th>
+                <th scope="col">Block elements</th>
+                <th scope="col">Bytes / block</th>
+                <th scope="col">Bits / weight</th>
+                <th scope="col">Backends</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><code>Q4_0</code></th><td>Legacy 4-bit</td><td>32</td><td>18 B</td><td>4.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr><th scope="row"><code>Q4_1</code></th><td>Legacy 4-bit + min</td><td>32</td><td>20 B</td><td>5.00</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>Q5_0</code></th><td>Legacy 5-bit</td><td>32</td><td>22 B</td><td>5.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr><th scope="row"><code>Q5_1</code></th><td>Legacy 5-bit + min</td><td>32</td><td>24 B</td><td>6.00</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>Q8_0</code></th><td>Legacy 8-bit</td><td>32</td><td>34 B</td><td>8.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr class="table-divider"><th scope="row"><code>Q2_K</code></th><td>K-quant 2-bit</td><td>256</td><td>84 B</td><td>2.63</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>Q3_K</code></th><td>K-quant 3-bit</td><td>256</td><td>110 B</td><td>3.44</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>Q4_K</code></th><td>K-quant 4-bit</td><td>256</td><td>144 B</td><td>4.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr><th scope="row"><code>Q5_K</code></th><td>K-quant 5-bit</td><td>256</td><td>176 B</td><td>5.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr><th scope="row"><code>Q6_K</code></th><td>K-quant 6-bit</td><td>256</td><td>210 B</td><td>6.56</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr class="table-divider"><th scope="row"><code>BF16</code></th><td>BFloat16</td><td>1</td><td>2 B</td><td>16.00</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr><th scope="row"><code>F16</code></th><td>IEEE Half</td><td>1</td><td>2 B</td><td>16.00</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr><th scope="row"><code>F32</code></th><td>IEEE Single</td><td>1</td><td>4 B</td><td>32.00</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-shell boundaries-section" id="boundaries">
+      <div>
+        <p class="eyebrow">Scope &amp; requirements</p>
+        <h2>Clear runtime<br>boundaries.</h2>
+      </div>
+      <div class="boundary-list">
+        <p><strong>Runtime targets:</strong> Ships multi-targeted for <code>net8.0</code>, <code>net10.0</code>, and <code>net11.0</code>. .NET Framework is not supported.</p>
+        <p><strong>Vulkan GPU offload:</strong> Requires a Vulkan 1.2 driver with Buffer Device Address support and sufficient VRAM for full offload. When unavailable, <code>VulkanComputeBackend.TryCreate</code> returns <code>null</code> and <code>LlmEngine</code> executes on CPU.</p>
+        <p><strong>Shader compiler dependency:</strong> GLSL 450 compute shaders compile to SPIR-V 1.5 at runtime via <code>Silk.NET.Shaderc</code> and <code>Ahwoo.BRUTAL.ShaderC.Native</code>—no <code>llama.cpp</code> or <code>LLamaSharp</code> native binaries are used.</p>
+        <p><strong>Hybrid recurrent rewind:</strong> Models with recurrent layers (<code>qwen35</code> Gated DeltaNet and <code>lfm2</code> ShortConv) cannot partially rewind recurrent state in-place; fork from a saved checkpoint or reset to token 0.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>Tedd.LLM · Tedd Hansen · Apache-2.0</p>
+    <div>
+      <a href="https://www.nuget.org/packages/Tedd.LLM">NuGet ↗</a>
+      <a href="https://github.com/tedd/Tedd.LLM">GitHub ↗</a>
+      <a href="https://github.com/tedd/Tedd.LLM/blob/main/LICENSE">License ↗</a>
+      <a href="https://tedd.no">tedd.no ↗</a>
+    </div>
+  </footer>
+</body>
+</html>
