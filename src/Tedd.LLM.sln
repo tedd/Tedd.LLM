@@ -7,6 +7,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tedd.LLM", "Tedd.LLM\Tedd.L
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tedd.LLM.Tests", "Tedd.LLM.Tests\Tedd.LLM.Tests.csproj", "{500818B2-B013-4C6C-8200-25DA9CC9CF7E}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Tedd.LLM.Benchmarks", "Tedd.LLM.Benchmarks\Tedd.LLM.Benchmarks.csproj", "{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -41,6 +43,18 @@ Global
 		{500818B2-B013-4C6C-8200-25DA9CC9CF7E}.Release|x64.Build.0 = Release|Any CPU
 		{500818B2-B013-4C6C-8200-25DA9CC9CF7E}.Release|x86.ActiveCfg = Release|Any CPU
 		{500818B2-B013-4C6C-8200-25DA9CC9CF7E}.Release|x86.Build.0 = Release|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Debug|x64.Build.0 = Debug|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Debug|x86.Build.0 = Debug|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Release|x64.ActiveCfg = Release|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Release|x64.Build.0 = Release|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Release|x86.ActiveCfg = Release|Any CPU
+		{9A5D12C4-3B2E-4F81-8C19-7E6A4B2D5F01}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

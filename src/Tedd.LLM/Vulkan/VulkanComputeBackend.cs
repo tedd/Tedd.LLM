@@ -682,13 +682,25 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             _ctx.ComputeBarrier();
         }
 
+        // Pre-attention RMSNorm for layer 0 (subsequent layers fuse residual add + next pre-attention RMSNorm!).
+        var normReady = false;
+        if (_hp.BlockCount > 0)
+        {
+            DispatchRmsNorm(_xBuf.DeviceAddress, _layers[0].AttnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+            _ctx.ComputeBarrier();
+            normReady = true;
+        }
+
         for (var il = 0; il < _hp.BlockCount; il++)
         {
             var layer = _layers[il];
 
-            // Pre-attention RMSNorm
-            DispatchRmsNorm(_xBuf.DeviceAddress, layer.AttnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
-            _ctx.ComputeBarrier();
+            if (!normReady)
+            {
+                DispatchRmsNorm(_xBuf.DeviceAddress, layer.AttnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                _ctx.ComputeBarrier();
+            }
+            normReady = false;
 
             if (_hp.IsRecurrentLayer[il])
             {
@@ -776,38 +788,51 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 }
                 _ctx.ComputeBarrier();
 
-                // QK norms + Gemma 4 weightless V norm
-                var anyNorm = false;
-                if (layer.AttnQNorm.Buffer != null)
-                {
-                    DispatchRmsNorm(_qBuf.DeviceAddress, layer.AttnQNorm.Addr, _qBuf.DeviceAddress, headDim, (uint)nTok * nHeads, _hp.RmsNormEps, 1f);
-                    anyNorm = true;
-                }
-                if (hasOwnKv && layer.AttnKNorm.Buffer != null)
-                {
-                    DispatchRmsNorm(_kBuf.DeviceAddress, layer.AttnKNorm.Addr, _kBuf.DeviceAddress, headDim, (uint)nTok * nKvHeads, _hp.RmsNormEps, 1f);
-                    anyNorm = true;
-                }
-                if (hasOwnKv && isGemma4)
-                {
-                    DispatchRmsNorm(_vBuf.DeviceAddress, 0UL, _vBuf.DeviceAddress, headDim, (uint)nTok * nKvHeads, _hp.RmsNormEps, 1f);
-                    anyNorm = true;
-                }
-                if (anyNorm) _ctx.ComputeBarrier();
-
-                // RoPE on Q and K
-                DispatchRoPE(_qBuf.DeviceAddress, _posHostBuf.DeviceAddress, freqFactorsAddr, nHeads, headDim, rotDim, (uint)nTok, (uint)_hp.RopeMode, freqBase);
-                if (hasOwnKv)
-                    DispatchRoPE(_kBuf.DeviceAddress, _posHostBuf.DeviceAddress, freqFactorsAddr, nKvHeads, headDim, rotDim, (uint)nTok, (uint)_hp.RopeMode, freqBase);
-                _ctx.ComputeBarrier();
-
                 var kCacheAddr = isBatch ? _tableAHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.K[effKv].DeviceAddress;
                 var vCacheAddr = isBatch ? _tableBHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.V[effKv].DeviceAddress;
 
-                if (hasOwnKv)
+                // Fused QK-Norm + RoPE(Q & K) + optional V-Norm + KV Cache Store (replaces up to 5 dispatches & 3 barriers with 1!).
+                if (headDim <= 512u)
                 {
-                    DispatchKvStore(_kBuf.DeviceAddress, _vBuf.DeviceAddress, kCacheAddr, vCacheAddr, _posHostBuf.DeviceAddress, nKvHeads * headDim, (uint)nTok, isBatch ? 1u : 0u);
+                    var flags = (isBatch ? 1u : 0u) | (hasOwnKv ? 2u : 0u) | ((hasOwnKv && isGemma4) ? 4u : 0u);
+                    DispatchQkNormRopeKvStore(
+                        _qBuf.DeviceAddress, _kBuf.DeviceAddress, _vBuf.DeviceAddress,
+                        layer.AttnQNorm.Addr, hasOwnKv ? layer.AttnKNorm.Addr : 0UL,
+                        kCacheAddr, vCacheAddr, _posHostBuf.DeviceAddress, freqFactorsAddr,
+                        nHeads, nKvHeads, headDim, rotDim, (uint)_hp.RopeMode, flags,
+                        _hp.RmsNormEps, freqBase, (uint)nTok);
                     _ctx.ComputeBarrier();
+                }
+                else
+                {
+                    var anyNorm = false;
+                    if (layer.AttnQNorm.Buffer != null)
+                    {
+                        DispatchRmsNorm(_qBuf.DeviceAddress, layer.AttnQNorm.Addr, _qBuf.DeviceAddress, headDim, (uint)nTok * nHeads, _hp.RmsNormEps, 1f);
+                        anyNorm = true;
+                    }
+                    if (hasOwnKv && layer.AttnKNorm.Buffer != null)
+                    {
+                        DispatchRmsNorm(_kBuf.DeviceAddress, layer.AttnKNorm.Addr, _kBuf.DeviceAddress, headDim, (uint)nTok * nKvHeads, _hp.RmsNormEps, 1f);
+                        anyNorm = true;
+                    }
+                    if (hasOwnKv && isGemma4)
+                    {
+                        DispatchRmsNorm(_vBuf.DeviceAddress, 0UL, _vBuf.DeviceAddress, headDim, (uint)nTok * nKvHeads, _hp.RmsNormEps, 1f);
+                        anyNorm = true;
+                    }
+                    if (anyNorm) _ctx.ComputeBarrier();
+
+                    DispatchRoPE(_qBuf.DeviceAddress, _posHostBuf.DeviceAddress, freqFactorsAddr, nHeads, headDim, rotDim, (uint)nTok, (uint)_hp.RopeMode, freqBase);
+                    if (hasOwnKv)
+                        DispatchRoPE(_kBuf.DeviceAddress, _posHostBuf.DeviceAddress, freqFactorsAddr, nKvHeads, headDim, rotDim, (uint)nTok, (uint)_hp.RopeMode, freqBase);
+                    _ctx.ComputeBarrier();
+
+                    if (hasOwnKv)
+                    {
+                        DispatchKvStore(_kBuf.DeviceAddress, _vBuf.DeviceAddress, kCacheAddr, vCacheAddr, _posHostBuf.DeviceAddress, nKvHeads * headDim, (uint)nTok, isBatch ? 1u : 0u);
+                        _ctx.ComputeBarrier();
+                    }
                 }
 
                 DispatchGqaAttn(_qBuf.DeviceAddress, kCacheAddr, vCacheAddr, _attnOutBuf.DeviceAddress, _posHostBuf.DeviceAddress,
@@ -824,62 +849,83 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             }
             _ctx.ComputeBarrier();
 
-            // Post-attention norm (Gemma 4 only)
+            // Post-attention norm (Gemma 4 only) + fused residual add & FFN RMSNorm!
+            var nFf = (uint)_hp.FeedForwardLength(il);
             if (isGemma4 && layer.AttnPostNorm.Buffer != null)
             {
                 DispatchRmsNorm(_projBuf.DeviceAddress, layer.AttnPostNorm.Addr, _projBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
                 _ctx.ComputeBarrier();
             }
-
-            // Residual x += proj
-            DispatchElemOp(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
+            DispatchAddRmsNorm(_xBuf.DeviceAddress, _projBuf.DeviceAddress, layer.FfnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
             _ctx.ComputeBarrier();
 
-            // FFN block
-            var nFf = (uint)_hp.FeedForwardLength(il);
-            DispatchRmsNorm(_xBuf.DeviceAddress, layer.FfnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
-            _ctx.ComputeBarrier();
+            // FFN Gate + Up + Activation (fused 1-barrier shader for decode/small-batch; 32x32 tiled GEMM for prefill!)
+            if (nTok < 16 && CanFuseGateUp(layer.FfnGate, layer.FfnUp))
+            {
+                DispatchMatMulGateUp(layer.FfnGate, layer.FfnUp, _normBuf.DeviceAddress, _ffnActBuf.DeviceAddress, (uint)nTok, isGemma4 ? 1u : 0u);
+                _ctx.ComputeBarrier();
+            }
+            else
+            {
+                DispatchMatMul(layer.FfnGate, _normBuf.DeviceAddress, _ffnGateBuf.DeviceAddress, 0UL, (uint)nTok);
+                DispatchMatMul(layer.FfnUp, _normBuf.DeviceAddress, _ffnUpBuf.DeviceAddress, 0UL, (uint)nTok);
+                _ctx.ComputeBarrier();
 
-            DispatchMatMul(layer.FfnGate, _normBuf.DeviceAddress, _ffnGateBuf.DeviceAddress, 0UL, (uint)nTok);
-            DispatchMatMul(layer.FfnUp, _normBuf.DeviceAddress, _ffnUpBuf.DeviceAddress, 0UL, (uint)nTok);
-            _ctx.ComputeBarrier();
-
-            DispatchElemOp(_ffnGateBuf.DeviceAddress, _ffnUpBuf.DeviceAddress, _ffnActBuf.DeviceAddress, (uint)nTok * nFf, mode: isGemma4 ? 1u : 0u, 0f);
-            _ctx.ComputeBarrier();
+                DispatchElemOp(_ffnGateBuf.DeviceAddress, _ffnUpBuf.DeviceAddress, _ffnActBuf.DeviceAddress, (uint)nTok * nFf, mode: isGemma4 ? 1u : 0u, 0f);
+                _ctx.ComputeBarrier();
+            }
 
             DispatchMatMul(layer.FfnDown, _ffnActBuf.DeviceAddress, _projBuf.DeviceAddress, 0UL, (uint)nTok);
             _ctx.ComputeBarrier();
 
-            if (isGemma4 && layer.FfnPostNorm.Buffer != null)
+            var hasPostFfnExtras = (isGemma4 && (layer.FfnPostNorm.Buffer != null || layer.PleInpGate.Buffer != null)) || layer.LayerOutputScale.Buffer != null;
+            if (!hasPostFfnExtras && il + 1 < _hp.BlockCount)
             {
-                DispatchRmsNorm(_projBuf.DeviceAddress, layer.FfnPostNorm.Addr, _projBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                // Fuse FFN residual add + NEXT layer's pre-attention RMSNorm in 1 dispatch & 1 barrier!
+                DispatchAddRmsNorm(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _layers[il + 1].AttnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
                 _ctx.ComputeBarrier();
+                normReady = true;
             }
-
-            // FFN residual x += proj
-            DispatchElemOp(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
-            _ctx.ComputeBarrier();
-
-            // Gemma 4 PLE layer gate + fused gelu*pleAll + proj + post_norm + residual
-            if (isGemma4 && layer.PleInpGate.Buffer != null)
+            else if (!hasPostFfnExtras && il + 1 == _hp.BlockCount && computeLogits && (!logitsOnlyLast || nTok == 1))
             {
-                var pleDim = (uint)_hp.EmbeddingLengthPerLayer;
-                DispatchMatMul(layer.PleInpGate, _xBuf.DeviceAddress, _pleGateBuf.DeviceAddress, 0UL, (uint)nTok);
+                // Fuse final layer FFN residual add + OutputNorm in 1 dispatch & 1 barrier!
+                DispatchAddRmsNorm(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _outputNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
                 _ctx.ComputeBarrier();
-                DispatchGemma4PleMul(_pleGateBuf.DeviceAddress, _pleAllBuf.DeviceAddress, pleDim, (uint)_hp.BlockCount, (uint)il, (uint)nTok);
-                _ctx.ComputeBarrier();
-                DispatchMatMul(layer.PleProj, _pleGateBuf.DeviceAddress, _pleProjOutBuf.DeviceAddress, 0UL, (uint)nTok);
-                _ctx.ComputeBarrier();
-                DispatchRmsNorm(_pleProjOutBuf.DeviceAddress, layer.PlePostNorm.Addr, _pleProjOutBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
-                _ctx.ComputeBarrier();
-                DispatchElemOp(_xBuf.DeviceAddress, _pleProjOutBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
-                _ctx.ComputeBarrier();
+                normReady = true;
             }
-
-            if (layer.LayerOutputScale.Buffer != null)
+            else
             {
-                DispatchElemOp(_xBuf.DeviceAddress, layer.LayerOutputScale.Addr, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 8u, 0f);
+                if (isGemma4 && layer.FfnPostNorm.Buffer != null)
+                {
+                    DispatchRmsNorm(_projBuf.DeviceAddress, layer.FfnPostNorm.Addr, _projBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                    _ctx.ComputeBarrier();
+                }
+
+                // FFN residual x += proj
+                DispatchElemOp(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
                 _ctx.ComputeBarrier();
+
+                // Gemma 4 PLE layer gate + fused gelu*pleAll + proj + post_norm + residual
+                if (isGemma4 && layer.PleInpGate.Buffer != null)
+                {
+                    var pleDim = (uint)_hp.EmbeddingLengthPerLayer;
+                    DispatchMatMul(layer.PleInpGate, _xBuf.DeviceAddress, _pleGateBuf.DeviceAddress, 0UL, (uint)nTok);
+                    _ctx.ComputeBarrier();
+                    DispatchGemma4PleMul(_pleGateBuf.DeviceAddress, _pleAllBuf.DeviceAddress, pleDim, (uint)_hp.BlockCount, (uint)il, (uint)nTok);
+                    _ctx.ComputeBarrier();
+                    DispatchMatMul(layer.PleProj, _pleGateBuf.DeviceAddress, _pleProjOutBuf.DeviceAddress, 0UL, (uint)nTok);
+                    _ctx.ComputeBarrier();
+                    DispatchRmsNorm(_pleProjOutBuf.DeviceAddress, layer.PlePostNorm.Addr, _pleProjOutBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                    _ctx.ComputeBarrier();
+                    DispatchElemOp(_xBuf.DeviceAddress, _pleProjOutBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
+                    _ctx.ComputeBarrier();
+                }
+
+                if (layer.LayerOutputScale.Buffer != null)
+                {
+                    DispatchElemOp(_xBuf.DeviceAddress, layer.LayerOutputScale.Addr, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 8u, 0f);
+                    _ctx.ComputeBarrier();
+                }
             }
         }
 
@@ -887,11 +933,14 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         if (computeLogits)
         {
             var outToks = logitsOnlyLast ? 1u : (uint)nTok;
-            var srcXAddr = logitsOnlyLast
-                ? _xBuf.DeviceAddress + (ulong)(nTok - 1) * embd * sizeof(float)
-                : _xBuf.DeviceAddress;
-            DispatchRmsNorm(srcXAddr, _outputNorm.Addr, _normBuf.DeviceAddress, embd, outToks, _hp.RmsNormEps, 1f);
-            _ctx.ComputeBarrier();
+            if (!normReady)
+            {
+                var srcXAddr = logitsOnlyLast
+                    ? _xBuf.DeviceAddress + (ulong)(nTok - 1) * embd * sizeof(float)
+                    : _xBuf.DeviceAddress;
+                DispatchRmsNorm(srcXAddr, _outputNorm.Addr, _normBuf.DeviceAddress, embd, outToks, _hp.RmsNormEps, 1f);
+                _ctx.ComputeBarrier();
+            }
 
             DispatchMatMul(_outputWeight, _normBuf.DeviceAddress, _logitsBuf.DeviceAddress, 0UL, outToks);
             if (_hp.FinalLogitSoftcapping > 0f)
@@ -911,6 +960,26 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
 
     private void DispatchMatMul(GpuTensor w, ulong xAddr, ulong yAddr, ulong biasAddr, uint nTok)
     {
+        // Use bank-conflict-free 32x32x32 shared-memory tiled GEMM for prefill (nTok >= 16)!
+        if (nTok >= 16u)
+        {
+            var tileShader = w.Type switch
+            {
+                GgmlType.Q4_K when (w.K & 255u) == 0u => "matmul_tile32_q4_k",
+                GgmlType.Q6_K when (w.K & 255u) == 0u => "matmul_tile32_q6_k",
+                GgmlType.Q5_0 when (w.K & 31u) == 0u => "matmul_tile32_q5_0",
+                GgmlType.Q8_0 when (w.K & 31u) == 0u => "matmul_tile32_q8_0",
+                GgmlType.Q4_0 when (w.K & 31u) == 0u => "matmul_tile32_q4_0",
+                _ => null
+            };
+            if (tileShader != null)
+            {
+                var tpc = new MatMulPush { W = w.Addr, X = xAddr, Y = yAddr, Bias = biasAddr, K = w.K, M = w.M, N = nTok, RowBytes = w.RowBytes };
+                BindAndDispatch(tileShader, &tpc, (uint)sizeof(MatMulPush), (w.M + 31u) / 32u, (nTok + 31u) / 32u, 1u);
+                return;
+            }
+        }
+
         var shaderName = w.Type switch
         {
             GgmlType.Q4_K => "matmul_q4_k",
@@ -925,7 +994,27 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             _ => throw new NotSupportedException($"Unsupported GPU MatMul type {w.Type}")
         };
         var pc = new MatMulPush { W = w.Addr, X = xAddr, Y = yAddr, Bias = biasAddr, K = w.K, M = w.M, N = nTok, RowBytes = w.RowBytes };
-        BindAndDispatch(shaderName, &pc, (uint)sizeof(MatMulPush), (w.M + 3u) / 4u, (nTok + 3u) / 4u, 1u);
+        BindAndDispatch(shaderName, &pc, (uint)sizeof(MatMulPush), (w.M + 1u) / 2u, (nTok + 3u) / 4u, 1u);
+    }
+
+    private static bool CanFuseGateUp(GpuTensor wGate, GpuTensor wUp) =>
+        wGate.Type == wUp.Type && wGate.RowBytes == wUp.RowBytes && wGate.Type is GgmlType.Q4_K or GgmlType.Q6_K or GgmlType.Q5_0 or GgmlType.Q8_0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GateUpPush { public ulong WGate, WUp, X, Y; public uint K, M, N, RowBytes, ActMode; }
+
+    private void DispatchMatMulGateUp(GpuTensor wGate, GpuTensor wUp, ulong xAddr, ulong yAddr, uint nTok, uint actMode)
+    {
+        var shaderName = wGate.Type switch
+        {
+            GgmlType.Q4_K => "matmul_gate_up_q4_k",
+            GgmlType.Q6_K => "matmul_gate_up_q6_k",
+            GgmlType.Q5_0 => "matmul_gate_up_q5_0",
+            GgmlType.Q8_0 => "matmul_gate_up_q8_0",
+            _ => throw new NotSupportedException($"Unsupported fused Gate+Up type {wGate.Type}")
+        };
+        var pc = new GateUpPush { WGate = wGate.Addr, WUp = wUp.Addr, X = xAddr, Y = yAddr, K = wGate.K, M = wGate.M, N = nTok, RowBytes = wGate.RowBytes, ActMode = actMode };
+        BindAndDispatch(shaderName, &pc, (uint)sizeof(GateUpPush), (wGate.M + 1u) / 2u, nTok, 1u);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -935,6 +1024,36 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     {
         var pc = new RmsNormPush { Src = src, W = w, Dst = dst, N = n, Rows = rows, Eps = eps, ExtraScale = extraScale };
         BindAndDispatch("rms_norm", &pc, (uint)sizeof(RmsNormPush), rows, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AddRmsNormPush { public ulong X, Proj, W, Dst; public uint N, Rows; public float Eps, ExtraScale; }
+
+    private void DispatchAddRmsNorm(ulong x, ulong proj, ulong w, ulong dst, uint n, uint rows, float eps, float extraScale)
+    {
+        var pc = new AddRmsNormPush { X = x, Proj = proj, W = w, Dst = dst, N = n, Rows = rows, Eps = eps, ExtraScale = extraScale };
+        BindAndDispatch("add_rms_norm", &pc, (uint)sizeof(AddRmsNormPush), rows, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct QkNormRopeKvPush
+    {
+        public ulong Q, K, V, QNorm, KNorm, KCache, VCache, Pos, FreqFactors;
+        public uint NHeads, NKvHeads, HeadDim, RotDim, Mode, Flags;
+        public float Eps, FreqBase;
+    }
+
+    private void DispatchQkNormRopeKvStore(
+        ulong q, ulong k, ulong v, ulong qNorm, ulong kNorm, ulong kCache, ulong vCache, ulong pos, ulong freqFactors,
+        uint nHeads, uint nKvHeads, uint headDim, uint rotDim, uint mode, uint flags, float eps, float freqBase, uint nTok)
+    {
+        var pc = new QkNormRopeKvPush
+        {
+            Q = q, K = k, V = v, QNorm = qNorm, KNorm = kNorm, KCache = kCache, VCache = vCache, Pos = pos, FreqFactors = freqFactors,
+            NHeads = nHeads, NKvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim, Mode = mode, Flags = flags, Eps = eps, FreqBase = freqBase
+        };
+        var wgX = (flags & 2u) != 0u ? (nHeads + nKvHeads) : nHeads;
+        BindAndDispatch("qk_norm_rope_kv_store", &pc, (uint)sizeof(QkNormRopeKvPush), wgX, nTok, 1u);
     }
 
     [StructLayout(LayoutKind.Sequential)]

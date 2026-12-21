@@ -233,9 +233,8 @@ public sealed unsafe class LlmEngine : IDisposable
                 var layer = _weights.Layers[il];
                 var attnNormW = (float*)layer.AttnNorm.DataPointer;
 
-                // Pre-attention RMSNorm
-                for (var t = 0; t < nTok; t++)
-                    CpuTensorOps.RmsNorm(xPtr + (long)t * embd, attnNormW, normPtr + (long)t * embd, embd, _hp.RmsNormEps);
+                // Pre-attention RMSNorm (parallel across prefill tokens!)
+                CpuTensorOps.RmsNormBatch(xPtr, attnNormW, normPtr, nTok, embd, _hp.RmsNormEps, threads);
 
                 if (_hp.IsRecurrentLayer[il])
                 {
@@ -251,38 +250,20 @@ public sealed unsafe class LlmEngine : IDisposable
 
                 // Post-attention norm (Gemma 4 only; Qwen3.5's post_attention_norm is pre-FFN!)
                 if (isGemma4 && layer.AttnPostNorm != null)
-                {
-                    var postW = (float*)layer.AttnPostNorm.DataPointer;
-                    for (var t = 0; t < nTok; t++)
-                        CpuTensorOps.RmsNorm(projPtr + (long)t * embd, postW, projPtr + (long)t * embd, embd, _hp.RmsNormEps);
-                }
+                    CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.AttnPostNorm.DataPointer, projPtr, nTok, embd, _hp.RmsNormEps, threads);
 
-                // Attention residual: x += proj
-                CpuTensorOps.AddInPlace(xPtr, projPtr, nTok * embd);
-
-                // FFN norm + MLP
+                // Fused attention residual + FFN RMSNorm (1 pass, parallel across prefill tokens!)
                 var ffnNormW = (float*)layer.FfnNorm.DataPointer;
-                var nFf = _hp.FeedForwardLength(il);
-                for (var t = 0; t < nTok; t++)
-                    CpuTensorOps.RmsNorm(xPtr + (long)t * embd, ffnNormW, normPtr + (long)t * embd, embd, _hp.RmsNormEps);
+                CpuTensorOps.AddAndRmsNormBatch(xPtr, projPtr, ffnNormW, normPtr, nTok, embd, _hp.RmsNormEps, threads);
 
-                CpuTensorOps.MatMul(layer.FfnGate, normPtr, ffnGatePtr, nTok, threads);
-                CpuTensorOps.MatMul(layer.FfnUp, normPtr, ffnUpPtr, nTok, threads);
-                if (isGemma4)
-                    CpuTensorOps.GeGlu(ffnGatePtr, ffnUpPtr, ffnActPtr, nTok * nFf);
-                else
-                    CpuTensorOps.SwiGlu(ffnGatePtr, ffnUpPtr, ffnActPtr, nTok * nFf);
+                CpuTensorOps.MatMulFusedGateUpAct(layer.FfnGate, layer.FfnUp, normPtr, ffnActPtr, nTok, isGelu: isGemma4, threads);
                 CpuTensorOps.MatMul(layer.FfnDown, ffnActPtr, projPtr, nTok, threads);
 
                 if (isGemma4 && layer.FfnPostNorm != null)
-                {
-                    var ffnPostW = (float*)layer.FfnPostNorm.DataPointer;
-                    for (var t = 0; t < nTok; t++)
-                        CpuTensorOps.RmsNorm(projPtr + (long)t * embd, ffnPostW, projPtr + (long)t * embd, embd, _hp.RmsNormEps);
-                }
+                    CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.FfnPostNorm.DataPointer, projPtr, nTok, embd, _hp.RmsNormEps, threads);
 
-                // FFN residual: x += proj
-                CpuTensorOps.AddInPlace(xPtr, projPtr, nTok * embd);
+                // FFN residual: x += proj (parallel when batched!)
+                CpuTensorOps.AddAndRmsNormBatch(xPtr, projPtr, null, null, nTok, embd, _hp.RmsNormEps, threads);
 
                 // Gemma 4 Per-Layer Embedding residual + layer output scale
                 if (isGemma4 && layer.PleInpGate != null)
@@ -387,10 +368,7 @@ public sealed unsafe class LlmEngine : IDisposable
                 for (var b = 0; b < bCount; b++)
                     CpuTensorOps.RmsNorm(xPtr + (long)b * embd, ffnNormW, normPtr + (long)b * embd, embd, _hp.RmsNormEps);
 
-                CpuTensorOps.MatMul(layer.FfnGate, normPtr, ffnGatePtr, bCount, threads);
-                CpuTensorOps.MatMul(layer.FfnUp, normPtr, ffnUpPtr, bCount, threads);
-                if (isGemma4) CpuTensorOps.GeGlu(ffnGatePtr, ffnUpPtr, ffnActPtr, bCount * nFf);
-                else CpuTensorOps.SwiGlu(ffnGatePtr, ffnUpPtr, ffnActPtr, bCount * nFf);
+                CpuTensorOps.MatMulFusedGateUpAct(layer.FfnGate, layer.FfnUp, normPtr, ffnActPtr, bCount, isGelu: isGemma4, threads);
                 CpuTensorOps.MatMul(layer.FfnDown, ffnActPtr, projPtr, bCount, threads);
 
                 if (isGemma4 && layer.FfnPostNorm != null)
@@ -462,95 +440,111 @@ public sealed unsafe class LlmEngine : IDisposable
         var scale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
         var swaWindow = isSwa ? _hp.SlidingWindow : 0;
 
-        // 1. Q projection (Qwen3.5 full-attn emits interleaved [Q_h, gate_h] of size 2 * qDim).
-        if (isQwen35)
-        {
-            // Temporarily project 2*qDim into _ssmQkv (reused scratch) then de-interleave Q and gate.
-            fixed (float* qgPtr = _ssmQkv)
-            {
-                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qgPtr, nTok, threads);
-                for (var t = 0; t < nTok; t++)
-                {
-                    var srcT = qgPtr + (long)t * (2 * qDim);
-                    var qT = qPtr + (long)t * qDim;
-                    var gT = gatePtr + (long)t * qDim;
-                    for (var h = 0; h < nHeads; h++)
-                    {
-                        Buffer.MemoryCopy(srcT + (2 * h) * headDim, qT + h * headDim, headDim * 4L, headDim * 4L);
-                        Buffer.MemoryCopy(srcT + (2 * h + 1) * headDim, gT + h * headDim, headDim * 4L, headDim * 4L);
-                    }
-                }
-            }
-        }
-        else
+        // 1 & 2. Q, K, V projections (fused into one single barrier + one activation quantization when standard attention owns KV).
+        var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
+        if (!isQwen35 && hasOwnKv)
         {
             var qBias = layer.AttnQBias != null ? (float*)layer.AttnQBias.DataPointer : null;
-            CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, nTok, threads, qBias);
-        }
-
-        // Q per-head RMSNorm + RoPE
-        var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
-        for (var t = 0; t < nTok; t++)
-        {
-            var qT = qPtr + (long)t * qDim;
-            if (qNormW != null)
-            {
-                for (var h = 0; h < nHeads; h++)
-                    CpuTensorOps.RmsNorm(qT + h * headDim, qNormW, qT + h * headDim, headDim, _hp.RmsNormEps);
-            }
-            CpuTensorOps.ApplyRoPE(qT, nHeads, headDim, rotDim, startPos + t, freqBase, _hp.RopeMode, freqFactors);
-        }
-
-        // 2. K, V projections (only if this layer owns its KV cache; Gemma 4 shared layers reuse source layer's KV!).
-        if (hasOwnKv)
-        {
             var kBias = layer.AttnKBias != null ? (float*)layer.AttnKBias.DataPointer : null;
             var vBias = layer.AttnVBias != null ? (float*)layer.AttnVBias.DataPointer : null;
-            CpuTensorOps.MatMul(layer.AttnK, normPtr, kPtr, nTok, threads, kBias);
-            if (layer.AttnV != null)
-                CpuTensorOps.MatMul(layer.AttnV, normPtr, vPtr, nTok, threads, vBias);
-            else
+            CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias);
+            if (layer.AttnV == null)
                 Buffer.MemoryCopy(kPtr, vPtr, (long)nTok * kvDim * 4, (long)nTok * kvDim * 4);
 
             var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
             fixed (float* kCachePtr = kvLayer.K)
             fixed (float* vCachePtr = kvLayer.V)
             {
-                for (var t = 0; t < nTok; t++)
+                CpuTensorOps.ApplyQkNormRopeAndStoreKv(
+                    qPtr, kPtr, vPtr, kCachePtr, vCachePtr,
+                    qNormW, kNormW, isGemma4,
+                    nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
+                    _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads);
+            }
+        }
+        else
+        {
+            if (isQwen35)
+            {
+                fixed (float* qgPtr = _ssmQkv)
                 {
-                    var kT = kPtr + (long)t * kvDim;
-                    var vT = vPtr + (long)t * kvDim;
-                    if (kNormW != null)
+                    CpuTensorOps.MatMul(layer.AttnQ, normPtr, qgPtr, nTok, threads);
+                    for (var t = 0; t < nTok; t++)
                     {
-                        for (var h = 0; h < nKvHeads; h++)
-                            CpuTensorOps.RmsNorm(kT + h * headDim, kNormW, kT + h * headDim, headDim, _hp.RmsNormEps);
+                        var srcT = qgPtr + (long)t * (2 * qDim);
+                        var qT = qPtr + (long)t * qDim;
+                        var gT = gatePtr + (long)t * qDim;
+                        for (var h = 0; h < nHeads; h++)
+                        {
+                            Buffer.MemoryCopy(srcT + (2 * h) * headDim, qT + h * headDim, headDim * 4L, headDim * 4L);
+                            Buffer.MemoryCopy(srcT + (2 * h + 1) * headDim, gT + h * headDim, headDim * 4L, headDim * 4L);
+                        }
                     }
-                    // Gemma 4 applies weightless RMSNorm to V!
-                    if (isGemma4)
-                    {
-                        for (var h = 0; h < nKvHeads; h++)
-                            CpuTensorOps.RmsNorm(vT + h * headDim, null, vT + h * headDim, headDim, _hp.RmsNormEps);
-                    }
-                    CpuTensorOps.ApplyRoPE(kT, nKvHeads, headDim, rotDim, startPos + t, freqBase, _hp.RopeMode, freqFactors);
+                }
+            }
+            else
+            {
+                var qBias = layer.AttnQBias != null ? (float*)layer.AttnQBias.DataPointer : null;
+                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, nTok, threads, qBias);
+            }
 
-                    var dstOff = (long)(startPos + t) * kvDim;
-                    Buffer.MemoryCopy(kT, kCachePtr + dstOff, kvDim * 4L, kvDim * 4L);
-                    Buffer.MemoryCopy(vT, vCachePtr + dstOff, kvDim * 4L, kvDim * 4L);
+            for (var t = 0; t < nTok; t++)
+            {
+                var qT = qPtr + (long)t * qDim;
+                if (qNormW != null)
+                {
+                    for (var h = 0; h < nHeads; h++)
+                        CpuTensorOps.RmsNorm(qT + h * headDim, qNormW, qT + h * headDim, headDim, _hp.RmsNormEps);
+                }
+                CpuTensorOps.ApplyRoPE(qT, nHeads, headDim, rotDim, startPos + t, freqBase, _hp.RopeMode, freqFactors);
+            }
+
+            if (hasOwnKv)
+            {
+                var kBias = layer.AttnKBias != null ? (float*)layer.AttnKBias.DataPointer : null;
+                var vBias = layer.AttnVBias != null ? (float*)layer.AttnVBias.DataPointer : null;
+                CpuTensorOps.MatMul(layer.AttnK, normPtr, kPtr, nTok, threads, kBias);
+                if (layer.AttnV != null)
+                    CpuTensorOps.MatMul(layer.AttnV, normPtr, vPtr, nTok, threads, vBias);
+                else
+                    Buffer.MemoryCopy(kPtr, vPtr, (long)nTok * kvDim * 4, (long)nTok * kvDim * 4);
+
+                var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
+                fixed (float* kCachePtr = kvLayer.K)
+                fixed (float* vCachePtr = kvLayer.V)
+                {
+                    for (var t = 0; t < nTok; t++)
+                    {
+                        var kT = kPtr + (long)t * kvDim;
+                        var vT = vPtr + (long)t * kvDim;
+                        if (kNormW != null)
+                        {
+                            for (var h = 0; h < nKvHeads; h++)
+                                CpuTensorOps.RmsNorm(kT + h * headDim, kNormW, kT + h * headDim, headDim, _hp.RmsNormEps);
+                        }
+                        if (isGemma4)
+                        {
+                            for (var h = 0; h < nKvHeads; h++)
+                                CpuTensorOps.RmsNorm(vT + h * headDim, null, vT + h * headDim, headDim, _hp.RmsNormEps);
+                        }
+                        CpuTensorOps.ApplyRoPE(kT, nKvHeads, headDim, rotDim, startPos + t, freqBase, _hp.RopeMode, freqFactors);
+
+                        var dstOff = (long)(startPos + t) * kvDim;
+                        Buffer.MemoryCopy(kT, kCachePtr + dstOff, kvDim * 4L, kvDim * 4L);
+                        Buffer.MemoryCopy(vT, vCachePtr + dstOff, kvDim * 4L, kvDim * 4L);
+                    }
                 }
             }
         }
 
-        // 3. Causal GQA/SWA Attention
+        // 3. Causal GQA/SWA Attention (single-barrier across all tokens and heads during prefill!)
         fixed (float* kCachePtr = kvLayer.K)
         fixed (float* vCachePtr = kvLayer.V)
         {
             var kvLen = startPos + nTok;
-            for (var t = 0; t < nTok; t++)
-            {
-                CpuTensorOps.GqaAttentionSingle(
-                    qPtr + (long)t * qDim, kCachePtr, vCachePtr, attnOutPtr + (long)t * qDim,
-                    nHeads, nKvHeads, headDim, startPos + t, kvLen, swaWindow, scale, threads);
-            }
+            CpuTensorOps.GqaAttentionBatch(
+                qPtr, kCachePtr, vCachePtr, attnOutPtr,
+                nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
         }
 
         // Qwen3.5 full-attention output sigmoid gating

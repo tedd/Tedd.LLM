@@ -1,0 +1,25 @@
+<!-- Purpose: side-by-side performance and parity benchmark harness comparing pure-C# Tedd.LLM against native C/C++ llama.cpp (LLamaSharp & llama-bench) and Ollama.
+     Responsibilities: measure prompt prefill (pp) and autoregressive decode (tg) throughput plus token-level parity on identical GGUF models across CPU and GPU backends.
+     Design intent: keeps native C/C++ llama.cpp and Ollama benchmark dependencies strictly isolated from the standalone pure-C# Tedd.LLM library. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.LLM\Tedd.LLM.csproj" />
+    <PackageReference Include="LLamaSharp" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Vulkan" Version="0.30.0" />
+    <PackageReference Include="OllamaSharp" Version="5.4.25" />
+  </ItemGroup>
+
+</Project>

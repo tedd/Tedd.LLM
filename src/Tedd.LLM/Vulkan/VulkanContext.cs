@@ -313,12 +313,20 @@ public sealed unsafe class VulkanContext : IDisposable
         Check(res, "vkCreateBuffer");
 
         Vk.GetBufferMemoryRequirements(Device, buf, out var req);
-        var requiredFlags = deviceLocal
-            ? MemoryPropertyFlags.DeviceLocalBit
-            : (MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
-        var memType = FindMemoryType(req.MemoryTypeBits, requiredFlags);
-        if (memType < 0 && deviceLocal)
-            memType = FindMemoryType(req.MemoryTypeBits, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+        int memType;
+        if (deviceLocal)
+        {
+            memType = FindMemoryType(req.MemoryTypeBits, MemoryPropertyFlags.DeviceLocalBit);
+            if (memType < 0)
+                memType = FindMemoryType(req.MemoryTypeBits, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+        }
+        else
+        {
+            // Prefer HOST_CACHED for host-visible staging/readback buffers so CPU logits copies run at full RAM speed instead of uncached WC PCIe speed!
+            memType = FindMemoryType(req.MemoryTypeBits, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit | MemoryPropertyFlags.HostCachedBit);
+            if (memType < 0)
+                memType = FindMemoryType(req.MemoryTypeBits, MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+        }
         if (memType < 0)
         {
             Vk.DestroyBuffer(Device, buf, null);

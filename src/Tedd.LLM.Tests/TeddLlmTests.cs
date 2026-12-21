@@ -363,7 +363,7 @@ public sealed unsafe class TeddLlmTests
     public void AllVulkanComputeShadersCompileToValidSpirv15()
     {
         var all = VulkanComputeShaders.GetAll();
-        Assert.Equal(21, all.Count);
+        Assert.Equal(32, all.Count);
         var spirvs = VulkanShaderLibrary.CompileAllToSpirv(all);
         Assert.Equal(all.Count, spirvs.Length);
         for (var i = 0; i < spirvs.Length; i++)
