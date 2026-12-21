@@ -1,0 +1,43 @@
+<!-- Purpose: standalone CLI and HTTP server drop-in replacement for Ollama and llama.cpp (llama-cli / llama-server) powered by pure-C# Tedd.LLM.
+     Responsibilities: expose Ollama CLI subcommands & REST API, OpenAI-compatible /v1/* endpoints, llama.cpp CLI flags & /completion endpoints, GGUF model management, stochastic/GBNF sampling, and Vulkan GPU + AVX2 CPU execution.
+     Design intent: zero native llama.cpp binaries and zero ASP.NET Core bloat; publishes as a self-contained single-file executable across Windows, Linux, and macOS. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>tedd-llm</AssemblyName>
+    <RootNamespace>Tedd.LLM.Cli</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.LLM\Tedd.LLM.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tedd.LLM.Cli.Tests" />
+  </ItemGroup>
+
+  <!-- Prefer Ahwoo.BRUTAL.ShaderC.Native (SPIR-V 1.6 / cooperative matrix) over Silk.NET.Shaderc.Native
+       when both packages supply the same shaderc_shared library for a target RID during single-file publish. -->
+  <Target Name="DeduplicateShadercNativeAssets" BeforeTargets="ComputeFilesToPublish;GenerateSingleFileBundle;ResolvePublishAssemblies">
+    <ItemGroup>
+      <_BrutalShadercNames Include="@(ResolvedFileToPublish->'%(Filename)%(Extension)')"
+                           Condition="$([System.String]::Copy('%(ResolvedFileToPublish.Identity)').IndexOf('ahwoo.brutal.shaderc.native', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0" />
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="$([System.String]::Copy('%(ResolvedFileToPublish.Identity)').IndexOf('silk.net.shaderc.native', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0
+                                        AND '@(_BrutalShadercNames)' != ''
+                                        AND $([System.String]::Copy(';%(_BrutalShadercNames.Identity);').IndexOf(';%(Filename)%(Extension);', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0" />
+    </ItemGroup>
+  </Target>
+
+</Project>

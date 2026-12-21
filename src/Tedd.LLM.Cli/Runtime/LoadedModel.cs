@@ -1,0 +1,201 @@
+// Purpose: live loaded model wrapper owning LlmWeights, LlmEngine (+ optional Vulkan GPU backend), KV prefix cache, and concurrency lock.
+// Responsibilities: serialize forward passes safely, reuse KV/recurrent prefixes across turns, track load latency & keep-alive expiration, and cleanly dispose native Vulkan/mmap handles.
+using System.Diagnostics;
+using Tedd.LLM.Cli.Models;
+using Tedd.LLM.Model;
+using Tedd.LLM.Vulkan;
+
+namespace Tedd.LLM.Cli.Runtime;
+
+public sealed class LoadedModel : IDisposable
+{
+    public LocalModelEntry Entry { get; }
+    public LlmWeights Weights { get; }
+    public LlmEngine Engine { get; }
+    public int ContextLength { get; }
+    public int DecodeThreads { get; }
+    public int BatchThreads { get; }
+    public int RequestedGpuLayers { get; }
+    public string GpuDiagnostic { get; }
+    public long LoadDurationNs { get; }
+    public long SizeVramBytes => Engine.IsGpuActive ? Entry.Size : 0;
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+
+    public SemaphoreSlim ExecutionLock { get; } = new(1, 1);
+
+    // Prefix cache (must only be touched while holding ExecutionLock).
+    public LlmSequenceState CachedSequence { get; set; }
+    public int[] CachedTokens { get; set; } = [];
+
+    private bool _disposed;
+
+    private LoadedModel(
+        LocalModelEntry entry,
+        LlmWeights weights,
+        LlmEngine engine,
+        int contextLength,
+        int decodeThreads,
+        int batchThreads,
+        int requestedGpuLayers,
+        string gpuDiagnostic,
+        long loadDurationNs,
+        DateTimeOffset expiresAtUtc)
+    {
+        Entry = entry;
+        Weights = weights;
+        Engine = engine;
+        ContextLength = contextLength;
+        DecodeThreads = decodeThreads;
+        BatchThreads = batchThreads;
+        RequestedGpuLayers = requestedGpuLayers;
+        GpuDiagnostic = gpuDiagnostic;
+        LoadDurationNs = loadDurationNs;
+        ExpiresAtUtc = expiresAtUtc;
+    }
+
+    public static LoadedModel Load(
+        LocalModelEntry entry,
+        int? requestedContext = null,
+        int? requestedGpuLayers = null,
+        int? decodeThreads = null,
+        int? batchThreads = null,
+        TimeSpan? keepAlive = null)
+    {
+        var sw = Stopwatch.StartNew();
+        var weights = LlmWeights.Load(entry.ModelPath);
+        try
+        {
+            var nativeCtx = weights.Params.ContextLength > 0 ? weights.Params.ContextLength : 4096;
+            var defaultCtx = Math.Min(nativeCtx, GetDefaultContextLength());
+            var ctx = requestedContext switch
+            {
+                null => defaultCtx,
+                0 => nativeCtx,
+                int v when v > 0 => v,
+                _ => defaultCtx
+            };
+            ctx = Math.Max(64, ctx);
+
+            var defaultThreads = Math.Max(1, Environment.ProcessorCount / 2);
+            var dThreads = decodeThreads.HasValue && decodeThreads.Value > 0 ? decodeThreads.Value : defaultThreads;
+            var bThreads = batchThreads.HasValue && batchThreads.Value > 0 ? batchThreads.Value : Math.Max(dThreads, Environment.ProcessorCount);
+            var ngl = requestedGpuLayers ?? -1;
+
+            VulkanComputeBackend gpu = null;
+            string gpuDiag = null;
+            if (ngl != 0)
+            {
+                // Request full offload when ngl < 0 or ngl >= BlockCount.
+                var effectiveNgl = ngl < 0 || ngl >= weights.Params.BlockCount ? -1 : ngl;
+                gpu = VulkanComputeBackend.TryCreate(weights, effectiveNgl, out gpuDiag);
+            }
+            else
+            {
+                gpuDiag = "CPU-only mode requested.";
+            }
+
+            var engine = new LlmEngine(weights, ctx, dThreads, bThreads, gpu);
+            sw.Stop();
+            var loadNs = (long)(sw.Elapsed.TotalSeconds * 1_000_000_000.0);
+
+            var expiry = ComputeExpiry(keepAlive ?? GetDefaultKeepAlive());
+            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, expiry);
+        }
+        catch
+        {
+            weights.Dispose();
+            throw;
+        }
+    }
+
+    public bool MatchesConfig(int? requestedCtx, int? requestedGpuLayers, int? requestedThreads)
+    {
+        if (requestedCtx.HasValue && requestedCtx.Value > 0 && requestedCtx.Value > ContextLength)
+            return false;
+        if (requestedGpuLayers.HasValue)
+        {
+            var wantGpu = requestedGpuLayers.Value != 0;
+            var hadGpuRequest = RequestedGpuLayers != 0;
+            if (wantGpu != hadGpuRequest)
+                return false;
+        }
+        if (requestedThreads.HasValue && requestedThreads.Value > 0 && requestedThreads.Value != DecodeThreads)
+            return false;
+        return true;
+    }
+
+    public void Touch(TimeSpan? keepAlive)
+    {
+        ExpiresAtUtc = ComputeExpiry(keepAlive ?? GetDefaultKeepAlive());
+    }
+
+    public static DateTimeOffset ComputeExpiry(TimeSpan keepAlive)
+    {
+        if (keepAlive < TimeSpan.Zero)
+            return DateTimeOffset.MaxValue;
+        if (keepAlive == TimeSpan.Zero)
+            return DateTimeOffset.UtcNow;
+        return DateTimeOffset.UtcNow + keepAlive;
+    }
+
+    public static TimeSpan ParseKeepAlive(string raw, TimeSpan fallback)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        var s = raw.Trim().ToLowerInvariant();
+        if (s is "-1" or "infinite" or "forever") return TimeSpan.FromMilliseconds(-1);
+        if (s is "0" or "0s" or "0m") return TimeSpan.Zero;
+
+        if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var secs))
+            return secs < 0 ? TimeSpan.FromMilliseconds(-1) : TimeSpan.FromSeconds(secs);
+
+        // Parse Go-style duration like "5m", "30s", "2h", "1h30m", "500ms".
+        double totalSec = 0;
+        var i = 0;
+        var parsedAny = false;
+        while (i < s.Length)
+        {
+            var numStart = i;
+            if (s[i] == '-') i++;
+            while (i < s.Length && (char.IsAsciiDigit(s[i]) || s[i] == '.')) i++;
+            if (i == numStart) break;
+            var val = double.Parse(s[numStart..i], System.Globalization.CultureInfo.InvariantCulture);
+            var unitStart = i;
+            while (i < s.Length && char.IsAsciiLetter(s[i])) i++;
+            var unit = s[unitStart..i];
+            totalSec += unit switch
+            {
+                "ms" => val / 1000.0,
+                "s" or "" => val,
+                "m" => val * 60.0,
+                "h" => val * 3600.0,
+                _ => val
+            };
+            parsedAny = true;
+        }
+        if (!parsedAny) return fallback;
+        return totalSec < 0 ? TimeSpan.FromMilliseconds(-1) : TimeSpan.FromSeconds(totalSec);
+    }
+
+    public static TimeSpan GetDefaultKeepAlive()
+    {
+        var env = Environment.GetEnvironmentVariable("OLLAMA_KEEP_ALIVE");
+        return string.IsNullOrWhiteSpace(env) ? TimeSpan.FromMinutes(5) : ParseKeepAlive(env, TimeSpan.FromMinutes(5));
+    }
+
+    public static int GetDefaultContextLength()
+    {
+        var env = Environment.GetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH");
+        return int.TryParse(env, out var v) && v >= 64 ? v : 4096;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CachedSequence?.Dispose();
+        CachedSequence = null;
+        Engine.Dispose();
+        Weights.Dispose();
+        ExecutionLock.Dispose();
+    }
+}

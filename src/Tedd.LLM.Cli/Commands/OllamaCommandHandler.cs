@@ -1,0 +1,910 @@
+// Purpose: Ollama-compatible CLI subcommand handler (serve, start, run, pull, create, list/ls, show, ps, cp, rm, stop, push).
+// Responsibilities: provide exact Ollama CLI ergonomics with seamless fallback between running server (OLLAMA_HOST) and zero-daemon in-process execution.
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Tedd.LLM.Cli.Models;
+using Tedd.LLM.Cli.Runtime;
+using Tedd.LLM.Cli.Sampling;
+using Tedd.LLM.Cli.Server;
+using Tedd.LLM.Cli.Templates;
+
+namespace Tedd.LLM.Cli.Commands;
+
+public static class OllamaCommandHandler
+{
+    public static async Task<int> ExecuteAsync(string command, string[] args, bool llamaServerDefaults, CancellationToken ct)
+    {
+        return command.ToLowerInvariant() switch
+        {
+            "serve" or "start" or "server" => await RunServeAsync(args, llamaServerDefaults || command.Equals("server", StringComparison.OrdinalIgnoreCase), ct),
+            "run" => await RunInteractiveOrPromptAsync(args, ct),
+            "pull" => await RunPullAsync(args, ct),
+            "create" => await RunCreateAsync(args, ct),
+            "list" or "ls" => await RunListAsync(ct),
+            "show" => await RunShowAsync(args, ct),
+            "ps" => await RunPsAsync(ct),
+            "cp" => await RunCopyAsync(args, ct),
+            "rm" => await RunRemoveAsync(args, ct),
+            "stop" => await RunStopAsync(args, ct),
+            "push" => RunPush(args),
+            _ => throw new ArgumentException($"Unknown command '{command}'.")
+        };
+    }
+
+    public static async Task<int> RunServeAsync(string[] args, bool llamaServerMode, CancellationToken ct)
+    {
+        var opts = LlamaCliOptions.Parse(args);
+        if (opts.ShowHelp)
+        {
+            PrintServeHelp(llamaServerMode);
+            return 0;
+        }
+
+        var defaultPort = llamaServerMode ? 8080 : 11434;
+        var (host, port) = LlamaCliOptions.ResolveListenAddress(opts.Host, opts.Port, defaultPort);
+
+        var store = new ModelStore();
+        store.EnsureDirectories();
+        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch);
+
+        // Preload model if specified (-m or -hf, common for llama-server drop-in usage).
+        var preloadRef = opts.Model;
+        if (string.IsNullOrWhiteSpace(preloadRef) && !string.IsNullOrWhiteSpace(opts.HfRepo))
+            preloadRef = opts.HfRepo.StartsWith("hf.co/", StringComparison.OrdinalIgnoreCase) ? opts.HfRepo : "hf.co/" + opts.HfRepo;
+
+        if (!string.IsNullOrWhiteSpace(preloadRef))
+        {
+            if (store.Resolve(preloadRef) == null && !File.Exists(preloadRef))
+            {
+                Console.Error.WriteLine($"Pulling '{preloadRef}'...");
+                var puller = new ModelPuller(store);
+                await puller.PullAsync(preloadRef, PrintCliPullProgress, ct);
+                Console.Error.WriteLine();
+            }
+
+            var keepForever = TimeSpan.FromMilliseconds(-1);
+            var loaded = manager.GetOrLoad(preloadRef, out _, opts.ContextSize, opts.GpuLayers, opts.Threads, keepForever);
+            manager.DefaultModelName = loaded.Entry.Name;
+            if (!opts.Quiet)
+                Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength})");
+        }
+
+        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose);
+        server.Start();
+
+        if (!opts.Quiet)
+        {
+            Console.Error.WriteLine($"Tedd.LLM server v{ApiServer.ServerVersion} listening on {server.BaseUrl}");
+            Console.Error.WriteLine($"  Ollama API:  {server.BaseUrl}/api/generate, /api/chat, /api/tags, /api/ps");
+            Console.Error.WriteLine($"  OpenAI API:  {server.BaseUrl}/v1/chat/completions, /v1/completions, /v1/models");
+            Console.Error.WriteLine($"  llama.cpp:   {server.BaseUrl}/completion, /tokenize, /detokenize, /health");
+            Console.Error.WriteLine($"  Models dir:  {store.PrimaryRoot}");
+        }
+
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+        catch (OperationCanceledException) { }
+
+        if (!opts.Quiet)
+            Console.Error.WriteLine("Shutting down server...");
+        return 0;
+    }
+
+    private static async Task<int> RunInteractiveOrPromptAsync(string[] args, CancellationToken ct)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
+            Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think,");
+            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, -n <n>, --seed <n>, --system <msg>");
+            return args.Length == 0 ? 1 : 0;
+        }
+
+        string modelRef = null;
+        var promptParts = new List<string>();
+        var sampling = new SamplingParams();
+        int? ctxSize = null, threads = null, gpuLayers = null;
+        string systemPrompt = null;
+        bool verbose = false, insecure = false, raw = false, hideThinking = false;
+        bool? think = null;
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            var a = args[i];
+            string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"Missing value for '{a}'.");
+            switch (a)
+            {
+                case "--verbose": verbose = true; break;
+                case "--insecure": insecure = true; break;
+                case "--nowordwrap": break;
+                case "--raw": raw = true; break;
+                case "--hidethinking": case "--hide-thinking": hideThinking = true; break;
+                case "--think": think = true; break;
+                case "--no-think": think = false; break;
+                case "--keepalive": _ = Next(); break;
+                case "--format":
+                {
+                    var f = Next();
+                    if (string.Equals(f, "json", StringComparison.OrdinalIgnoreCase)) sampling.JsonFormat = true;
+                    else if (f.TrimStart().StartsWith('{')) sampling.JsonSchemaText = f;
+                    break;
+                }
+                case "-c": case "--ctx-size": ctxSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-t": case "--threads": threads = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-ngl": case "--n-gpu-layers": case "--gpu-layers":
+                {
+                    var v = Next().Trim().ToLowerInvariant();
+                    gpuLayers = v is "all" or "auto" ? -1 : int.Parse(v, CultureInfo.InvariantCulture);
+                    break;
+                }
+                case "--temp": case "--temperature": sampling.Temperature = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--top-k": sampling.TopK = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--top-p": sampling.TopP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--min-p": sampling.MinP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--repeat-penalty": sampling.RepeatPenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--seed": case "-s": sampling.Seed = long.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-n": case "--num-predict": case "--n-predict": sampling.MaxTokens = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--system": case "-sys": systemPrompt = Next(); break;
+                case "--grammar": sampling.GrammarText = Next(); break;
+                case "--grammar-file": sampling.GrammarText = await File.ReadAllTextAsync(Next(), ct); break;
+                case "-j": case "--json-schema": sampling.JsonSchemaText = Next(); break;
+                default:
+                    if (a.StartsWith('-'))
+                        throw new ArgumentException($"Unknown option '{a}' for 'run'.");
+                    if (modelRef == null) modelRef = a;
+                    else promptParts.Add(a);
+                    break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(modelRef))
+        {
+            Console.Error.WriteLine("Error: model name or GGUF file path is required.");
+            return 1;
+        }
+
+        var store = new ModelStore();
+        var entry = store.Resolve(modelRef);
+        if (entry == null)
+        {
+            if (modelRef.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine($"Error: GGUF model file not found: '{modelRef}'");
+                return 1;
+            }
+
+            Console.Error.WriteLine($"pulling {modelRef}...");
+            var puller = new ModelPuller(store, insecure);
+            entry = await puller.PullAsync(modelRef, PrintCliPullProgress, ct);
+            Console.Error.WriteLine();
+        }
+
+        // Apply Modelfile defaults underneath CLI overrides.
+        var effectiveSampling = new SamplingParams();
+        int? mfCtx = null, mfGpu = null, mfTh = null, mfBatch = null;
+        if (entry.Parameters.Count > 0)
+        {
+            var mf = new ParsedModelfile();
+            foreach (var (k, vals) in entry.Parameters)
+                foreach (var v in vals) mf.AddParameter(k, v);
+            mf.ApplyParametersTo(effectiveSampling, ref mfCtx, ref mfGpu, ref mfTh, ref mfBatch);
+        }
+        // Copy explicit CLI values onto defaults.
+        effectiveSampling.Temperature = sampling.Temperature;
+        effectiveSampling.TopK = sampling.TopK;
+        effectiveSampling.TopP = sampling.TopP;
+        effectiveSampling.MinP = sampling.MinP;
+        effectiveSampling.RepeatPenalty = sampling.RepeatPenalty;
+        effectiveSampling.Seed = sampling.Seed;
+        effectiveSampling.MaxTokens = sampling.MaxTokens;
+        effectiveSampling.GrammarText = sampling.GrammarText;
+        effectiveSampling.JsonSchemaText = sampling.JsonSchemaText;
+        effectiveSampling.JsonFormat = sampling.JsonFormat;
+        effectiveSampling.StopSequences.AddRange(sampling.StopSequences);
+
+        ctxSize ??= mfCtx;
+        gpuLayers ??= mfGpu;
+        threads ??= mfTh;
+        systemPrompt ??= entry.SystemPrompt;
+
+        using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1));
+        if (verbose)
+            Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
+
+        // Determine if single-shot (CLI prompt or piped stdin) vs interactive REPL.
+        string pipedStdin = null;
+        if (Console.IsInputRedirected)
+            pipedStdin = await Console.In.ReadToEndAsync(ct);
+
+        var cliPrompt = string.Join(' ', promptParts);
+        if (!string.IsNullOrEmpty(cliPrompt) || !string.IsNullOrEmpty(pipedStdin))
+        {
+            var combined = string.IsNullOrEmpty(pipedStdin)
+                ? cliPrompt
+                : string.IsNullOrEmpty(cliPrompt) ? pipedStdin : $"{cliPrompt}\n{pipedStdin}";
+
+            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, effectiveSampling, raw, think, hideThinking, ct);
+            Console.WriteLine();
+            if (verbose) PrintOllamaVerboseStats(res);
+            return 0;
+        }
+
+        // Interactive Ollama REPL.
+        var history = new List<ChatMessage>(entry.Messages);
+        var activeModel = loaded;
+        var activeSystem = systemPrompt;
+        var activeTemplate = entry.Template;
+        var activeSampling = effectiveSampling;
+        var keepHistory = !string.Equals(Environment.GetEnvironmentVariable("OLLAMA_NOHISTORY"), "1", StringComparison.Ordinal);
+
+        Console.Error.WriteLine($"Running {activeModel.Entry.Name} ({activeModel.Engine.PlacementDescription}, ctx={activeModel.ContextLength})");
+        Console.Error.WriteLine("Send a message (/? for help, /bye to exit)");
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                Console.Write(">>> ");
+                var input = ReadReplInput();
+                if (input == null) break;
+                var trimmed = input.Trim();
+                if (trimmed.Length == 0) continue;
+
+                if (trimmed.StartsWith('/'))
+                {
+                    if (trimmed is "/bye" or "/exit" or "/quit") break;
+                    if (trimmed is "/?" or "/help") { PrintReplHelp(); continue; }
+                    if (trimmed == "/clear")
+                    {
+                        history.Clear();
+                        Console.Error.WriteLine("Cleared session context");
+                        continue;
+                    }
+                    if (trimmed.StartsWith("/set ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        HandleReplSet(trimmed[5..].Trim(), activeSampling, ref activeSystem, ref activeTemplate, ref verbose, ref keepHistory, ref think);
+                        continue;
+                    }
+                    if (trimmed.StartsWith("/show", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var sub = trimmed.Length > 5 ? trimmed[5..].Trim() : "info";
+                        PrintModelShow(activeModel.Entry, sub);
+                        continue;
+                    }
+                    if (trimmed.StartsWith("/save ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var saveName = trimmed[6..].Trim();
+                        var mf = new ParsedModelfile
+                        {
+                            From = activeModel.Entry.IsExternalFile ? activeModel.Entry.ModelPath : activeModel.Entry.Name,
+                            System = activeSystem,
+                            Template = activeTemplate,
+                        };
+                        mf.AddParameter("temperature", activeSampling.Temperature.ToString(CultureInfo.InvariantCulture));
+                        mf.AddParameter("top_k", activeSampling.TopK.ToString(CultureInfo.InvariantCulture));
+                        mf.AddParameter("top_p", activeSampling.TopP.ToString(CultureInfo.InvariantCulture));
+                        store.CreateFromModelfile(saveName, mf);
+                        Console.Error.WriteLine($"Created new model '{saveName}'");
+                        continue;
+                    }
+                    if (trimmed.StartsWith("/load ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var newName = trimmed[6..].Trim();
+                        var newEntry = store.Resolve(newName);
+                        if (newEntry == null)
+                        {
+                            Console.Error.WriteLine($"Error: model '{newName}' not found.");
+                            continue;
+                        }
+                        var nextLoaded = LoadedModel.Load(newEntry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1));
+                        if (!ReferenceEquals(activeModel, loaded)) activeModel.Dispose();
+                        activeModel = nextLoaded;
+                        history.Clear();
+                        activeSystem = newEntry.SystemPrompt;
+                        activeTemplate = newEntry.Template;
+                        Console.Error.WriteLine($"Loaded model '{newEntry.Name}' ({activeModel.Engine.PlacementDescription})");
+                        continue;
+                    }
+                    Console.Error.WriteLine($"Unknown command '{trimmed}'. Type /? for help.");
+                    continue;
+                }
+
+                history.Add(new ChatMessage("user", input));
+                var res = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, think, hideThinking, ct);
+                Console.WriteLine();
+                Console.WriteLine();
+                if (verbose) PrintOllamaVerboseStats(res);
+
+                if (keepHistory)
+                    history.Add(new ChatMessage("assistant", res.Content));
+                else
+                    history.Clear();
+            }
+        }
+        finally
+        {
+            if (!ReferenceEquals(activeModel, loaded))
+                activeModel.Dispose();
+        }
+
+        return 0;
+    }
+
+    private static async Task<GenerationResult> RunSingleTurnAsync(
+        LoadedModel loaded,
+        IReadOnlyList<ChatMessage> messages,
+        string systemPrompt,
+        string customTemplate,
+        SamplingParams sampling,
+        bool raw,
+        bool? think,
+        bool hideThinking,
+        CancellationToken ct)
+    {
+        var turnSampling = sampling.Clone();
+        string prompt;
+        if (raw)
+        {
+            prompt = messages.Count > 0 ? messages[^1].Content : string.Empty;
+        }
+        else
+        {
+            prompt = ChatTemplateEngine.FormatChat(loaded.Weights, messages, systemPrompt, customTemplate, think: think);
+            var kind = ChatTemplateEngine.Detect(loaded.Weights);
+            foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(kind))
+                turnSampling.StopSequences.Add(s);
+        }
+
+        var inThink = false;
+        var pending = string.Empty;
+        var res = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest
+        {
+            Prompt = prompt,
+            ParseSpecial = true,
+            Sampling = turnSampling
+        }, chunk =>
+        {
+            if (!hideThinking)
+            {
+                Console.Write(chunk);
+                return Task.CompletedTask;
+            }
+
+            pending += chunk;
+            while (pending.Length > 0)
+            {
+                if (!inThink)
+                {
+                    var openIdx = pending.IndexOf("<think>", StringComparison.Ordinal);
+                    if (openIdx >= 0)
+                    {
+                        if (openIdx > 0) Console.Write(pending[..openIdx]);
+                        pending = pending[(openIdx + 7)..];
+                        inThink = true;
+                        continue;
+                    }
+                    var keep = Math.Min(pending.Length, 6);
+                    var emit = pending.Length - keep;
+                    if (emit > 0) { Console.Write(pending[..emit]); pending = pending[emit..]; }
+                    break;
+                }
+                else
+                {
+                    var closeIdx = pending.IndexOf("</think>", StringComparison.Ordinal);
+                    if (closeIdx >= 0)
+                    {
+                        pending = pending[(closeIdx + 8)..].TrimStart('\r', '\n');
+                        inThink = false;
+                        continue;
+                    }
+                    if (pending.Length > 8) pending = pending[^8..];
+                    break;
+                }
+            }
+            return Task.CompletedTask;
+        }, freshlyLoaded: false, ct);
+
+        if (hideThinking && !inThink && pending.Length > 0)
+            Console.Write(pending);
+
+        return res;
+    }
+
+    private static async Task<int> RunPullAsync(string[] args, CancellationToken ct)
+    {
+        var insecure = false;
+        string modelRef = null;
+        foreach (var a in args)
+        {
+            if (a == "--insecure") insecure = true;
+            else if (a is "-h" or "--help")
+            {
+                Console.WriteLine("Usage: tedd-llm pull <model|hf.co/owner/repo[:quant]|https://.../model.gguf> [--insecure]");
+                return 0;
+            }
+            else if (!a.StartsWith('-')) modelRef = a;
+        }
+
+        if (string.IsNullOrWhiteSpace(modelRef))
+        {
+            Console.Error.WriteLine("Error: model name is required.");
+            return 1;
+        }
+
+        var store = new ModelStore();
+        var puller = new ModelPuller(store, insecure);
+        await puller.PullAsync(modelRef, PrintCliPullProgress, ct);
+        Console.Error.WriteLine();
+        return 0;
+    }
+
+    private static async Task<int> RunCreateAsync(string[] args, CancellationToken ct)
+    {
+        string modelName = null;
+        string modelfilePath = "Modelfile";
+        for (var i = 0; i < args.Length; i++)
+        {
+            var a = args[i];
+            if (a is "-f" or "--file")
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException("Missing path after -f.");
+                modelfilePath = args[++i];
+            }
+            else if (a is "-q" or "--quantize")
+            {
+                if (i + 1 < args.Length) i++; // accepted for drop-in flag parity
+            }
+            else if (a is "-h" or "--help")
+            {
+                Console.WriteLine("Usage: tedd-llm create <model> -f <Modelfile>");
+                return 0;
+            }
+            else if (!a.StartsWith('-'))
+            {
+                modelName = a;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(modelName))
+        {
+            Console.Error.WriteLine("Error: model name is required. Usage: tedd-llm create <model> -f <Modelfile>");
+            return 1;
+        }
+        if (!File.Exists(modelfilePath))
+        {
+            Console.Error.WriteLine($"Error: Modelfile not found: '{modelfilePath}'");
+            return 1;
+        }
+
+        var fullMfPath = Path.GetFullPath(modelfilePath);
+        var mfText = await File.ReadAllTextAsync(fullMfPath, ct);
+
+        // If a server is already running on OLLAMA_HOST, forward create so remote/custom-dir servers update seamlessly.
+        using var client = new OllamaHttpClient(OllamaHttpClient.ResolveClientBaseUrl());
+        if (await client.IsReachableAsync(ct))
+        {
+            await client.PostNdjsonAsync("/api/create", new
+            {
+                model = modelName,
+                name = modelName,
+                modelfile = mfText,
+                path = fullMfPath,
+                stream = true
+            }, el =>
+            {
+                if (el.TryGetProperty("status", out var st))
+                    Console.WriteLine(st.GetString());
+            }, ct);
+            return 0;
+        }
+
+        var store = new ModelStore();
+        var mf = ModelfileParser.Parse(mfText);
+        Console.WriteLine("reading model metadata");
+        var entry = store.CreateFromModelfile(modelName, mf, Path.GetDirectoryName(fullMfPath));
+        Console.WriteLine($"writing manifest ({entry.Name})");
+        Console.WriteLine("success");
+        return 0;
+    }
+
+    private static async Task<int> RunListAsync(CancellationToken ct)
+    {
+        using var client = new OllamaHttpClient(OllamaHttpClient.ResolveClientBaseUrl());
+        if (await client.IsReachableAsync(ct))
+        {
+            using var doc = await client.GetJsonAsync("/api/tags", ct);
+            Console.WriteLine($"{"NAME",-40} {"ID",-14} {"SIZE",-12} {"MODIFIED"}");
+            if (doc.RootElement.TryGetProperty("models", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in arr.EnumerateArray())
+                {
+                    var name = m.TryGetProperty("name", out var n) ? n.GetString() : "";
+                    var digest = m.TryGetProperty("digest", out var d) ? d.GetString() ?? "" : "";
+                    var shortId = digest.Length > 12 ? digest[..12] : digest;
+                    var size = m.TryGetProperty("size", out var s) && s.TryGetInt64(out var sz) ? FormatSize(sz) : "";
+                    var mod = m.TryGetProperty("modified_at", out var ma) && DateTimeOffset.TryParse(ma.GetString(), out var dt)
+                        ? FormatRelativeTime(dt)
+                        : "";
+                    Console.WriteLine($"{name,-40} {shortId,-14} {size,-12} {mod}");
+                }
+            }
+            return 0;
+        }
+
+        var store = new ModelStore();
+        var models = store.ListModels();
+        Console.WriteLine($"{"NAME",-40} {"ID",-14} {"SIZE",-12} {"MODIFIED"}");
+        foreach (var m in models)
+        {
+            var shortId = m.Digest.Length > 12 ? m.Digest[..12] : m.Digest;
+            Console.WriteLine($"{m.Name,-40} {shortId,-14} {FormatSize(m.Size),-12} {FormatRelativeTime(m.ModifiedAt)}");
+        }
+        return 0;
+    }
+
+    private static Task<int> RunShowAsync(string[] args, CancellationToken ct)
+    {
+        string modelName = null;
+        string section = "info";
+        foreach (var a in args)
+        {
+            switch (a)
+            {
+                case "--license": section = "license"; break;
+                case "--modelfile": section = "modelfile"; break;
+                case "--parameters": section = "parameters"; break;
+                case "--system": section = "system"; break;
+                case "--template": section = "template"; break;
+                case "-h": case "--help":
+                    Console.WriteLine("Usage: tedd-llm show <model> [--license|--modelfile|--parameters|--system|--template]");
+                    return Task.FromResult(0);
+                default:
+                    if (!a.StartsWith('-')) modelName = a;
+                    break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(modelName))
+        {
+            Console.Error.WriteLine("Error: model name is required.");
+            return Task.FromResult(1);
+        }
+
+        var store = new ModelStore();
+        var entry = store.Resolve(modelName);
+        if (entry == null)
+        {
+            Console.Error.WriteLine($"Error: model '{modelName}' not found.");
+            return Task.FromResult(1);
+        }
+
+        PrintModelShow(entry, section);
+        return Task.FromResult(0);
+    }
+
+    private static async Task<int> RunPsAsync(CancellationToken ct)
+    {
+        Console.WriteLine($"{"NAME",-35} {"ID",-14} {"SIZE",-12} {"PROCESSOR",-14} {"UNTIL"}");
+        using var client = new OllamaHttpClient(OllamaHttpClient.ResolveClientBaseUrl());
+        if (!await client.IsReachableAsync(ct))
+            return 0;
+
+        using var doc = await client.GetJsonAsync("/api/ps", ct);
+        if (doc.RootElement.TryGetProperty("models", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in arr.EnumerateArray())
+            {
+                var name = m.TryGetProperty("name", out var n) ? n.GetString() : "";
+                var digest = m.TryGetProperty("digest", out var d) ? d.GetString() ?? "" : "";
+                var shortId = digest.Length > 12 ? digest[..12] : digest;
+                var size = m.TryGetProperty("size", out var s) && s.TryGetInt64(out var sz) ? sz : 0;
+                var vram = m.TryGetProperty("size_vram", out var sv) && sv.TryGetInt64(out var vr) ? vr : 0;
+                var proc = vram > 0 ? "100% GPU" : "100% CPU";
+                var until = m.TryGetProperty("expires_at", out var ex) ? ex.GetString() : "";
+                Console.WriteLine($"{name,-35} {shortId,-14} {FormatSize(size),-12} {proc,-14} {until}");
+            }
+        }
+        return 0;
+    }
+
+    private static Task<int> RunCopyAsync(string[] args, CancellationToken ct)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: tedd-llm cp <source> <destination>");
+            return Task.FromResult(1);
+        }
+        var store = new ModelStore();
+        if (!store.CopyModel(args[0], args[1]))
+        {
+            Console.Error.WriteLine($"Error: model '{args[0]}' not found.");
+            return Task.FromResult(1);
+        }
+        Console.WriteLine($"copied '{args[0]}' to '{args[1]}'");
+        return Task.FromResult(0);
+    }
+
+    private static async Task<int> RunRemoveAsync(string[] args, CancellationToken ct)
+    {
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine("Usage: tedd-llm rm <model> [model2...]");
+            return 1;
+        }
+
+        using var client = new OllamaHttpClient(OllamaHttpClient.ResolveClientBaseUrl());
+        var serverUp = await client.IsReachableAsync(ct);
+        var store = new ModelStore();
+        var exitCode = 0;
+
+        foreach (var name in args)
+        {
+            if (name.StartsWith('-')) continue;
+            try
+            {
+                if (serverUp)
+                {
+                    await client.DeleteJsonAsync("/api/delete", new { model = name, name }, ct);
+                    Console.WriteLine($"deleted '{name}'");
+                }
+                else if (store.DeleteModel(name))
+                {
+                    Console.WriteLine($"deleted '{name}'");
+                }
+                else
+                {
+                    Console.Error.WriteLine($"Error: model '{name}' not found.");
+                    exitCode = 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Error deleting '{name}': {ex.Message}");
+                exitCode = 1;
+            }
+        }
+        return exitCode;
+    }
+
+    private static async Task<int> RunStopAsync(string[] args, CancellationToken ct)
+    {
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine("Usage: tedd-llm stop <model>");
+            return 1;
+        }
+
+        using var client = new OllamaHttpClient(OllamaHttpClient.ResolveClientBaseUrl());
+        if (!await client.IsReachableAsync(ct))
+        {
+            Console.Error.WriteLine("No running server found.");
+            return 0;
+        }
+
+        foreach (var name in args)
+        {
+            await client.PostNdjsonAsync("/api/generate", new { model = name, prompt = "", keep_alive = 0, stream = false }, null, ct);
+        }
+        return 0;
+    }
+
+    private static int RunPush(string[] args)
+    {
+        Console.Error.WriteLine("Error: 'push' to remote registries is not supported by tedd-llm.");
+        return 1;
+    }
+
+    private static void PrintModelShow(LocalModelEntry entry, string section)
+    {
+        switch (section.ToLowerInvariant())
+        {
+            case "license":
+                Console.WriteLine(entry.License ?? "(no license stored)");
+                return;
+            case "modelfile":
+                Console.WriteLine(entry.ModelfileText);
+                return;
+            case "system":
+                Console.WriteLine(entry.SystemPrompt ?? string.Empty);
+                return;
+            case "template":
+                Console.WriteLine(entry.Template ?? string.Empty);
+                return;
+            case "parameters":
+                foreach (var (k, vals) in entry.Parameters)
+                    foreach (var v in vals)
+                        Console.WriteLine($"{k,-20} {v}");
+                return;
+            default:
+                var info = ModelStore.ReadModelInfo(entry.ModelPath);
+                Console.WriteLine("  Model");
+                Console.WriteLine($"    architecture        {entry.Family}");
+                if (!string.IsNullOrEmpty(entry.ParameterSize))
+                    Console.WriteLine($"    parameters          {entry.ParameterSize}");
+                if (info.TryGetValue($"{entry.Family}.context_length", out var ctx))
+                    Console.WriteLine($"    context length      {ctx}");
+                if (info.TryGetValue($"{entry.Family}.embedding_length", out var embd))
+                    Console.WriteLine($"    embedding length    {embd}");
+                if (info.TryGetValue($"{entry.Family}.block_count", out var blk))
+                    Console.WriteLine($"    layers              {blk}");
+                Console.WriteLine($"    quantization        {entry.QuantizationLevel}");
+                Console.WriteLine($"    path                {entry.ModelPath}");
+                Console.WriteLine($"    size                {FormatSize(entry.Size)}");
+                if (!string.IsNullOrEmpty(entry.SystemPrompt))
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("  System");
+                    Console.WriteLine($"    {entry.SystemPrompt}");
+                }
+                if (entry.Parameters.Count > 0)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("  Parameters");
+                    foreach (var (k, vals) in entry.Parameters)
+                        foreach (var v in vals)
+                            Console.WriteLine($"    {k,-20} {v}");
+                }
+                return;
+        }
+    }
+
+    private static string ReadReplInput()
+    {
+        var line = Console.ReadLine();
+        if (line == null) return null;
+        if (!line.TrimStart().StartsWith("\"\"\"", StringComparison.Ordinal))
+            return line;
+
+        var startIdx = line.IndexOf("\"\"\"", StringComparison.Ordinal) + 3;
+        var rest = line[startIdx..];
+        var sameLineEnd = rest.IndexOf("\"\"\"", StringComparison.Ordinal);
+        if (sameLineEnd >= 0) return rest[..sameLineEnd];
+
+        var sb = new StringBuilder(rest);
+        while (true)
+        {
+            Console.Write("... ");
+            var next = Console.ReadLine();
+            if (next == null) break;
+            var endIdx = next.IndexOf("\"\"\"", StringComparison.Ordinal);
+            if (endIdx >= 0)
+            {
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(next[..endIdx]);
+                break;
+            }
+            if (sb.Length > 0) sb.Append('\n');
+            sb.Append(next);
+        }
+        return sb.ToString();
+    }
+
+    private static void HandleReplSet(
+        string arg,
+        SamplingParams sampling,
+        ref string systemPrompt,
+        ref string template,
+        ref bool verbose,
+        ref bool keepHistory,
+        ref bool? think)
+    {
+        var parts = arg.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return;
+
+        switch (parts[0].ToLowerInvariant())
+        {
+            case "verbose": verbose = true; Console.Error.WriteLine("Set 'verbose' mode."); break;
+            case "quiet": verbose = false; Console.Error.WriteLine("Set 'quiet' mode."); break;
+            case "history": keepHistory = true; Console.Error.WriteLine("Enabled history."); break;
+            case "nohistory": keepHistory = false; Console.Error.WriteLine("Disabled history."); break;
+            case "think": think = true; Console.Error.WriteLine("Enabled thinking."); break;
+            case "nothink": think = false; Console.Error.WriteLine("Disabled thinking."); break;
+            case "noformat": sampling.JsonFormat = false; sampling.JsonSchemaText = null; Console.Error.WriteLine("Cleared output format."); break;
+            case "format":
+                if (parts.Length >= 2 && parts[1].Equals("json", StringComparison.OrdinalIgnoreCase))
+                {
+                    sampling.JsonFormat = true;
+                    Console.Error.WriteLine("Set format to 'json'.");
+                }
+                break;
+            case "system":
+                systemPrompt = arg.Length > 6 ? arg[6..].Trim() : string.Empty;
+                Console.Error.WriteLine("Set system message.");
+                break;
+            case "template":
+                template = arg.Length > 8 ? arg[8..].Trim() : string.Empty;
+                Console.Error.WriteLine("Set prompt template.");
+                break;
+            case "parameter":
+                if (parts.Length < 3) { Console.Error.WriteLine("Usage: /set parameter <name> <value>"); return; }
+                var mf = new ParsedModelfile();
+                mf.AddParameter(parts[1], parts[2]);
+                int? _c = null, _g = null, _t = null, _b = null;
+                mf.ApplyParametersTo(sampling, ref _c, ref _g, ref _t, ref _b);
+                Console.Error.WriteLine($"Set parameter '{parts[1]}' to '{parts[2]}'");
+                break;
+            default:
+                Console.Error.WriteLine($"Unknown /set option '{parts[0]}'.");
+                break;
+        }
+    }
+
+    private static void PrintReplHelp()
+    {
+        Console.Error.WriteLine("""
+            Available Commands:
+              /set parameter <key> <val>   Set temperature, top_k, top_p, min_p, repeat_penalty, seed, num_predict, stop
+              /set system <message>        Set system prompt
+              /set template <template>     Set custom prompt template
+              /set format json | /set noformat
+              /set think | /set nothink
+              /set history | /set nohistory
+              /set verbose | /set quiet
+              /show info|modelfile|parameters|system|template|license
+              /load <model>                Load a different model or GGUF path
+              /save <model>                Save current session settings as a model
+              /clear                       Clear conversation history
+              /bye                         Exit
+              /?, /help                    Show this help
+            Use triple quotes (\"\"\") for multiline input.
+            """);
+    }
+
+    private static void PrintServeHelp(bool llamaServerMode)
+    {
+        Console.WriteLine(llamaServerMode
+            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [--api-key <key>]"
+            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>]");
+        Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_CONTEXT_LENGTH, OLLAMA_ORIGINS");
+    }
+
+    internal static void PrintCliPullProgress(PullProgress p)
+    {
+        if (p.Total is > 0 && p.Completed.HasValue)
+        {
+            var pct = Math.Clamp(100.0 * p.Completed.Value / p.Total.Value, 0, 100);
+            Console.Error.Write($"\r{p.Status,-24} {pct,5:F1}%  {FormatSize(p.Completed.Value)} / {FormatSize(p.Total.Value)}   ");
+        }
+        else
+        {
+            Console.Error.Write($"\r{p.Status,-60}");
+        }
+    }
+
+    private static void PrintOllamaVerboseStats(GenerationResult r)
+    {
+        var totalSec = r.TotalDurationNs / 1e9;
+        var loadMs = r.LoadDurationNs / 1e6;
+        var ppSec = r.PromptEvalDurationNs / 1e9;
+        var tgSec = r.EvalDurationNs / 1e9;
+        Console.Error.WriteLine($"total duration:       {totalSec:F3}s");
+        Console.Error.WriteLine($"load duration:        {loadMs:F2}ms");
+        Console.Error.WriteLine($"prompt eval count:    {r.PromptEvalCount} token(s)");
+        Console.Error.WriteLine($"prompt eval duration: {ppSec * 1000:F2}ms");
+        if (ppSec > 0) Console.Error.WriteLine($"prompt eval rate:     {r.PromptEvalCount / ppSec:F2} tokens/s");
+        Console.Error.WriteLine($"eval count:           {r.EvalCount} token(s)");
+        Console.Error.WriteLine($"eval duration:        {tgSec * 1000:F2}ms");
+        if (tgSec > 0) Console.Error.WriteLine($"eval rate:            {r.EvalCount / tgSec:F2} tokens/s");
+    }
+
+    public static string FormatSize(long bytes)
+    {
+        if (bytes >= 1L << 30) return string.Create(CultureInfo.InvariantCulture, $"{bytes / (double)(1L << 30):F1} GB");
+        if (bytes >= 1L << 20) return string.Create(CultureInfo.InvariantCulture, $"{bytes / (double)(1L << 20):F0} MB");
+        if (bytes >= 1L << 10) return string.Create(CultureInfo.InvariantCulture, $"{bytes / (double)(1L << 10):F0} KB");
+        return $"{bytes} B";
+    }
+
+    private static string FormatRelativeTime(DateTimeOffset dt)
+    {
+        var diff = DateTimeOffset.UtcNow - dt;
+        if (diff.TotalSeconds < 60) return "Just now";
+        if (diff.TotalMinutes < 60) return $"{(int)diff.TotalMinutes} minutes ago";
+        if (diff.TotalHours < 24) return $"{(int)diff.TotalHours} hours ago";
+        if (diff.TotalDays < 30) return $"{(int)diff.TotalDays} days ago";
+        return dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    }
+}

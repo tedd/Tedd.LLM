@@ -1,0 +1,247 @@
+name: Build and publish CLI releases
+
+# Each push and pull request: compile self-contained single-file tedd-llm CLI binaries for Windows, Linux, and macOS.
+# Tag push (v*), push to deploy with a changed <Version> in Directory.Build.props, or manual workflow dispatch:
+# publish all platform archives and SHA256SUMS.txt to GitHub Releases.
+
+on:
+  push:
+    branches: [main, deploy]
+    tags: ['v*']
+  pull_request:
+    branches: [main, deploy]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Create or update a GitHub Release with the compiled CLI binaries'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  detect-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Determine release version and publish eligibility
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PREVIOUS_REVISION: ${{ github.event.before }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          $propsPath = 'Directory.Build.props'
+          $current = [xml](Get-Content -LiteralPath $propsPath -Raw)
+          $version = [string]($current.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Version '$version' in Directory.Build.props must be MAJOR.MINOR.PATCH with an optional prerelease label."
+          }
+
+          $tag = "v$version"
+          $shouldPublish = $false
+
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+            $shouldPublish = $true
+          } elseif ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:DISPATCH_PUBLISH -eq 'true') {
+            $shouldPublish = $true
+          } elseif ($env:GITHUB_REF -ceq 'refs/heads/deploy') {
+            if ($env:PREVIOUS_REVISION -match '^0+$') {
+              $shouldPublish = $true
+            } elseif ($env:EVENT_NAME -eq 'push') {
+              $previousPath = git ls-tree --name-only $env:PREVIOUS_REVISION -- $propsPath
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the previous release commit.' }
+              if (-not $previousPath) {
+                $shouldPublish = $true
+              } else {
+                $previousText = git show "${env:PREVIOUS_REVISION}:$propsPath"
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the previous release version.' }
+                $previous = [xml](($previousText -join "`n").TrimStart([char]0xFEFF))
+                $previousVersion = [string]($previous.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+                $shouldPublish = $version -cne $previousVersion
+              }
+            }
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "should_publish=$($shouldPublish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+  build-cli:
+    needs: detect-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            archive: zip
+            exe: tedd-llm.exe
+            smoke_test: true
+          - rid: win-arm64
+            os: windows-latest
+            archive: zip
+            exe: tedd-llm.exe
+            smoke_test: false
+          - rid: linux-x64
+            os: ubuntu-latest
+            archive: tar.gz
+            exe: tedd-llm
+            smoke_test: true
+          - rid: linux-arm64
+            os: ubuntu-latest
+            archive: tar.gz
+            exe: tedd-llm
+            smoke_test: false
+          - rid: osx-arm64
+            os: macos-latest
+            archive: tar.gz
+            exe: tedd-llm
+            smoke_test: true
+          - rid: osx-x64
+            os: macos-latest
+            archive: tar.gz
+            exe: tedd-llm
+            smoke_test: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+          global-json-file: global.json
+      - name: Publish self-contained single-file CLI (${{ matrix.rid }})
+        shell: pwsh
+        env:
+          RID: ${{ matrix.rid }}
+          EXE: ${{ matrix.exe }}
+          ARCHIVE: ${{ matrix.archive }}
+          SMOKE_TEST: ${{ matrix.smoke_test }}
+        run: |
+          $stageDir = Join-Path $env:RUNNER_TEMP "tedd-llm-cli/$($env:RID)/stage"
+          $outDir   = Join-Path $env:RUNNER_TEMP "tedd-llm-cli/$($env:RID)/dist"
+          New-Item -ItemType Directory -Force -Path $stageDir, $outDir | Out-Null
+
+          dotnet publish src/Tedd.LLM.Cli/Tedd.LLM.Cli.csproj `
+            --configuration Release `
+            --runtime $env:RID `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            --output "$stageDir"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $($env:RID)." }
+
+          $binPath = Join-Path $stageDir $env:EXE
+          if (-not (Test-Path -LiteralPath $binPath)) { throw "Published binary missing: $binPath" }
+
+          if (-not $IsWindows) {
+            chmod +x "$binPath"
+          }
+
+          if ($env:SMOKE_TEST -eq 'true') {
+            & "$binPath" --version
+            if ($LASTEXITCODE -ne 0) { throw "Smoke test --version failed for $($env:RID)." }
+            & "$binPath" --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Smoke test --help failed for $($env:RID)." }
+          }
+
+          Copy-Item -LiteralPath 'LICENSE', 'README.md' -Destination $stageDir
+
+          $archiveName = "tedd-llm-$($env:RID).$($env:ARCHIVE)"
+          $archivePath = Join-Path $outDir $archiveName
+          if ($env:ARCHIVE -eq 'zip') {
+            Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $archivePath -Force
+          } else {
+            tar -czf "$archivePath" -C "$stageDir" .
+            if ($LASTEXITCODE -ne 0) { throw "tar packaging failed for $($env:RID)." }
+          }
+          Write-Host "Packaged $archivePath ($((Get-Item -LiteralPath $archivePath).Length) bytes)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.rid }}
+          path: ${{ runner.temp }}/tedd-llm-cli/${{ matrix.rid }}/dist/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [detect-release, build-cli]
+    if: needs.detect-release.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cli-*
+          path: ${{ runner.temp }}/tedd-llm-release
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'tedd-llm-release'
+          $files = Get-ChildItem -LiteralPath $dir -File | Sort-Object Name
+          if ($files.Count -lt 1) { throw 'No CLI release archives were downloaded.' }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $sumsPath = Join-Path $dir 'SHA256SUMS.txt'
+          Set-Content -LiteralPath $sumsPath -Value $lines -Encoding utf8NoBOM
+          Get-Content -LiteralPath $sumsPath
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.detect-release.outputs.tag }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'tedd-llm-release'
+          $assets = @(Get-ChildItem -LiteralPath $dir -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          $notes = @'
+          ## Tedd.LLM CLI (__TAG__)
+
+          Standalone pure-C# GGUF LLM command-line runner & HTTP server (Vulkan 1.2 GPU + AVX2/FMA CPU) — drop-in replacement for **Ollama** and **llama.cpp** (`llama-cli`, `llama-server`, `llama-bench`).
+
+          ### Quick Usage
+          - **Ollama mode:** `tedd-llm serve`, `tedd-llm pull qwen2.5:0.5b`, `tedd-llm run qwen2.5:0.5b`, `tedd-llm create`, `tedd-llm list`, `tedd-llm show`, `tedd-llm ps`, `tedd-llm rm`
+          - **llama.cpp mode:** `tedd-llm -m model.gguf -p "Hello" -n 128 --temp 0.7 -ngl 99`, `tedd-llm server -m model.gguf --port 8080`, `tedd-llm bench -m model.gguf`
+          - **Drop-in aliases:** Rename or symlink `tedd-llm` as `ollama`, `llama-cli`, `llama-server`, or `llama-bench`.
+
+          Verify downloads with `SHA256SUMS.txt`.
+          '@.Replace('__TAG__', $env:TAG)
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8NoBOM
+
+          gh release view "$env:TAG" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TAG" @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload assets to release $($env:TAG)." }
+          } else {
+            $isPrerelease = $env:VERSION -match '-'
+            $extra = if ($isPrerelease) { @('--prerelease') } else { @('--latest') }
+            gh release create "$env:TAG" @assets --title "Tedd.LLM $($env:TAG)" --notes-file "$notesFile" --generate-notes @extra
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub Release $($env:TAG)." }
+          }

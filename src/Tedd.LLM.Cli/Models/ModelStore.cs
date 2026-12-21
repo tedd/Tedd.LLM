@@ -1,0 +1,751 @@
+// Purpose: local GGUF & Ollama-compatible model registry managing manifests, blobs, Modelfile definitions, and read-only Ollama store discovery.
+// Responsibilities: resolve model names or direct .gguf paths, list/create/copy/delete/inspect models, and format Ollama-compatible model metadata.
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Tedd.LLM.Gguf;
+using Tedd.LLM.Cli.Templates;
+
+namespace Tedd.LLM.Cli.Models;
+
+public sealed class LocalModelEntry
+{
+    public string Name { get; init; }
+    public string ModelPath { get; init; }
+    public string Digest { get; init; }
+    public long Size { get; init; }
+    public DateTimeOffset ModifiedAt { get; init; }
+    public string SystemPrompt { get; init; }
+    public string Template { get; init; }
+    public string License { get; init; }
+    public Dictionary<string, List<string>> Parameters { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<ChatMessage> Messages { get; init; } = [];
+    public string ParentModel { get; init; } = string.Empty;
+    public string Family { get; init; } = "llama";
+    public string ParameterSize { get; init; } = string.Empty;
+    public string QuantizationLevel { get; init; } = string.Empty;
+    public string ModelfileText { get; init; } = string.Empty;
+    public bool IsExternalFile { get; init; }
+    public bool IsFromOllamaStore { get; init; }
+}
+
+public sealed class ModelStore
+{
+    private const string MediaTypeModel = "application/vnd.ollama.image.model";
+    private const string MediaTypeTemplate = "application/vnd.ollama.image.template";
+    private const string MediaTypeSystem = "application/vnd.ollama.image.system";
+    private const string MediaTypeParams = "application/vnd.ollama.image.params";
+    private const string MediaTypeLicense = "application/vnd.ollama.image.license";
+    private const string MediaTypeMessages = "application/vnd.ollama.image.messages";
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public string PrimaryRoot { get; }
+    public string OllamaReadOnlyRoot { get; }
+
+    public ModelStore(string explicitRoot = null, bool discoverOllamaStore = true)
+    {
+        var envModels = Environment.GetEnvironmentVariable("OLLAMA_MODELS");
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        if (!string.IsNullOrWhiteSpace(explicitRoot))
+        {
+            PrimaryRoot = Path.GetFullPath(explicitRoot);
+            OllamaReadOnlyRoot = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(envModels))
+        {
+            PrimaryRoot = Path.GetFullPath(envModels);
+            OllamaReadOnlyRoot = null;
+        }
+        else
+        {
+            PrimaryRoot = Path.Combine(home, ".tedd-llm", "models");
+            var ollamaDefault = Path.Combine(home, ".ollama", "models");
+            OllamaReadOnlyRoot = discoverOllamaStore && Directory.Exists(ollamaDefault) && !string.Equals(Path.GetFullPath(ollamaDefault), Path.GetFullPath(PrimaryRoot), StringComparison.OrdinalIgnoreCase)
+                ? ollamaDefault
+                : null;
+        }
+    }
+
+    public string ManifestsDir => Path.Combine(PrimaryRoot, "manifests");
+    public string BlobsDir => Path.Combine(PrimaryRoot, "blobs");
+
+    public void EnsureDirectories()
+    {
+        Directory.CreateDirectory(ManifestsDir);
+        Directory.CreateDirectory(BlobsDir);
+    }
+
+    /// <summary>Normalize a model reference into (registry, namespace, model, tag, displayName).</summary>
+    public static (string Registry, string Namespace, string Model, string Tag, string DisplayName) ParseModelName(string raw)
+    {
+        var name = (raw ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(name))
+            throw new ArgumentException("Model name cannot be empty.", nameof(raw));
+
+        // Strip leading scheme if someone passed https://hf.co/...
+        if (name.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) name = name[8..];
+        else if (name.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) name = name[7..];
+
+        string tag = "latest";
+        var lastSlash = name.LastIndexOf('/');
+        var colon = name.LastIndexOf(':');
+        if (colon > lastSlash)
+        {
+            tag = name[(colon + 1)..];
+            name = name[..colon];
+        }
+
+        var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string registry, ns, model;
+        if (parts.Length == 1)
+        {
+            registry = "registry.ollama.ai";
+            ns = "library";
+            model = parts[0].ToLowerInvariant();
+        }
+        else if (parts.Length == 2)
+        {
+            if (parts[0].Contains('.') || parts[0].Contains(':') || parts[0].Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                registry = parts[0].ToLowerInvariant();
+                ns = "library";
+                model = parts[1];
+            }
+            else
+            {
+                registry = "registry.ollama.ai";
+                ns = parts[0].ToLowerInvariant();
+                model = parts[1].ToLowerInvariant();
+            }
+        }
+        else
+        {
+            registry = parts[0].ToLowerInvariant();
+            ns = parts[1];
+            model = string.Join("_", parts[2..]);
+        }
+
+        if (registry is "huggingface.co" or "www.huggingface.co")
+            registry = "hf.co";
+
+        var display = registry == "registry.ollama.ai"
+            ? (ns == "library" ? $"{model}:{tag}" : $"{ns}/{model}:{tag}")
+            : $"{registry}/{ns}/{model}:{tag}";
+
+        return (registry, ns, model, tag, display);
+    }
+
+    public string GetManifestPath(string root, string registry, string ns, string model, string tag)
+        => Path.Combine(root, "manifests", SanitizePathSegment(registry), SanitizePathSegment(ns), SanitizePathSegment(model), SanitizePathSegment(tag));
+
+    public string GetBlobPath(string root, string digest)
+        => Path.Combine(root, "blobs", digest.Replace(':', '-'));
+
+    /// <summary>Resolve a user-supplied model argument (direct .gguf file path OR registered model name).</summary>
+    public LocalModelEntry Resolve(string nameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(nameOrPath))
+            return null;
+
+        // 1. Direct .gguf file path on disk?
+        if (File.Exists(nameOrPath))
+            return CreateEntryFromDirectFile(Path.GetFullPath(nameOrPath));
+
+        // 2. Look up in primary store first, then read-only Ollama store.
+        var (reg, ns, model, tag, display) = ParseModelName(nameOrPath);
+        var primaryManifest = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+        if (File.Exists(primaryManifest))
+            return LoadManifestEntry(PrimaryRoot, primaryManifest, display, isOllamaStore: false);
+
+        if (OllamaReadOnlyRoot != null)
+        {
+            var ollamaManifest = GetManifestPath(OllamaReadOnlyRoot, reg, ns, model, tag);
+            if (File.Exists(ollamaManifest))
+                return LoadManifestEntry(OllamaReadOnlyRoot, ollamaManifest, display, isOllamaStore: true);
+        }
+
+        // 3. Fallback case-insensitive match across listed models (handles exact or missing :latest).
+        foreach (var entry in ListModels())
+        {
+            if (string.Equals(entry.Name, display, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(entry.Name, nameOrPath, StringComparison.OrdinalIgnoreCase))
+                return entry;
+        }
+
+        return null;
+    }
+
+    public List<LocalModelEntry> ListModels()
+    {
+        var results = new Dictionary<string, LocalModelEntry>(StringComparer.OrdinalIgnoreCase);
+
+        void ScanRoot(string root, bool isOllamaStore)
+        {
+            if (string.IsNullOrEmpty(root)) return;
+            var manifestsRoot = Path.Combine(root, "manifests");
+            if (!Directory.Exists(manifestsRoot)) return;
+
+            foreach (var file in Directory.EnumerateFiles(manifestsRoot, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var rel = Path.GetRelativePath(manifestsRoot, file);
+                    var parts = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (parts.Length < 4) continue;
+                    var reg = parts[0];
+                    var ns = parts[1];
+                    var model = parts[2];
+                    var tag = parts[3];
+                    var display = reg == "registry.ollama.ai"
+                        ? (ns == "library" ? $"{model}:{tag}" : $"{ns}/{model}:{tag}")
+                        : $"{reg}/{ns}/{model}:{tag}";
+
+                    if (results.ContainsKey(display)) continue;
+                    var entry = LoadManifestEntry(root, file, display, isOllamaStore);
+                    if (entry != null)
+                        results[display] = entry;
+                }
+                catch
+                {
+                    // Skip corrupt or partial manifests gracefully.
+                }
+            }
+        }
+
+        ScanRoot(PrimaryRoot, isOllamaStore: false);
+        if (OllamaReadOnlyRoot != null)
+            ScanRoot(OllamaReadOnlyRoot, isOllamaStore: true);
+
+        return results.Values.OrderByDescending(m => m.ModifiedAt).ToList();
+    }
+
+    /// <summary>Create or overwrite a local model manifest from a parsed Modelfile (supporting FROM local.gguf or FROM existing-model).</summary>
+    public LocalModelEntry CreateFromModelfile(string modelName, ParsedModelfile mf, string baseDirectory = null)
+    {
+        if (string.IsNullOrWhiteSpace(mf.From))
+            throw new InvalidOperationException("Modelfile is missing required FROM directive.");
+
+        EnsureDirectories();
+        var (reg, ns, model, tag, display) = ParseModelName(modelName);
+
+        string ggufPath = null;
+        LocalModelEntry parent = null;
+        bool isExternal = false;
+
+        var candidatePath = mf.From;
+        if (!Path.IsPathRooted(candidatePath) && !string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            var rel = Path.Combine(baseDirectory, candidatePath);
+            if (File.Exists(rel)) candidatePath = rel;
+        }
+
+        if (File.Exists(candidatePath))
+        {
+            ggufPath = Path.GetFullPath(candidatePath);
+            isExternal = true;
+        }
+        else
+        {
+            parent = Resolve(mf.From)
+                ?? throw new FileNotFoundException($"Base model or GGUF file '{mf.From}' not found.");
+            ggufPath = parent.ModelPath;
+            isExternal = parent.IsExternalFile;
+        }
+
+        var fi = new FileInfo(ggufPath);
+        if (!fi.Exists)
+            throw new FileNotFoundException($"GGUF model file not found: '{ggufPath}'.", ggufPath);
+
+        // Quick validate that the file is a real GGUF before registering.
+        var (family, paramSize, quantLevel) = ProbeGgufDetails(ggufPath);
+
+        // Merge inherited parent metadata with Modelfile overrides.
+        var system = mf.System ?? parent?.SystemPrompt;
+        var template = mf.Template ?? parent?.Template;
+        var license = mf.License ?? parent?.License;
+
+        var mergedParams = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (parent != null)
+        {
+            foreach (var (k, v) in parent.Parameters)
+                mergedParams[k] = [.. v];
+        }
+        foreach (var (k, v) in mf.Parameters)
+            mergedParams[k] = [.. v];
+
+        var mergedMessages = new List<ChatMessage>();
+        if (parent != null) mergedMessages.AddRange(parent.Messages);
+        mergedMessages.AddRange(mf.Messages);
+
+        // Compute fast stable digest for external files (avoids reading multi-GB files on create),
+        // or reuse existing blob digest for blob-backed models.
+        var digest = ComputeFastFileDigest(ggufPath, fi.Length, fi.LastWriteTimeUtc);
+
+        var manifest = new StoredManifest
+        {
+            SchemaVersion = 2,
+            MediaType = "application/vnd.docker.distribution.manifest.v2+json",
+            ExternalModelPath = isExternal ? ggufPath : null,
+            ModelSize = fi.Length,
+            ModelDigest = digest,
+            ParentModel = parent?.Name ?? string.Empty,
+            Family = family,
+            ParameterSize = paramSize,
+            QuantizationLevel = quantLevel,
+            SystemPrompt = system,
+            Template = template,
+            License = license,
+            Parameters = mergedParams.Count > 0 ? mergedParams : null,
+            Messages = mergedMessages.Count > 0 ? mergedMessages : null,
+            Modelfile = mf.RawText,
+            Layers =
+            [
+                new StoredLayer
+                {
+                    MediaType = MediaTypeModel,
+                    Digest = isExternal ? digest : (parent?.Digest ?? digest),
+                    Size = fi.Length
+                }
+            ]
+        };
+
+        // If parent was blob-backed (e.g. from Ollama store), copy external path reference so it remains resolvable.
+        if (!isExternal && parent != null && parent.IsFromOllamaStore)
+            manifest.ExternalModelPath = ggufPath;
+
+        var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
+        File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest, JsonOpts), Encoding.UTF8);
+
+        return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
+    }
+
+    /// <summary>Register a pulled OCI manifest + blob digests in the primary store.</summary>
+    public LocalModelEntry SavePulledManifest(string modelName, string manifestJson)
+    {
+        EnsureDirectories();
+        var (reg, ns, model, tag, display) = ParseModelName(modelName);
+        var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
+        File.WriteAllText(manifestPath, manifestJson, Encoding.UTF8);
+        return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
+    }
+
+    public bool CopyModel(string sourceName, string destinationName)
+    {
+        var src = Resolve(sourceName);
+        if (src == null) return false;
+
+        var mf = new ParsedModelfile
+        {
+            From = src.IsExternalFile ? src.ModelPath : src.Name,
+            System = src.SystemPrompt,
+            Template = src.Template,
+            License = src.License,
+            RawText = string.IsNullOrWhiteSpace(src.ModelfileText) ? $"FROM {src.Name}\n" : src.ModelfileText
+        };
+        foreach (var (k, vals) in src.Parameters)
+            foreach (var v in vals) mf.AddParameter(k, v);
+        mf.Messages.AddRange(src.Messages);
+
+        // Direct manifest copy if source lives in our primary store and has OCI blobs.
+        var (sReg, sNs, sModel, sTag, _) = ParseModelName(sourceName);
+        var (dReg, dNs, dModel, dTag, _) = ParseModelName(destinationName);
+        var srcManifest = GetManifestPath(PrimaryRoot, sReg, sNs, sModel, sTag);
+        if (File.Exists(srcManifest))
+        {
+            var dstManifest = GetManifestPath(PrimaryRoot, dReg, dNs, dModel, dTag);
+            Directory.CreateDirectory(Path.GetDirectoryName(dstManifest)!);
+            File.Copy(srcManifest, dstManifest, overwrite: true);
+            return true;
+        }
+
+        CreateFromModelfile(destinationName, mf);
+        return true;
+    }
+
+    public bool DeleteModel(string modelName)
+    {
+        var (reg, ns, model, tag, _) = ParseModelName(modelName);
+        var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+        if (!File.Exists(manifestPath))
+            return false;
+
+        var oldDigests = ExtractReferencedDigests(manifestPath);
+        File.Delete(manifestPath);
+        CleanupEmptyParents(Path.GetDirectoryName(manifestPath), ManifestsDir);
+
+        // Garbage-collect unreferenced blobs inside PrimaryRoot/blobs (never touches external files or ~/.ollama).
+        if (oldDigests.Count > 0 && Directory.Exists(BlobsDir))
+        {
+            var stillUsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (Directory.Exists(ManifestsDir))
+            {
+                foreach (var mf in Directory.EnumerateFiles(ManifestsDir, "*", SearchOption.AllDirectories))
+                    foreach (var d in ExtractReferencedDigests(mf))
+                        stillUsed.Add(d);
+            }
+
+            foreach (var digest in oldDigests)
+            {
+                if (stillUsed.Contains(digest)) continue;
+                var blob = GetBlobPath(PrimaryRoot, digest);
+                if (File.Exists(blob))
+                {
+                    try { File.Delete(blob); } catch { }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static (string Family, string ParameterSize, string QuantizationLevel) ProbeGgufDetails(string ggufPath)
+    {
+        try
+        {
+            using var gguf = GgufFile.Open(ggufPath);
+            var family = gguf.GetString("general.architecture") ?? "llama";
+            var quant = gguf.GetString("general.file_type") ?? InferQuantizationFromTensors(gguf);
+            var paramSize = gguf.GetString("general.size_label") ?? EstimateParamSize(gguf);
+            return (family, paramSize, quant);
+        }
+        catch
+        {
+            return ("unknown", "", "");
+        }
+    }
+
+    public static Dictionary<string, object> ReadModelInfo(string ggufPath)
+    {
+        var info = new Dictionary<string, object>(StringComparer.Ordinal);
+        try
+        {
+            using var gguf = GgufFile.Open(ggufPath);
+            foreach (var (k, v) in gguf.Metadata)
+            {
+                // Skip huge tokenizer vocabulary/merge arrays in /api/show model_info (matches Ollama behavior).
+                if (k is "tokenizer.ggml.tokens" or "tokenizer.ggml.merges" or "tokenizer.ggml.scores" or "tokenizer.ggml.token_type")
+                    continue;
+                if (v is Array arr && arr.Length > 64)
+                    continue;
+                info[k] = v;
+            }
+        }
+        catch { }
+        return info;
+    }
+
+    private LocalModelEntry LoadManifestEntry(string root, string manifestPath, string displayName, bool isOllamaStore)
+    {
+        var json = File.ReadAllText(manifestPath, Encoding.UTF8);
+        using var doc = JsonDocument.Parse(json);
+        var el = doc.RootElement;
+
+        string modelPath = null;
+        string digest = null;
+        long size = 0;
+        bool isExternal = false;
+        string system = el.TryGetProperty("systemPrompt", out var sp) && sp.ValueKind == JsonValueKind.String ? sp.GetString() : null;
+        string template = el.TryGetProperty("template", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+        string license = el.TryGetProperty("license", out var lp) && lp.ValueKind == JsonValueKind.String ? lp.GetString() : null;
+        string parentModel = el.TryGetProperty("parentModel", out var pm) && pm.ValueKind == JsonValueKind.String ? pm.GetString() : string.Empty;
+        string family = el.TryGetProperty("family", out var fm) && fm.ValueKind == JsonValueKind.String ? fm.GetString() : null;
+        string paramSize = el.TryGetProperty("parameterSize", out var ps) && ps.ValueKind == JsonValueKind.String ? ps.GetString() : null;
+        string quantLevel = el.TryGetProperty("quantizationLevel", out var ql) && ql.ValueKind == JsonValueKind.String ? ql.GetString() : null;
+        string modelfile = el.TryGetProperty("modelfile", out var mfEl) && mfEl.ValueKind == JsonValueKind.String ? mfEl.GetString() : null;
+        var parameters = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var messages = new List<ChatMessage>();
+
+        if (el.TryGetProperty("parameters", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in paramsEl.EnumerateObject())
+            {
+                var vals = new List<string>();
+                if (p.Value.ValueKind == JsonValueKind.Array)
+                    foreach (var item in p.Value.EnumerateArray()) vals.Add(item.ToString());
+                else
+                    vals.Add(p.Value.ToString());
+                parameters[p.Name] = vals;
+            }
+        }
+
+        if (el.TryGetProperty("messages", out var msgsEl) && msgsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in msgsEl.EnumerateArray())
+            {
+                var r = m.TryGetProperty("role", out var re) ? re.GetString() : "user";
+                var c = m.TryGetProperty("content", out var ce) ? ce.GetString() : string.Empty;
+                messages.Add(new ChatMessage(r, c));
+            }
+        }
+
+        if (el.TryGetProperty("externalModelPath", out var extEl) && extEl.ValueKind == JsonValueKind.String)
+        {
+            modelPath = extEl.GetString();
+            isExternal = true;
+            if (el.TryGetProperty("modelDigest", out var md) && md.ValueKind == JsonValueKind.String)
+                digest = md.GetString();
+            if (el.TryGetProperty("modelSize", out var ms) && ms.TryGetInt64(out var sz))
+                size = sz;
+        }
+
+        // Parse standard Ollama OCI layers (works for pulled models & ~/.ollama/models!).
+        if (el.TryGetProperty("layers", out var layersEl) && layersEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var layer in layersEl.EnumerateArray())
+            {
+                var mediaType = layer.TryGetProperty("mediaType", out var mt) ? mt.GetString() ?? "" : "";
+                var layerDigest = layer.TryGetProperty("digest", out var dg) ? dg.GetString() ?? "" : "";
+                var layerSize = layer.TryGetProperty("size", out var szEl) && szEl.TryGetInt64(out var lsz) ? lsz : 0;
+
+                if (mediaType == MediaTypeModel && string.IsNullOrEmpty(modelPath) && !string.IsNullOrEmpty(layerDigest))
+                {
+                    var blobPath = GetBlobPath(root, layerDigest);
+                    if (File.Exists(blobPath))
+                    {
+                        modelPath = blobPath;
+                        digest = layerDigest;
+                        size = layerSize > 0 ? layerSize : new FileInfo(blobPath).Length;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(layerDigest))
+                {
+                    var blobPath = GetBlobPath(root, layerDigest);
+                    if (!File.Exists(blobPath)) continue;
+
+                    if (mediaType == MediaTypeTemplate && template == null)
+                        template = File.ReadAllText(blobPath, Encoding.UTF8);
+                    else if (mediaType == MediaTypeSystem && system == null)
+                        system = File.ReadAllText(blobPath, Encoding.UTF8);
+                    else if (mediaType == MediaTypeLicense && license == null)
+                        license = File.ReadAllText(blobPath, Encoding.UTF8);
+                    else if (mediaType == MediaTypeParams && parameters.Count == 0)
+                        ParseOllamaParamsBlob(File.ReadAllText(blobPath, Encoding.UTF8), parameters);
+                    else if (mediaType == MediaTypeMessages && messages.Count == 0)
+                        ParseOllamaMessagesBlob(File.ReadAllText(blobPath, Encoding.UTF8), messages);
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath))
+            return null;
+
+        if (size <= 0)
+            size = new FileInfo(modelPath).Length;
+
+        if (string.IsNullOrEmpty(family) || string.IsNullOrEmpty(quantLevel))
+        {
+            var probed = ProbeGgufDetails(modelPath);
+            family ??= probed.Family;
+            paramSize ??= probed.ParameterSize;
+            quantLevel ??= probed.QuantizationLevel;
+        }
+
+        var cleanDigest = (digest ?? ComputeFastFileDigest(modelPath, size, File.GetLastWriteTimeUtc(modelPath)))
+            .Replace("sha256:", "", StringComparison.OrdinalIgnoreCase);
+
+        return new LocalModelEntry
+        {
+            Name = displayName,
+            ModelPath = modelPath,
+            Digest = cleanDigest,
+            Size = size,
+            ModifiedAt = File.GetLastWriteTimeUtc(manifestPath),
+            SystemPrompt = system,
+            Template = template,
+            License = license,
+            Parameters = parameters,
+            Messages = messages,
+            ParentModel = parentModel,
+            Family = family ?? "llama",
+            ParameterSize = paramSize ?? string.Empty,
+            QuantizationLevel = quantLevel ?? string.Empty,
+            ModelfileText = modelfile ?? BuildSyntheticModelfile(modelPath, system, template, parameters),
+            IsExternalFile = isExternal,
+            IsFromOllamaStore = isOllamaStore,
+        };
+    }
+
+    private static LocalModelEntry CreateEntryFromDirectFile(string fullPath)
+    {
+        var fi = new FileInfo(fullPath);
+        var (family, paramSize, quant) = ProbeGgufDetails(fullPath);
+        var digest = ComputeFastFileDigest(fullPath, fi.Length, fi.LastWriteTimeUtc)
+            .Replace("sha256:", "", StringComparison.OrdinalIgnoreCase);
+
+        return new LocalModelEntry
+        {
+            Name = Path.GetFileName(fullPath),
+            ModelPath = fullPath,
+            Digest = digest,
+            Size = fi.Length,
+            ModifiedAt = fi.LastWriteTimeUtc,
+            Family = family,
+            ParameterSize = paramSize,
+            QuantizationLevel = quant,
+            ModelfileText = $"FROM \"{fullPath}\"\n",
+            IsExternalFile = true,
+            IsFromOllamaStore = false,
+        };
+    }
+
+    private static void ParseOllamaParamsBlob(string json, Dictionary<string, List<string>> target)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                var list = new List<string>();
+                if (p.Value.ValueKind == JsonValueKind.Array)
+                    foreach (var item in p.Value.EnumerateArray()) list.Add(item.ToString());
+                else
+                    list.Add(p.Value.ToString());
+                target[p.Name] = list;
+            }
+        }
+        catch { }
+    }
+
+    private static void ParseOllamaMessagesBlob(string json, List<ChatMessage> target)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var r = item.TryGetProperty("role", out var re) ? re.GetString() : "user";
+                var c = item.TryGetProperty("content", out var ce) ? ce.GetString() : string.Empty;
+                target.Add(new ChatMessage(r, c));
+            }
+        }
+        catch { }
+    }
+
+    private static string BuildSyntheticModelfile(string modelPath, string system, string template, Dictionary<string, List<string>> parameters)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"FROM {modelPath}");
+        if (!string.IsNullOrEmpty(template))
+            sb.AppendLine($"TEMPLATE \"\"\"{template}\"\"\"");
+        if (!string.IsNullOrEmpty(system))
+            sb.AppendLine($"SYSTEM \"\"\"{system}\"\"\"");
+        foreach (var (k, vals) in parameters)
+            foreach (var v in vals)
+                sb.AppendLine($"PARAMETER {k} {v}");
+        return sb.ToString();
+    }
+
+    private static List<string> ExtractReferencedDigests(string manifestPath)
+    {
+        var list = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+            if (doc.RootElement.TryGetProperty("externalModelPath", out var ext) && ext.ValueKind == JsonValueKind.String)
+                return list; // External files are never stored as managed blobs.
+            if (doc.RootElement.TryGetProperty("config", out var cfg) && cfg.TryGetProperty("digest", out var cd) && cd.ValueKind == JsonValueKind.String)
+                list.Add(cd.GetString());
+            if (doc.RootElement.TryGetProperty("layers", out var layers) && layers.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var l in layers.EnumerateArray())
+                    if (l.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String)
+                        list.Add(d.GetString());
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    private static void CleanupEmptyParents(string dir, string stopAt)
+    {
+        var stopFull = Path.GetFullPath(stopAt);
+        while (!string.IsNullOrEmpty(dir))
+        {
+            var curFull = Path.GetFullPath(dir);
+            if (string.Equals(curFull, stopFull, StringComparison.OrdinalIgnoreCase)) break;
+            if (Directory.Exists(curFull) && !Directory.EnumerateFileSystemEntries(curFull).Any())
+            {
+                try { Directory.Delete(curFull); } catch { break; }
+                dir = Path.GetDirectoryName(curFull);
+            }
+            else break;
+        }
+    }
+
+    private static string ComputeFastFileDigest(string path, long size, DateTime lastWriteUtc)
+    {
+        var payload = $"{Path.GetFullPath(path)}|{size}|{lastWriteUtc.Ticks}";
+        return "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
+    }
+
+    private static string InferQuantizationFromTensors(GgufFile gguf)
+    {
+        foreach (var t in gguf.Tensors.Values)
+        {
+            if (t.Name.EndsWith("ffn_gate.weight", StringComparison.Ordinal) || t.Name.EndsWith("attn_q.weight", StringComparison.Ordinal))
+                return t.Type.ToString();
+        }
+        return gguf.Tensors.Values.FirstOrDefault()?.Type.ToString() ?? "F32";
+    }
+
+    private static string EstimateParamSize(GgufFile gguf)
+    {
+        long total = 0;
+        foreach (var t in gguf.Tensors.Values)
+            total += t.ElementCount;
+        if (total >= 1_000_000_000)
+            return string.Create(CultureInfo.InvariantCulture, $"{total / 1e9:F1}B");
+        if (total >= 1_000_000)
+            return string.Create(CultureInfo.InvariantCulture, $"{total / 1e6:F0}M");
+        return string.Create(CultureInfo.InvariantCulture, $"{total / 1e3:F0}K");
+    }
+
+    private static string SanitizePathSegment(string seg)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(seg.Length);
+        foreach (var c in seg)
+            sb.Append(invalid.Contains(c) ? '_' : c);
+        return sb.ToString();
+    }
+
+    private sealed class StoredManifest
+    {
+        public int SchemaVersion { get; set; }
+        public string MediaType { get; set; }
+        public string ExternalModelPath { get; set; }
+        public long ModelSize { get; set; }
+        public string ModelDigest { get; set; }
+        public string ParentModel { get; set; }
+        public string Family { get; set; }
+        public string ParameterSize { get; set; }
+        public string QuantizationLevel { get; set; }
+        public string SystemPrompt { get; set; }
+        public string Template { get; set; }
+        public string License { get; set; }
+        public Dictionary<string, List<string>> Parameters { get; set; }
+        public List<ChatMessage> Messages { get; set; }
+        public string Modelfile { get; set; }
+        public List<StoredLayer> Layers { get; set; }
+    }
+
+    private sealed class StoredLayer
+    {
+        public string MediaType { get; set; }
+        public string Digest { get; set; }
+        public long Size { get; set; }
+    }
+}

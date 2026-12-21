@@ -27,6 +27,7 @@
       <a href="#architectures">Architectures</a>
       <a href="#backends">Backends</a>
       <a href="#serving">Serving</a>
+      <a href="#cli">CLI</a>
       <a href="#examples">Examples</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#quantization">Quantization</a>
@@ -44,14 +45,17 @@
         <p class="hero-evidence"><strong>848.8 tok/s GPU decode (1.12× native llama.cpp CUDA, 1.58× Ollama GPU, 2.71× LLamaSharp Vulkan)</strong> on SmolLM2-360M Q4_K_M with 64/64 exact greedy token parity. <a href="#benchmarks">Compare the measured workloads</a>.</p>
         <div class="hero-badges">
           <a href="https://www.nuget.org/packages/Tedd.LLM"><img src="https://img.shields.io/nuget/v/Tedd.LLM?logo=nuget&amp;label=NuGet" alt="NuGet package version" height="20"></a>
+          <a href="https://github.com/tedd/Tedd.LLM/releases/latest"><img src="https://img.shields.io/github/v/release/tedd/Tedd.LLM?label=CLI%20Release&amp;color=087f78" alt="Latest CLI GitHub release" height="20"></a>
           <a href="https://github.com/tedd/Tedd.LLM/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-087f78" alt="Apache 2.0 License" height="20"></a>
         </div>
         <div class="hero-actions">
-          <a class="button primary" href="#examples">Quick start ↓</a>
-          <a class="button secondary" href="#benchmarks">Compare performance ↓</a>
+          <a class="button primary" href="#cli">Download CLI ↓</a>
+          <a class="button secondary" href="#examples">Library quick start ↓</a>
+          <a class="button secondary" href="https://github.com/tedd/Tedd.LLM/releases/latest">GitHub Releases ↗</a>
         </div>
         <ul class="hero-checks">
           <li>.NET 8 · .NET 10 · .NET 11</li>
+          <li>Ollama &amp; llama.cpp drop-in CLI</li>
           <li>Zero llama.cpp / LLamaSharp binaries</li>
           <li>Apache-2.0</li>
         </ul>
@@ -234,6 +238,101 @@
           <h3>Cloneable GBNF grammar states</h3>
           <p>Compile a JSON or custom GBNF grammar once with <code>GbnfGrammar.Parse</code>, then call <code>sampler.Clone()</code> per concurrent batch slot and <code>sampler.Reset()</code> between turns with zero reparsing.</p>
         </article>
+      </div>
+    </section>
+
+    <section class="section-shell cli-section" id="cli">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">Command-line &amp; HTTP server</p>
+          <h2>Drop-in replacement for<br>Ollama &amp; llama.cpp.</h2>
+        </div>
+        <p>Run <code>tedd-llm</code> as a single self-contained binary with Ollama subcommands &amp; REST API (<code>/api/*</code>), OpenAI endpoints (<code>/v1/*</code>), and <code>llama-cli</code> / <code>llama-server</code> / <code>llama-bench</code> flags—or symlink it as <code>ollama</code>, <code>llama-cli</code>, or <code>llama-server</code>.</p>
+      </div>
+
+      <div class="cli-download-grid">
+        <article class="cli-platform-card">
+          <span class="step">Windows</span>
+          <h3>Self-contained <code>tedd-llm.exe</code></h3>
+          <p>AVX2/FMA CPU SIMD and Vulkan 1.2 GPU offload in one archive. Discovers local <code>~/.ollama/models</code> automatically.</p>
+          <div class="cli-download-links">
+            <a class="cli-dl-btn primary" href="https://github.com/tedd/Tedd.LLM/releases/latest/download/tedd-llm-win-x64.zip">Windows x64 (.zip) ↓</a>
+            <a class="cli-dl-btn" href="https://github.com/tedd/Tedd.LLM/releases/latest/download/tedd-llm-win-arm64.zip">Windows ARM64 (.zip) ↓</a>
+          </div>
+        </article>
+        <article class="cli-platform-card">
+          <span class="step">Linux</span>
+          <h3>Self-contained <code>tedd-llm</code></h3>
+          <p>Single-file ELF binary with embedded .NET runtime—no SDK install required. Runs on CPU or Vulkan compute GPUs.</p>
+          <div class="cli-download-links">
+            <a class="cli-dl-btn primary" href="https://github.com/tedd/Tedd.LLM/releases/latest/download/tedd-llm-linux-x64.tar.gz">Linux x64 (.tar.gz) ↓</a>
+            <a class="cli-dl-btn" href="https://github.com/tedd/Tedd.LLM/releases/latest/download/tedd-llm-linux-arm64.tar.gz">Linux ARM64 (.tar.gz) ↓</a>
+          </div>
+        </article>
+        <article class="cli-platform-card">
+          <span class="step">macOS</span>
+          <h3>Self-contained <code>tedd-llm</code></h3>
+          <p>Native Apple Silicon and Intel archives with Ollama, OpenAI, and llama.cpp CLI/server compatibility out of the box.</p>
+          <div class="cli-download-links">
+            <a class="cli-dl-btn primary" href="https://github.com/tedd/Tedd.LLM/releases/latest/download/tedd-llm-osx-arm64.tar.gz">macOS ARM64 (.tar.gz) ↓</a>
+            <a class="cli-dl-btn" href="https://github.com/tedd/Tedd.LLM/releases/latest/download/tedd-llm-osx-x64.tar.gz">macOS x64 (.tar.gz) ↓</a>
+          </div>
+        </article>
+      </div>
+
+      <div class="cli-release-bar">
+        <div>
+          <strong>Precompiled binaries published on GitHub Releases.</strong>
+          <p>Every release includes platform archives and <code>SHA256SUMS.txt</code> checksums built via GitHub Actions.</p>
+        </div>
+        <div class="cli-release-links">
+          <a href="https://github.com/tedd/Tedd.LLM/releases/latest">All GitHub Releases ↗</a>
+          <a href="https://github.com/tedd/Tedd.LLM/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt ↗</a>
+          <a href="https://github.com/tedd/Tedd.LLM/tree/main/src/Tedd.LLM.Cli">CLI source ↗</a>
+        </div>
+      </div>
+
+      <div class="example-grid cli-examples">
+        <div class="code-window">
+          <div class="window-bar">
+            <span></span><span></span><span></span>
+            <b>Ollama drop-in mode (CLI + /api/* + /v1/*)</b>
+            <button type="button" data-copy-target="example-cli-ollama">Copy</button>
+          </div>
+          <pre><code id="example-cli-ollama"># Start unified Ollama (/api/*) + OpenAI (/v1/*) server on :11434
+tedd-llm serve
+
+# Pull from Ollama registry or Hugging Face, or run a local .gguf directly
+tedd-llm pull qwen2.5:0.5b
+tedd-llm pull hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M
+tedd-llm run qwen2.5:0.5b "Explain Vulkan Buffer Device Address."
+
+# Full Ollama model management (reads ~/.ollama/models too)
+tedd-llm create my-model -f Modelfile
+tedd-llm list
+tedd-llm show my-model --modelfile
+tedd-llm ps</code></pre>
+        </div>
+
+        <div class="code-window">
+          <div class="window-bar">
+            <span></span><span></span><span></span>
+            <b>llama.cpp drop-in mode (llama-cli / llama-server / llama-bench)</b>
+            <button type="button" data-copy-target="example-cli-llama">Copy</button>
+          </div>
+          <pre><code id="example-cli-llama"># Single-shot completion &amp; interactive conversation (llama-cli flags)
+tedd-llm -m model.gguf -p "The capital of Norway is" -n 64 --temp 0.2 -ngl 99
+tedd-llm -m model.gguf -cnv -sys "Be concise." --top-p 0.9 --min-p 0.05
+
+# JSON Schema / GBNF grammar-constrained generation
+tedd-llm -m model.gguf -p "Return status JSON" --format json --temp 0
+
+# Start llama-server (/completion, /tokenize, /v1/chat/completions, /health)
+tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all
+
+# Measure prefill (pp) and decode (tg) tok/s
+tedd-llm bench -m model.gguf -p 512 -n 128 -r 3</code></pre>
+        </div>
       </div>
     </section>
 
@@ -540,6 +639,7 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
   <footer>
     <p>Tedd.LLM · Tedd Hansen · Apache-2.0</p>
     <div>
+      <a href="https://github.com/tedd/Tedd.LLM/releases/latest">CLI Releases ↗</a>
       <a href="https://www.nuget.org/packages/Tedd.LLM">NuGet ↗</a>
       <a href="https://github.com/tedd/Tedd.LLM">GitHub ↗</a>
       <a href="https://github.com/tedd/Tedd.LLM/blob/main/LICENSE">License ↗</a>

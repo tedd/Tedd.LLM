@@ -1,0 +1,286 @@
+// Purpose: unified CLI argument parsers for llama.cpp (llama-cli / llama-server / llama-bench) and Ollama host configuration.
+// Responsibilities: parse every standard llama.cpp and Ollama flag cleanly so scripts and tools work as drop-in replacements.
+using System.Globalization;
+using Tedd.LLM.Cli.Sampling;
+
+namespace Tedd.LLM.Cli;
+
+public sealed class LlamaCliOptions
+{
+    public string Model { get; set; }
+    public string HfRepo { get; set; }
+    public string Prompt { get; set; }
+    public string PromptFile { get; set; }
+    public string SystemPrompt { get; set; }
+    public string SystemPromptFile { get; set; }
+    public string ChatTemplate { get; set; }
+    public int? ContextSize { get; set; }
+    public int? Threads { get; set; }
+    public int? ThreadsBatch { get; set; }
+    public int? GpuLayers { get; set; }
+    public int BatchSize { get; set; } = 512;
+    public bool Interactive { get; set; }
+    public bool? Conversation { get; set; }
+    public bool SingleTurn { get; set; }
+    public bool Raw { get; set; }
+    public bool? AddBos { get; set; }
+    public bool PrintSpecial { get; set; }
+    public bool NoDisplayPrompt { get; set; }
+    public bool Escape { get; set; } = true;
+    public bool Verbose { get; set; }
+    public bool Quiet { get; set; }
+    public bool NoPerf { get; set; }
+    public bool? Think { get; set; }
+    public bool HideThinking { get; set; }
+    public bool ShowHelp { get; set; }
+    public bool ShowVersion { get; set; }
+    public string Host { get; set; }
+    public int? Port { get; set; }
+    public string ApiKey { get; set; }
+    public SamplingParams Sampling { get; } = new();
+
+    public static LlamaCliOptions Parse(string[] args, int startIndex = 0)
+    {
+        var opt = new LlamaCliOptions();
+        for (var i = startIndex; i < args.Length; i++)
+        {
+            var raw = args[i];
+            string arg = raw;
+            string inlineVal = null;
+
+            // Support --flag=value syntax as well as --flag value.
+            var eqIdx = raw.IndexOf('=');
+            if (eqIdx > 0 && raw.StartsWith('-'))
+            {
+                arg = raw[..eqIdx];
+                inlineVal = raw[(eqIdx + 1)..];
+            }
+
+            string Next()
+            {
+                if (inlineVal != null) return inlineVal;
+                if (i + 1 >= args.Length)
+                    throw new ArgumentException($"Missing value for option '{arg}'.");
+                return args[++i];
+            }
+
+            switch (arg)
+            {
+                case "-h": case "--help": opt.ShowHelp = true; break;
+                case "-v": case "--version": opt.ShowVersion = true; break;
+
+                // Model / source
+                case "-m": case "--model": opt.Model = Next(); break;
+                case "-hf": case "--hf-repo": case "-hfr": opt.HfRepo = Next(); break;
+                case "-hff": case "--hf-file": _ = Next(); break; // accepted for compatibility
+
+                // Hardware / threading / context
+                case "-c": case "--ctx-size": opt.ContextSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-t": case "--threads": opt.Threads = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-tb": case "--threads-batch": opt.ThreadsBatch = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-b": case "--batch-size": opt.BatchSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-ub": case "--ubatch-size": _ = Next(); break;
+                case "-ngl": case "--gpu-layers": case "--n-gpu-layers":
+                {
+                    var v = Next().Trim().ToLowerInvariant();
+                    opt.GpuLayers = v is "all" or "auto" or "max" ? -1 : int.Parse(v, CultureInfo.InvariantCulture);
+                    break;
+                }
+                case "--device": case "-dev":
+                {
+                    var v = Next().Trim().ToLowerInvariant();
+                    if (v is "none" or "cpu") opt.GpuLayers = 0;
+                    break;
+                }
+                case "--no-mmap": case "--mlock": case "--flash-attn": case "-fa": break;
+
+                // Prompt / chat / interactive
+                case "-p": case "--prompt": opt.Prompt = Next(); break;
+                case "-f": case "--file": opt.PromptFile = Next(); break;
+                case "-sys": case "--system-prompt": case "-sp": opt.SystemPrompt = Next(); break;
+                case "-sysf": case "--system-prompt-file": opt.SystemPromptFile = Next(); break;
+                case "--chat-template": opt.ChatTemplate = Next(); break;
+                case "--jinja": break;
+                case "-i": case "--interactive": case "-if": case "--interactive-first": opt.Interactive = true; break;
+                case "-cnv": case "--conversation": opt.Conversation = true; break;
+                case "-no-cnv": case "--no-conversation": opt.Conversation = false; break;
+                case "-st": case "--single-turn": opt.SingleTurn = true; break;
+                case "--raw": opt.Raw = true; opt.Conversation = false; break;
+                case "--no-bos": opt.AddBos = false; break;
+                case "--bos": opt.AddBos = true; break;
+                case "--special": opt.PrintSpecial = true; break;
+                case "--no-display-prompt": opt.NoDisplayPrompt = true; break;
+                case "-e": case "--escape": opt.Escape = true; break;
+                case "--no-escape": opt.Escape = false; break;
+                case "--simple-io": case "--color": case "-co": case "--no-color": case "--multiline-input": break;
+                case "--verbose": opt.Verbose = true; break;
+                case "--log-disable": case "--quiet": case "-q": opt.Quiet = true; break;
+                case "--no-perf": opt.NoPerf = true; break;
+                case "-lv": case "--verbosity":
+                {
+                    var lv = int.Parse(Next(), CultureInfo.InvariantCulture);
+                    if (lv <= 0) opt.Quiet = true;
+                    else if (lv >= 3) opt.Verbose = true;
+                    break;
+                }
+                case "--think": opt.Think = true; break;
+                case "--no-think": opt.Think = false; break;
+                case "--hidethinking": case "--hide-thinking": opt.HideThinking = true; break;
+                case "--reasoning-budget":
+                {
+                    var b = int.Parse(Next(), CultureInfo.InvariantCulture);
+                    if (b == 0) opt.Think = false;
+                    break;
+                }
+                case "--reasoning-format": _ = Next(); break;
+
+                // Generation & sampling
+                case "-n": case "--predict": case "--n-predict": case "--num-predict":
+                    opt.Sampling.MaxTokens = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-s": case "--seed":
+                    opt.Sampling.Seed = long.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--temp": case "--temperature":
+                    opt.Sampling.Temperature = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--top-k":
+                    opt.Sampling.TopK = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--top-p":
+                    opt.Sampling.TopP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--min-p":
+                    opt.Sampling.MinP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--typical": case "--typical-p":
+                    opt.Sampling.TypicalP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--repeat-penalty":
+                    opt.Sampling.RepeatPenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--repeat-last-n":
+                    opt.Sampling.RepeatLastN = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--presence-penalty":
+                    opt.Sampling.PresencePenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--frequency-penalty":
+                    opt.Sampling.FrequencyPenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--mirostat":
+                    opt.Sampling.Mirostat = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--mirostat-ent": case "--mirostat-tau":
+                    opt.Sampling.MirostatTau = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--mirostat-lr": case "--mirostat-eta":
+                    opt.Sampling.MirostatEta = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-r": case "--reverse-prompt": case "--stop":
+                    opt.Sampling.StopSequences.Add(UnescapeIfNeeded(Next(), opt.Escape)); break;
+                case "--grammar":
+                    opt.Sampling.GrammarText = Next(); break;
+                case "--grammar-file":
+                    opt.Sampling.GrammarText = File.ReadAllText(Next()); break;
+                case "-j": case "--json-schema":
+                    opt.Sampling.JsonSchemaText = Next(); break;
+                case "-jf": case "--json-schema-file":
+                    opt.Sampling.JsonSchemaText = File.ReadAllText(Next()); break;
+                case "--format":
+                {
+                    var f = Next();
+                    if (string.Equals(f, "json", StringComparison.OrdinalIgnoreCase))
+                        opt.Sampling.JsonFormat = true;
+                    else if (f.TrimStart().StartsWith('{'))
+                        opt.Sampling.JsonSchemaText = f;
+                    break;
+                }
+
+                // Server options (llama-server / serve)
+                case "--host": opt.Host = Next(); break;
+                case "--port": opt.Port = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--api-key": opt.ApiKey = Next(); break;
+                case "-a": case "--alias": _ = Next(); break;
+                case "-np": case "--parallel": _ = Next(); break;
+
+                default:
+                    if (arg.StartsWith('-'))
+                        throw new ArgumentException($"Unknown option '{arg}'. Run with --help to see supported options.");
+                    if (string.IsNullOrEmpty(opt.Model) && File.Exists(arg))
+                        opt.Model = arg;
+                    else if (string.IsNullOrEmpty(opt.Prompt))
+                        opt.Prompt = arg;
+                    break;
+            }
+        }
+        return opt;
+    }
+
+    public static (string Host, int Port) ResolveListenAddress(string explicitHost, int? explicitPort, int defaultPort)
+    {
+        var envHost = Environment.GetEnvironmentVariable("OLLAMA_HOST");
+        string host = "127.0.0.1";
+        int port = defaultPort;
+
+        if (!string.IsNullOrWhiteSpace(envHost))
+        {
+            var (h, p) = ParseHostPort(envHost, defaultPort);
+            host = h;
+            port = p;
+        }
+
+        if (!string.IsNullOrWhiteSpace(explicitHost))
+        {
+            if (explicitHost.Contains(':') && !explicitHost.StartsWith('['))
+            {
+                var (h, p) = ParseHostPort(explicitHost, port);
+                host = h;
+                port = p;
+            }
+            else
+            {
+                host = explicitHost;
+            }
+        }
+
+        if (explicitPort.HasValue)
+            port = explicitPort.Value;
+
+        return (host, port);
+    }
+
+    public static (string Host, int Port) ParseHostPort(string raw, int defaultPort)
+    {
+        var s = raw.Trim();
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s[7..];
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s[8..];
+        var slash = s.IndexOf('/');
+        if (slash >= 0) s = s[..slash];
+
+        if (string.IsNullOrEmpty(s))
+            return ("127.0.0.1", defaultPort);
+
+        if (s.StartsWith(':'))
+        {
+            var p = int.TryParse(s[1..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : defaultPort;
+            return ("0.0.0.0", p);
+        }
+
+        if (s.StartsWith('['))
+        {
+            var close = s.IndexOf(']');
+            if (close > 0)
+            {
+                var ip = s[1..close];
+                var port = defaultPort;
+                if (close + 2 <= s.Length && s[close + 1] == ':' && int.TryParse(s[(close + 2)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var p))
+                    port = p;
+                return (ip, port);
+            }
+        }
+
+        var colon = s.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(s[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPort))
+            return (s[..colon], parsedPort);
+
+        return (s, defaultPort);
+    }
+
+    public static string UnescapeIfNeeded(string text, bool escape)
+    {
+        if (!escape || string.IsNullOrEmpty(text)) return text;
+        return text
+            .Replace("\\n", "\n", StringComparison.Ordinal)
+            .Replace("\\r", "\r", StringComparison.Ordinal)
+            .Replace("\\t", "\t", StringComparison.Ordinal)
+            .Replace("\\\"", "\"", StringComparison.Ordinal)
+            .Replace("\\\\", "\\", StringComparison.Ordinal);
+    }
+}

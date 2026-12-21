@@ -384,6 +384,63 @@ h1 em { color: var(--aqua); font-style: normal; }
 .serving-card p { margin: 0; color: var(--muted); font-size: .88rem; }
 .serving-card code { color: #24665f; font-size: .86em; }
 
+/* CLI & GitHub Releases section */
+.cli-section { background: #fff; border-top: 1px solid var(--line); }
+.cli-download-grid {
+  max-width: 1450px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0 auto 1.2rem;
+}
+.cli-platform-card {
+  display: flex;
+  flex-direction: column;
+  padding: 1.5rem;
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+.cli-platform-card h3 { margin: .6rem 0 .5rem; font: 600 1.12rem var(--display); }
+.cli-platform-card p { margin: 0 0 1.2rem; color: var(--muted); font-size: .86rem; flex: 1; }
+.cli-platform-card code { color: #24665f; font-size: .88em; }
+.cli-download-links { display: flex; flex-wrap: wrap; gap: .55rem; }
+.cli-dl-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: .5rem .85rem;
+  font: 600 .76rem var(--display);
+  color: var(--aqua-dark);
+  background: #fff;
+  border: 1px solid var(--aqua);
+}
+.cli-dl-btn:hover { background: #e2f2ee; }
+.cli-dl-btn.primary { color: #fff; background: var(--aqua); }
+.cli-dl-btn.primary:hover { background: var(--aqua-dark); }
+.cli-release-bar {
+  max-width: 1450px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem 2rem;
+  margin: 0 auto 1.4rem;
+  padding: 1.1rem 1.4rem;
+  background: #eaf4f1;
+  border: 1px solid var(--line);
+}
+.cli-release-bar strong { font: 600 .92rem var(--display); }
+.cli-release-bar p { margin: .2rem 0 0; color: var(--muted); font-size: .8rem; }
+.cli-release-bar code { color: #24665f; font-size: .88em; }
+.cli-release-links { display: flex; flex-wrap: wrap; gap: .75rem 1.4rem; }
+.cli-release-links a {
+  color: var(--aqua-dark);
+  font: 600 .8rem var(--display);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.cli-release-links a:hover { color: var(--ink); }
+.cli-examples .code-window pre { min-height: 250px; }
+
 /* Dark examples section */
 .examples-section { background: var(--night); color: #eff7f5; }
 .examples-section .eyebrow { color: #65d2c6; }
@@ -648,7 +705,7 @@ footer div { display: flex; flex-wrap: wrap; gap: .7rem 1.5rem; }
   .fact-strip p:nth-child(2) { border-right: 0; }
   .fact-strip p:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
   .section-intro, .boundaries-section { grid-template-columns: 1fr; gap: 1.5rem; }
-  .algorithm-grid, .serving-grid, .api-detail-grid, .example-grid, .chart-grid { grid-template-columns: 1fr; }
+  .algorithm-grid, .serving-grid, .cli-download-grid, .api-detail-grid, .example-grid, .chart-grid { grid-template-columns: 1fr; }
   .code-window pre { min-height: 0; }
 }
 @media (max-width: 560px) {

@@ -1,0 +1,1343 @@
+// Purpose: unified HTTP API server implementing Ollama (/api/*), OpenAI (/v1/*), and llama.cpp llama-server (/completion, /tokenize, /detokenize, /health, /props, /slots) endpoints.
+// Responsibilities: act as a drop-in replacement backend for OllamaSharp, Ollama CLI, OpenAI SDKs, and llama.cpp server clients on one port.
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Tedd.LLM.Cli.Models;
+using Tedd.LLM.Cli.Runtime;
+using Tedd.LLM.Cli.Sampling;
+using Tedd.LLM.Cli.Templates;
+
+namespace Tedd.LLM.Cli.Server;
+
+public sealed class ApiServer : IAsyncDisposable
+{
+    public const string ServerVersion = "0.1.0";
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private static readonly JsonSerializerOptions CamelJsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private readonly ModelManager _manager;
+    private readonly MiniHttpServer _http;
+    private readonly string _apiKey;
+    private readonly bool _verbose;
+
+    public string BaseUrl => _http.BaseUrl;
+    public int Port => _http.BoundEndPoint.Port;
+
+    public ApiServer(ModelManager manager, string host, int port, string apiKey = null, bool verbose = false)
+    {
+        _manager = manager ?? throw new ArgumentNullException(nameof(manager));
+        _apiKey = apiKey;
+        _verbose = verbose;
+        _http = new MiniHttpServer(host, port, RouteAsync);
+    }
+
+    public void Start() => _http.Start();
+    public Task StopAsync() => _http.StopAsync();
+    public ValueTask DisposeAsync() => _http.DisposeAsync();
+
+    private async Task RouteAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        if (_verbose)
+            Console.Error.WriteLine($"[http] {req.Method} {req.RawTarget}");
+
+        // Optional llama-server / OpenAI API key check (skip health/root probes).
+        if (!string.IsNullOrEmpty(_apiKey) && req.Path is not ("/" or "/health" or "/api/version"))
+        {
+            var auth = req.Headers.TryGetValue("Authorization", out var a) ? a : string.Empty;
+            var expected = "Bearer " + _apiKey;
+            if (!string.Equals(auth, expected, StringComparison.Ordinal))
+            {
+                await resp.SendJsonAsync(401, new { error = new { message = "Invalid API key.", type = "invalid_request_error" } }, JsonOpts, ct);
+                return;
+            }
+        }
+
+        var path = req.Path.TrimEnd('/');
+        if (string.IsNullOrEmpty(path)) path = "/";
+
+        try
+        {
+            switch (req.Method, path)
+            {
+                // ---- Ollama health & discovery ----
+                case ("GET" or "HEAD", "/"):
+                    await resp.SendTextAsync(200, "Ollama is running", "text/plain; charset=utf-8", ct);
+                    return;
+                case ("GET", "/api/version"):
+                    await resp.SendJsonAsync(200, new { version = ServerVersion }, JsonOpts, ct);
+                    return;
+                case ("GET", "/api/tags"):
+                    await HandleOllamaTagsAsync(resp, ct);
+                    return;
+                case ("GET", "/api/ps"):
+                    await HandleOllamaPsAsync(resp, ct);
+                    return;
+                case ("POST", "/api/show"):
+                    await HandleOllamaShowAsync(req, resp, ct);
+                    return;
+                case ("POST", "/api/generate"):
+                    await HandleOllamaGenerateAsync(req, resp, ct);
+                    return;
+                case ("POST", "/api/chat"):
+                    await HandleOllamaChatAsync(req, resp, ct);
+                    return;
+                case ("POST", "/api/create"):
+                    await HandleOllamaCreateAsync(req, resp, ct);
+                    return;
+                case ("POST", "/api/copy"):
+                    await HandleOllamaCopyAsync(req, resp, ct);
+                    return;
+                case ("DELETE", "/api/delete"):
+                    await HandleOllamaDeleteAsync(req, resp, ct);
+                    return;
+                case ("POST", "/api/pull"):
+                    await HandleOllamaPullAsync(req, resp, ct);
+                    return;
+                case ("POST", "/api/embed") or ("POST", "/api/embeddings"):
+                    await resp.SendJsonAsync(501, new { error = "Embeddings endpoint is not supported by pure-C# generation engine yet." }, JsonOpts, ct);
+                    return;
+
+                // ---- OpenAI-compatible API ----
+                case ("GET", "/v1/models") or ("GET", "/models"):
+                    await HandleOpenAiModelsAsync(resp, ct);
+                    return;
+                case ("POST", "/v1/chat/completions") or ("POST", "/chat/completions"):
+                    await HandleOpenAiChatCompletionsAsync(req, resp, ct);
+                    return;
+                case ("POST", "/v1/completions") or ("POST", "/completions"):
+                    await HandleOpenAiCompletionsAsync(req, resp, ct);
+                    return;
+
+                // ---- llama.cpp llama-server API ----
+                case ("GET", "/health"):
+                    await resp.SendJsonAsync(200, new { status = "ok" }, JsonOpts, ct);
+                    return;
+                case ("GET", "/props"):
+                    await HandleLlamaPropsAsync(resp, ct);
+                    return;
+                case ("GET", "/slots"):
+                    await HandleLlamaSlotsAsync(resp, ct);
+                    return;
+                case ("POST", "/completion"):
+                    await HandleLlamaCompletionAsync(req, resp, ct);
+                    return;
+                case ("POST", "/infill"):
+                    await HandleLlamaInfillAsync(req, resp, ct);
+                    return;
+                case ("POST", "/tokenize"):
+                    await HandleLlamaTokenizeAsync(req, resp, ct);
+                    return;
+                case ("POST", "/detokenize"):
+                    await HandleLlamaDetokenizeAsync(req, resp, ct);
+                    return;
+            }
+
+            // Dynamic path routes: /v1/models/{id}, /api/blobs/{digest}
+            if (req.Method == "GET" && path.StartsWith("/v1/models/", StringComparison.Ordinal))
+            {
+                var id = Uri.UnescapeDataString(path["/v1/models/".Length..]);
+                var entry = _manager.Store.Resolve(id);
+                if (entry == null)
+                {
+                    await resp.SendJsonAsync(404, new { error = new { message = $"Model '{id}' not found." } }, JsonOpts, ct);
+                    return;
+                }
+                await resp.SendJsonAsync(200, new
+                {
+                    id = entry.Name,
+                    @object = "model",
+                    created = entry.ModifiedAt.ToUnixTimeSeconds(),
+                    owned_by = "tedd-llm"
+                }, JsonOpts, ct);
+                return;
+            }
+
+            if (path.StartsWith("/api/blobs/", StringComparison.Ordinal))
+            {
+                var digest = Uri.UnescapeDataString(path["/api/blobs/".Length..]);
+                await HandleOllamaBlobAsync(req, resp, digest, ct);
+                return;
+            }
+
+            await resp.SendJsonAsync(404, new { error = $"404 page not found: {req.Method} {req.Path}" }, JsonOpts, ct);
+        }
+        catch (FileNotFoundException fnf)
+        {
+            await resp.SendJsonAsync(404, new { error = fnf.Message }, JsonOpts, ct);
+        }
+        catch (JsonException jex)
+        {
+            await resp.SendJsonAsync(400, new { error = $"invalid JSON: {jex.Message}" }, JsonOpts, ct);
+        }
+        catch (ArgumentException aex)
+        {
+            await resp.SendJsonAsync(400, new { error = aex.Message }, JsonOpts, ct);
+        }
+        catch (InvalidOperationException iex)
+        {
+            await resp.SendJsonAsync(400, new { error = iex.Message }, JsonOpts, ct);
+        }
+    }
+
+    // =========================================================================
+    // Ollama Endpoints
+    // =========================================================================
+
+    private async Task HandleOllamaTagsAsync(MiniHttpResponse resp, CancellationToken ct)
+    {
+        var models = _manager.Store.ListModels().Select(m => new
+        {
+            name = m.Name,
+            model = m.Name,
+            modified_at = m.ModifiedAt.ToString("O"),
+            size = m.Size,
+            digest = m.Digest,
+            details = new
+            {
+                parent_model = m.ParentModel,
+                format = "gguf",
+                family = m.Family,
+                families = new[] { m.Family },
+                parameter_size = m.ParameterSize,
+                quantization_level = m.QuantizationLevel
+            }
+        }).ToArray();
+
+        await resp.SendJsonAsync(200, new { models }, JsonOpts, ct);
+    }
+
+    private async Task HandleOllamaPsAsync(MiniHttpResponse resp, CancellationToken ct)
+    {
+        var running = _manager.GetRunningModels().Select(m => new
+        {
+            name = m.Entry.Name,
+            model = m.Entry.Name,
+            size = m.Entry.Size,
+            digest = m.Entry.Digest,
+            details = new
+            {
+                parent_model = m.Entry.ParentModel,
+                format = "gguf",
+                family = m.Entry.Family,
+                families = new[] { m.Entry.Family },
+                parameter_size = m.Entry.ParameterSize,
+                quantization_level = m.Entry.QuantizationLevel
+            },
+            expires_at = m.ExpiresAtUtc == DateTimeOffset.MaxValue ? "2999-12-31T23:59:59Z" : m.ExpiresAtUtc.ToString("O"),
+            size_vram = m.SizeVramBytes
+        }).ToArray();
+
+        await resp.SendJsonAsync(200, new { models = running }, JsonOpts, ct);
+    }
+
+    private async Task HandleOllamaShowAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+        var name = GetString(root, "model") ?? GetString(root, "name");
+        var entry = _manager.Store.Resolve(name)
+            ?? throw new FileNotFoundException($"model '{name}' not found");
+
+        var paramLines = new StringBuilder();
+        foreach (var (k, vals) in entry.Parameters)
+            foreach (var v in vals)
+                paramLines.Append(k).Append("  ").AppendLine(v);
+
+        var modelInfo = ModelStore.ReadModelInfo(entry.ModelPath);
+        await resp.SendJsonAsync(200, new
+        {
+            modelfile = entry.ModelfileText,
+            parameters = paramLines.ToString().TrimEnd(),
+            template = entry.Template ?? string.Empty,
+            system = entry.SystemPrompt ?? string.Empty,
+            license = entry.License ?? string.Empty,
+            details = new
+            {
+                parent_model = entry.ParentModel,
+                format = "gguf",
+                family = entry.Family,
+                families = new[] { entry.Family },
+                parameter_size = entry.ParameterSize,
+                quantization_level = entry.QuantizationLevel
+            },
+            model_info = modelInfo,
+            capabilities = new[] { "completion" }
+        }, JsonOpts, ct);
+    }
+
+    private async Task HandleOllamaGenerateAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+
+        var modelName = GetString(root, "model");
+        var prompt = GetString(root, "prompt") ?? string.Empty;
+        var suffix = GetString(root, "suffix");
+        var systemOverride = GetString(root, "system");
+        var templateOverride = GetString(root, "template");
+        var raw = GetBool(root, "raw", false);
+        var stream = GetBool(root, "stream", true);
+        var keepAlive = ParseKeepAliveElement(root, "keep_alive");
+        bool? think = root.TryGetProperty("think", out var thinkEl) && thinkEl.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? thinkEl.GetBoolean()
+            : null;
+
+        int[] contextIds = null;
+        if (root.TryGetProperty("context", out var ctxEl) && ctxEl.ValueKind == JsonValueKind.Array)
+            contextIds = ctxEl.EnumerateArray().Select(e => e.GetInt32()).ToArray();
+
+        // Explicit unload request: empty prompt + keep_alive == 0.
+        if (string.IsNullOrEmpty(prompt) && keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
+        {
+            _manager.Unload(modelName);
+            await resp.SendJsonAsync(200, new
+            {
+                model = modelName,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                response = string.Empty,
+                done = true,
+                done_reason = "unload"
+            }, JsonOpts, ct);
+            return;
+        }
+
+        var (sampling, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
+        var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
+
+        // Apply Modelfile defaults underneath request options.
+        var effectiveSampling = MergeModelDefaults(loaded.Entry, root, sampling);
+        ApplyOllamaFormat(root, effectiveSampling);
+
+        // Preload-only request: empty prompt.
+        if (string.IsNullOrEmpty(prompt) && contextIds == null)
+        {
+            await resp.SendJsonAsync(200, new
+            {
+                model = loaded.Entry.Name,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                response = string.Empty,
+                done = true,
+                done_reason = "load",
+                load_duration = freshlyLoaded ? loaded.LoadDurationNs : 0
+            }, JsonOpts, ct);
+            return;
+        }
+
+        string formattedPrompt;
+        bool? addBos = null;
+        if (raw || contextIds is { Length: > 0 })
+        {
+            formattedPrompt = string.IsNullOrEmpty(suffix) ? prompt : prompt + suffix;
+        }
+        else
+        {
+            var sys = systemOverride ?? loaded.Entry.SystemPrompt;
+            var tmpl = templateOverride ?? loaded.Entry.Template;
+            formattedPrompt = ChatTemplateEngine.FormatGeneratePrompt(loaded.Weights, prompt, sys, customTemplate: tmpl, think: think);
+            var detected = ChatTemplateEngine.Detect(loaded.Weights);
+            foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(detected))
+                effectiveSampling.StopSequences.Add(s);
+        }
+
+        var genReq = new GenerationRequest
+        {
+            Prompt = formattedPrompt,
+            PreTokenizedContext = contextIds,
+            AddBos = addBos,
+            ParseSpecial = true,
+            BatchSize = numBatch ?? 512,
+            Sampling = effectiveSampling
+        };
+
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "application/x-ndjson", ct);
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, async chunk =>
+            {
+                var frame = JsonSerializer.Serialize(new
+                {
+                    model = loaded.Entry.Name,
+                    created_at = DateTimeOffset.UtcNow.ToString("O"),
+                    response = chunk,
+                    done = false
+                }, JsonOpts) + "\n";
+                await resp.WriteChunkAsync(frame, ct);
+            }, freshlyLoaded, ct);
+
+            var doneFrame = JsonSerializer.Serialize(new
+            {
+                model = loaded.Entry.Name,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                response = string.Empty,
+                done = true,
+                done_reason = result.DoneReason,
+                context = result.ContextTokens,
+                total_duration = result.TotalDurationNs,
+                load_duration = result.LoadDurationNs,
+                prompt_eval_count = result.PromptEvalCount,
+                prompt_eval_duration = result.PromptEvalDurationNs,
+                eval_count = result.EvalCount,
+                eval_duration = result.EvalDurationNs
+            }, JsonOpts) + "\n";
+            await resp.WriteChunkAsync(doneFrame, ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, null, freshlyLoaded, ct);
+            await resp.SendJsonAsync(200, new
+            {
+                model = loaded.Entry.Name,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                response = think == true ? result.Content : result.FullText,
+                thinking = think == true ? result.Thinking : null,
+                done = true,
+                done_reason = result.DoneReason,
+                context = result.ContextTokens,
+                total_duration = result.TotalDurationNs,
+                load_duration = result.LoadDurationNs,
+                prompt_eval_count = result.PromptEvalCount,
+                prompt_eval_duration = result.PromptEvalDurationNs,
+                eval_count = result.EvalCount,
+                eval_duration = result.EvalDurationNs
+            }, JsonOpts, ct);
+        }
+
+        if (keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
+            _manager.Unload(loaded.Entry.Name);
+    }
+
+    private async Task HandleOllamaChatAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+
+        var modelName = GetString(root, "model");
+        var stream = GetBool(root, "stream", true);
+        var keepAlive = ParseKeepAliveElement(root, "keep_alive");
+        bool? think = root.TryGetProperty("think", out var thinkEl) && thinkEl.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? thinkEl.GetBoolean()
+            : null;
+
+        var messages = ParseMessages(root);
+        if (messages.Count == 0 && keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
+        {
+            _manager.Unload(modelName);
+            await resp.SendJsonAsync(200, new
+            {
+                model = modelName,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                message = new { role = "assistant", content = string.Empty },
+                done = true,
+                done_reason = "unload"
+            }, JsonOpts, ct);
+            return;
+        }
+
+        var (sampling, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
+        var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
+
+        if (messages.Count == 0)
+        {
+            await resp.SendJsonAsync(200, new
+            {
+                model = loaded.Entry.Name,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                message = new { role = "assistant", content = string.Empty },
+                done = true,
+                done_reason = "load",
+                load_duration = freshlyLoaded ? loaded.LoadDurationNs : 0
+            }, JsonOpts, ct);
+            return;
+        }
+
+        var effectiveSampling = MergeModelDefaults(loaded.Entry, root, sampling);
+        ApplyOllamaFormat(root, effectiveSampling);
+
+        var allMessages = new List<ChatMessage>(loaded.Entry.Messages.Count + messages.Count);
+        allMessages.AddRange(loaded.Entry.Messages);
+        allMessages.AddRange(messages);
+
+        string toolsJson = root.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array
+            ? toolsEl.GetRawText()
+            : null;
+
+        var formattedPrompt = ChatTemplateEngine.FormatChat(
+            loaded.Weights,
+            allMessages,
+            systemPrompt: loaded.Entry.SystemPrompt,
+            customTemplate: loaded.Entry.Template,
+            think: think,
+            toolsPromptJson: toolsJson);
+
+        var detected = ChatTemplateEngine.Detect(loaded.Weights);
+        foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(detected))
+            effectiveSampling.StopSequences.Add(s);
+
+        var genReq = new GenerationRequest
+        {
+            Prompt = formattedPrompt,
+            ParseSpecial = true,
+            BatchSize = numBatch ?? 512,
+            Sampling = effectiveSampling
+        };
+
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "application/x-ndjson", ct);
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, async chunk =>
+            {
+                var frame = JsonSerializer.Serialize(new
+                {
+                    model = loaded.Entry.Name,
+                    created_at = DateTimeOffset.UtcNow.ToString("O"),
+                    message = new { role = "assistant", content = chunk },
+                    done = false
+                }, JsonOpts) + "\n";
+                await resp.WriteChunkAsync(frame, ct);
+            }, freshlyLoaded, ct);
+
+            var doneFrame = JsonSerializer.Serialize(new
+            {
+                model = loaded.Entry.Name,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                message = new { role = "assistant", content = string.Empty },
+                done = true,
+                done_reason = result.DoneReason,
+                total_duration = result.TotalDurationNs,
+                load_duration = result.LoadDurationNs,
+                prompt_eval_count = result.PromptEvalCount,
+                prompt_eval_duration = result.PromptEvalDurationNs,
+                eval_count = result.EvalCount,
+                eval_duration = result.EvalDurationNs
+            }, JsonOpts) + "\n";
+            await resp.WriteChunkAsync(doneFrame, ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, null, freshlyLoaded, ct);
+            await resp.SendJsonAsync(200, new
+            {
+                model = loaded.Entry.Name,
+                created_at = DateTimeOffset.UtcNow.ToString("O"),
+                message = new
+                {
+                    role = "assistant",
+                    content = think == true ? result.Content : result.FullText,
+                    thinking = think == true ? result.Thinking : null
+                },
+                done = true,
+                done_reason = result.DoneReason,
+                total_duration = result.TotalDurationNs,
+                load_duration = result.LoadDurationNs,
+                prompt_eval_count = result.PromptEvalCount,
+                prompt_eval_duration = result.PromptEvalDurationNs,
+                eval_count = result.EvalCount,
+                eval_duration = result.EvalDurationNs
+            }, JsonOpts, ct);
+        }
+
+        if (keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
+            _manager.Unload(loaded.Entry.Name);
+    }
+
+    private async Task HandleOllamaCreateAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+
+        var name = GetString(root, "model") ?? GetString(root, "name")
+            ?? throw new ArgumentException("Missing 'model' or 'name' field.");
+        var stream = GetBool(root, "stream", true);
+
+        ParsedModelfile mf;
+        var modelfileText = GetString(root, "modelfile");
+        var path = GetString(root, "path");
+        string baseDir = null;
+
+        if (!string.IsNullOrWhiteSpace(modelfileText))
+        {
+            mf = ModelfileParser.Parse(modelfileText);
+        }
+        else if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+        {
+            baseDir = Path.GetDirectoryName(Path.GetFullPath(path));
+            mf = ModelfileParser.Parse(await File.ReadAllTextAsync(path, ct));
+        }
+        else
+        {
+            // Structured Ollama v0.5+ create payload: { model, from, files, system, template, license, parameters, messages }
+            mf = new ParsedModelfile
+            {
+                From = GetString(root, "from"),
+                System = GetString(root, "system"),
+                Template = GetString(root, "template"),
+                License = GetString(root, "license"),
+            };
+
+            // Handle `files: { "filename.gguf": "sha256:..." }` blob references.
+            if (string.IsNullOrWhiteSpace(mf.From) && root.TryGetProperty("files", out var filesEl) && filesEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var f in filesEl.EnumerateObject())
+                {
+                    var digest = f.Value.GetString();
+                    if (!string.IsNullOrEmpty(digest))
+                    {
+                        var blobPath = _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, digest);
+                        if (File.Exists(blobPath)) { mf.From = blobPath; break; }
+                    }
+                }
+            }
+
+            if (root.TryGetProperty("parameters", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var p in paramsEl.EnumerateObject())
+                {
+                    if (p.Value.ValueKind == JsonValueKind.Array)
+                        foreach (var v in p.Value.EnumerateArray()) mf.AddParameter(p.Name, v.ToString());
+                    else
+                        mf.AddParameter(p.Name, p.Value.ToString());
+                }
+            }
+
+            foreach (var m in ParseMessages(root))
+                mf.Messages.Add(m);
+        }
+
+        _manager.Store.CreateFromModelfile(name, mf, baseDir);
+
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "application/x-ndjson", ct);
+            await resp.WriteChunkAsync("{\"status\":\"reading model metadata\"}\n", ct);
+            await resp.WriteChunkAsync("{\"status\":\"writing manifest\"}\n", ct);
+            await resp.WriteChunkAsync("{\"status\":\"success\"}\n", ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            await resp.SendJsonAsync(200, new { status = "success" }, JsonOpts, ct);
+        }
+    }
+
+    private async Task HandleOllamaCopyAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var src = GetString(doc.RootElement, "source");
+        var dst = GetString(doc.RootElement, "destination");
+        if (!_manager.Store.CopyModel(src, dst))
+            throw new FileNotFoundException($"model '{src}' not found");
+        await resp.SendStatusAsync(200, ct);
+    }
+
+    private async Task HandleOllamaDeleteAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var name = GetString(doc.RootElement, "model") ?? GetString(doc.RootElement, "name");
+        _manager.Unload(name);
+        if (!_manager.Store.DeleteModel(name))
+            throw new FileNotFoundException($"model '{name}' not found");
+        await resp.SendStatusAsync(200, ct);
+    }
+
+    private async Task HandleOllamaPullAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var name = GetString(doc.RootElement, "model") ?? GetString(doc.RootElement, "name")
+            ?? throw new ArgumentException("Missing 'model' field.");
+        var insecure = GetBool(doc.RootElement, "insecure", false);
+        var stream = GetBool(doc.RootElement, "stream", true);
+
+        var puller = new ModelPuller(_manager.Store, insecure);
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "application/x-ndjson", ct);
+            await puller.PullAsync(name, progress =>
+            {
+                var line = JsonSerializer.Serialize(new
+                {
+                    status = progress.Status,
+                    digest = progress.Digest,
+                    total = progress.Total,
+                    completed = progress.Completed
+                }, JsonOpts) + "\n";
+                resp.WriteChunkAsync(line, ct).GetAwaiter().GetResult();
+            }, ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            await puller.PullAsync(name, null, ct);
+            await resp.SendJsonAsync(200, new { status = "success" }, JsonOpts, ct);
+        }
+    }
+
+    private async Task HandleOllamaBlobAsync(MiniHttpRequest req, MiniHttpResponse resp, string digest, CancellationToken ct)
+    {
+        _manager.Store.EnsureDirectories();
+        var blobPath = _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, digest);
+        if (req.Method == "HEAD")
+        {
+            await resp.SendStatusAsync(File.Exists(blobPath) ? 200 : 404, ct);
+            return;
+        }
+        if (req.Method == "POST")
+        {
+            var actual = "sha256:" + Convert.ToHexString(SHA256.HashData(req.Body)).ToLowerInvariant();
+            if (!string.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
+            {
+                await resp.SendJsonAsync(400, new { error = $"digest mismatch: expected {digest}, got {actual}" }, JsonOpts, ct);
+                return;
+            }
+            await File.WriteAllBytesAsync(blobPath, req.Body, ct);
+            await resp.SendStatusAsync(201, ct);
+            return;
+        }
+        await resp.SendStatusAsync(405, ct);
+    }
+
+    // =========================================================================
+    // OpenAI-Compatible Endpoints (/v1/*)
+    // =========================================================================
+
+    private async Task HandleOpenAiModelsAsync(MiniHttpResponse resp, CancellationToken ct)
+    {
+        var list = _manager.Store.ListModels().Select(m => new
+        {
+            id = m.Name,
+            @object = "model",
+            created = m.ModifiedAt.ToUnixTimeSeconds(),
+            owned_by = "tedd-llm"
+        }).ToList();
+
+        // Include default preloaded model if launched via `llama-server -m file.gguf`.
+        if (!string.IsNullOrEmpty(_manager.DefaultModelName) &&
+            !list.Any(x => string.Equals(x.id, _manager.DefaultModelName, StringComparison.OrdinalIgnoreCase)))
+        {
+            list.Insert(0, new
+            {
+                id = _manager.DefaultModelName,
+                @object = "model",
+                created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                owned_by = "tedd-llm"
+            });
+        }
+
+        await resp.SendJsonAsync(200, new { @object = "list", data = list }, JsonOpts, ct);
+    }
+
+    private async Task HandleOpenAiChatCompletionsAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+
+        var modelName = GetString(root, "model");
+        var stream = GetBool(root, "stream", false);
+        var includeUsage = root.TryGetProperty("stream_options", out var so) && GetBool(so, "include_usage", false);
+        var messages = ParseMessages(root);
+
+        var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
+        var sampling = ParseOpenAiSampling(root);
+        ApplyOpenAiResponseFormat(root, sampling);
+
+        string toolsJson = root.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array
+            ? toolsEl.GetRawText()
+            : null;
+
+        var prompt = ChatTemplateEngine.FormatChat(
+            loaded.Weights,
+            messages,
+            systemPrompt: loaded.Entry.SystemPrompt,
+            customTemplate: loaded.Entry.Template,
+            toolsPromptJson: toolsJson);
+
+        var detected = ChatTemplateEngine.Detect(loaded.Weights);
+        foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(detected))
+            sampling.StopSequences.Add(s);
+
+        var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..24];
+        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Sampling = sampling };
+
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "text/event-stream", ct);
+            var first = true;
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, async chunk =>
+            {
+                object delta = first
+                    ? new { role = "assistant", content = chunk }
+                    : new { content = chunk };
+                first = false;
+                var payload = JsonSerializer.Serialize(new
+                {
+                    id = completionId,
+                    @object = "chat.completion.chunk",
+                    created,
+                    model = loaded.Entry.Name,
+                    choices = new[]
+                    {
+                        new { index = 0, delta, finish_reason = (string)null }
+                    }
+                }, JsonOpts);
+                await resp.WriteChunkAsync($"data: {payload}\n\n", ct);
+            }, freshlyLoaded, ct);
+
+            var finishReason = result.DoneReason == "length" ? "length" : "stop";
+            var finalChunk = JsonSerializer.Serialize(new
+            {
+                id = completionId,
+                @object = "chat.completion.chunk",
+                created,
+                model = loaded.Entry.Name,
+                choices = new[]
+                {
+                    new { index = 0, delta = new { }, finish_reason = finishReason }
+                },
+                usage = includeUsage ? new
+                {
+                    prompt_tokens = result.PromptEvalCount + result.CachedPrefixCount,
+                    completion_tokens = result.EvalCount,
+                    total_tokens = result.PromptEvalCount + result.CachedPrefixCount + result.EvalCount
+                } : null
+            }, JsonOpts);
+            await resp.WriteChunkAsync($"data: {finalChunk}\n\n", ct);
+            await resp.WriteChunkAsync("data: [DONE]\n\n", ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, null, freshlyLoaded, ct);
+            var finishReason = result.DoneReason == "length" ? "length" : "stop";
+            var promptTokens = result.PromptEvalCount + result.CachedPrefixCount;
+            await resp.SendJsonAsync(200, new
+            {
+                id = completionId,
+                @object = "chat.completion",
+                created,
+                model = loaded.Entry.Name,
+                choices = new[]
+                {
+                    new
+                    {
+                        index = 0,
+                        message = new
+                        {
+                            role = "assistant",
+                            content = result.FullText
+                        },
+                        finish_reason = finishReason
+                    }
+                },
+                usage = new
+                {
+                    prompt_tokens = promptTokens,
+                    completion_tokens = result.EvalCount,
+                    total_tokens = promptTokens + result.EvalCount
+                },
+                timings = BuildLlamaTimings(result)
+            }, JsonOpts, ct);
+        }
+    }
+
+    private async Task HandleOpenAiCompletionsAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+
+        var modelName = GetString(root, "model");
+        var prompt = GetString(root, "prompt") ?? string.Empty;
+        var stream = GetBool(root, "stream", false);
+        var echo = GetBool(root, "echo", false);
+
+        var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
+        var sampling = ParseOpenAiSampling(root);
+
+        var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
+        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Sampling = sampling };
+
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "text/event-stream", ct);
+            if (echo && prompt.Length > 0)
+            {
+                var echoChunk = JsonSerializer.Serialize(new
+                {
+                    id = completionId,
+                    @object = "text_completion",
+                    created,
+                    model = loaded.Entry.Name,
+                    choices = new[] { new { text = prompt, index = 0, finish_reason = (string)null } }
+                }, JsonOpts);
+                await resp.WriteChunkAsync($"data: {echoChunk}\n\n", ct);
+            }
+
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, async chunk =>
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    id = completionId,
+                    @object = "text_completion",
+                    created,
+                    model = loaded.Entry.Name,
+                    choices = new[] { new { text = chunk, index = 0, finish_reason = (string)null } }
+                }, JsonOpts);
+                await resp.WriteChunkAsync($"data: {payload}\n\n", ct);
+            }, freshlyLoaded, ct);
+
+            var finishReason = result.DoneReason == "length" ? "length" : "stop";
+            var finalChunk = JsonSerializer.Serialize(new
+            {
+                id = completionId,
+                @object = "text_completion",
+                created,
+                model = loaded.Entry.Name,
+                choices = new[] { new { text = string.Empty, index = 0, finish_reason = finishReason } }
+            }, JsonOpts);
+            await resp.WriteChunkAsync($"data: {finalChunk}\n\n", ct);
+            await resp.WriteChunkAsync("data: [DONE]\n\n", ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, null, freshlyLoaded, ct);
+            var finishReason = result.DoneReason == "length" ? "length" : "stop";
+            var promptTokens = result.PromptEvalCount + result.CachedPrefixCount;
+            await resp.SendJsonAsync(200, new
+            {
+                id = completionId,
+                @object = "text_completion",
+                created,
+                model = loaded.Entry.Name,
+                choices = new[]
+                {
+                    new
+                    {
+                        text = echo ? prompt + result.FullText : result.FullText,
+                        index = 0,
+                        finish_reason = finishReason
+                    }
+                },
+                usage = new
+                {
+                    prompt_tokens = promptTokens,
+                    completion_tokens = result.EvalCount,
+                    total_tokens = promptTokens + result.EvalCount
+                }
+            }, JsonOpts, ct);
+        }
+    }
+
+    // =========================================================================
+    // llama.cpp llama-server Endpoints
+    // =========================================================================
+
+    private async Task HandleLlamaPropsAsync(MiniHttpResponse resp, CancellationToken ct)
+    {
+        var active = _manager.GetRunningModels().FirstOrDefault();
+        await resp.SendJsonAsync(200, new
+        {
+            total_slots = 1,
+            model_path = active?.Entry.ModelPath ?? _manager.DefaultModelName ?? string.Empty,
+            chat_template = active?.Weights.File.GetString("tokenizer.chat_template") ?? string.Empty,
+            default_generation_settings = new
+            {
+                n_ctx = active?.ContextLength ?? LoadedModel.GetDefaultContextLength(),
+                model = active?.Entry.Name ?? _manager.DefaultModelName ?? string.Empty
+            }
+        }, JsonOpts, ct);
+    }
+
+    private async Task HandleLlamaSlotsAsync(MiniHttpResponse resp, CancellationToken ct)
+    {
+        var active = _manager.GetRunningModels().FirstOrDefault();
+        await resp.SendJsonAsync(200, new[]
+        {
+            new
+            {
+                id = 0,
+                n_ctx = active?.ContextLength ?? LoadedModel.GetDefaultContextLength(),
+                is_processing = active != null && active.ExecutionLock.CurrentCount == 0,
+                model = active?.Entry.Name ?? string.Empty
+            }
+        }, JsonOpts, ct);
+    }
+
+    private async Task HandleLlamaCompletionAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+
+        var modelName = GetString(root, "model");
+        var prompt = GetString(root, "prompt") ?? string.Empty;
+        var stream = GetBool(root, "stream", false);
+        var cachePrompt = GetBool(root, "cache_prompt", true);
+
+        var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
+        var sampling = ParseLlamaServerSampling(root);
+
+        var genReq = new GenerationRequest
+        {
+            Prompt = prompt,
+            ParseSpecial = true,
+            CachePrompt = cachePrompt,
+            Sampling = sampling
+        };
+
+        if (stream)
+        {
+            await resp.BeginStreamAsync(200, "text/event-stream", ct);
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, async chunk =>
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    content = chunk,
+                    stop = false
+                }, JsonOpts);
+                await resp.WriteChunkAsync($"data: {payload}\n\n", ct);
+            }, freshlyLoaded, ct);
+
+            var donePayload = JsonSerializer.Serialize(new
+            {
+                content = string.Empty,
+                stop = true,
+                model = loaded.Entry.Name,
+                tokens_predicted = result.EvalCount,
+                tokens_evaluated = result.PromptEvalCount,
+                tokens_cached = result.CachedPrefixCount,
+                stopped_eos = result.DoneReason == "stop" && result.MatchedStop == null,
+                stopped_word = result.MatchedStop != null,
+                stopped_limit = result.DoneReason == "length",
+                stopping_word = result.MatchedStop ?? string.Empty,
+                timings = BuildLlamaTimings(result)
+            }, JsonOpts);
+            await resp.WriteChunkAsync($"data: {donePayload}\n\n", ct);
+            await resp.EndStreamAsync(ct);
+        }
+        else
+        {
+            var result = await GenerationRunner.GenerateAsync(loaded, genReq, null, freshlyLoaded, ct);
+            await resp.SendJsonAsync(200, new
+            {
+                content = result.FullText,
+                model = loaded.Entry.Name,
+                stop = true,
+                tokens_predicted = result.EvalCount,
+                tokens_evaluated = result.PromptEvalCount,
+                tokens_cached = result.CachedPrefixCount,
+                stopped_eos = result.DoneReason == "stop" && result.MatchedStop == null,
+                stopped_word = result.MatchedStop != null,
+                stopped_limit = result.DoneReason == "length",
+                stopping_word = result.MatchedStop ?? string.Empty,
+                timings = BuildLlamaTimings(result)
+            }, JsonOpts, ct);
+        }
+    }
+
+    private async Task HandleLlamaInfillAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+        var prefix = GetString(root, "input_prefix") ?? string.Empty;
+        var suffix = GetString(root, "input_suffix") ?? string.Empty;
+        var modelName = GetString(root, "model");
+        var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
+        var sampling = ParseLlamaServerSampling(root);
+
+        var prompt = $"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>";
+        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Sampling = sampling }, null, freshlyLoaded, ct);
+        await resp.SendJsonAsync(200, new
+        {
+            content = result.FullText,
+            stop = true,
+            tokens_predicted = result.EvalCount,
+            tokens_evaluated = result.PromptEvalCount,
+            timings = BuildLlamaTimings(result)
+        }, JsonOpts, ct);
+    }
+
+    private async Task HandleLlamaTokenizeAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+        var content = GetString(root, "content") ?? string.Empty;
+        var addSpecial = GetBool(root, "add_special", false);
+        var parseSpecial = GetBool(root, "parse_special", true);
+        var modelName = GetString(root, "model");
+
+        var loaded = _manager.GetOrLoad(modelName, out _);
+        var tokens = loaded.Weights.Tokenizer.Tokenize(content, addBos: addSpecial, parseSpecial: parseSpecial);
+        await resp.SendJsonAsync(200, new { tokens }, JsonOpts, ct);
+    }
+
+    private async Task HandleLlamaDetokenizeAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(req.Body);
+        var root = doc.RootElement;
+        var modelName = GetString(root, "model");
+        var loaded = _manager.GetOrLoad(modelName, out _);
+
+        using var ms = new MemoryStream();
+        if (root.TryGetProperty("tokens", out var toksEl) && toksEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var t in toksEl.EnumerateArray())
+            {
+                var bytes = loaded.Weights.Tokenizer.GetTokenBytes(t.GetInt32(), includeSpecial: false);
+                if (!bytes.IsEmpty) ms.Write(bytes);
+            }
+        }
+        await resp.SendJsonAsync(200, new { content = Encoding.UTF8.GetString(ms.ToArray()) }, JsonOpts, ct);
+    }
+
+    // =========================================================================
+    // JSON Parameter Helpers
+    // =========================================================================
+
+    private static (SamplingParams Sampling, int? NumCtx, int? NumGpu, int? NumThread, int? NumBatch) ParseOllamaOptions(JsonElement root, SamplingParams baseParams)
+    {
+        var s = baseParams?.Clone() ?? new SamplingParams();
+        int? numCtx = null, numGpu = null, numThread = null, numBatch = null;
+
+        if (!root.TryGetProperty("options", out var opts) || opts.ValueKind != JsonValueKind.Object)
+            return (s, numCtx, numGpu, numThread, numBatch);
+
+        if (TryGetFloat(opts, "temperature", out var temp)) s.Temperature = temp;
+        if (TryGetInt(opts, "top_k", out var topK)) s.TopK = topK;
+        if (TryGetFloat(opts, "top_p", out var topP)) s.TopP = topP;
+        if (TryGetFloat(opts, "min_p", out var minP)) s.MinP = minP;
+        if (TryGetFloat(opts, "typical_p", out var typP)) s.TypicalP = typP;
+        if (TryGetFloat(opts, "repeat_penalty", out var rp)) s.RepeatPenalty = rp;
+        if (TryGetInt(opts, "repeat_last_n", out var rln)) s.RepeatLastN = rln;
+        if (TryGetFloat(opts, "presence_penalty", out var pp)) s.PresencePenalty = pp;
+        if (TryGetFloat(opts, "frequency_penalty", out var fp)) s.FrequencyPenalty = fp;
+        if (TryGetInt(opts, "mirostat", out var mir)) s.Mirostat = mir;
+        if (TryGetFloat(opts, "mirostat_tau", out var tau)) s.MirostatTau = tau;
+        if (TryGetFloat(opts, "mirostat_eta", out var eta)) s.MirostatEta = eta;
+        if (TryGetLong(opts, "seed", out var seed)) s.Seed = seed;
+        if (TryGetInt(opts, "num_predict", out var np)) s.MaxTokens = np;
+        if (TryGetInt(opts, "num_ctx", out var nc)) numCtx = nc;
+        if (TryGetInt(opts, "num_gpu", out var ng)) numGpu = ng;
+        if (TryGetInt(opts, "num_thread", out var nt)) numThread = nt;
+        if (TryGetInt(opts, "num_batch", out var nb)) numBatch = nb;
+        ReadStopSequences(opts, "stop", s.StopSequences);
+        return (s, numCtx, numGpu, numThread, numBatch);
+    }
+
+    private static SamplingParams MergeModelDefaults(LocalModelEntry entry, JsonElement requestRoot, SamplingParams requestSampling)
+    {
+        if (entry.Parameters.Count == 0)
+            return requestSampling;
+
+        var merged = new SamplingParams();
+        int? _c = null, _g = null, _t = null, _b = null;
+        var mf = new ParsedModelfile();
+        foreach (var (k, vals) in entry.Parameters)
+            foreach (var v in vals) mf.AddParameter(k, v);
+        mf.ApplyParametersTo(merged, ref _c, ref _g, ref _t, ref _b);
+
+        // Re-apply explicit request options over Modelfile defaults.
+        var (finalSampling, _, _, _, _) = ParseOllamaOptions(requestRoot, merged);
+        return finalSampling;
+    }
+
+    private static void ApplyOllamaFormat(JsonElement root, SamplingParams s)
+    {
+        if (!root.TryGetProperty("format", out var fmt)) return;
+        if (fmt.ValueKind == JsonValueKind.String && string.Equals(fmt.GetString(), "json", StringComparison.OrdinalIgnoreCase))
+            s.JsonFormat = true;
+        else if (fmt.ValueKind == JsonValueKind.Object)
+            s.JsonSchemaText = fmt.GetRawText();
+    }
+
+    private static SamplingParams ParseOpenAiSampling(JsonElement root)
+    {
+        var s = new SamplingParams();
+        if (TryGetFloat(root, "temperature", out var temp)) s.Temperature = temp;
+        if (TryGetFloat(root, "top_p", out var topP)) s.TopP = topP;
+        if (TryGetInt(root, "top_k", out var topK)) s.TopK = topK;
+        if (TryGetFloat(root, "min_p", out var minP)) s.MinP = minP;
+        if (TryGetFloat(root, "presence_penalty", out var pp)) s.PresencePenalty = pp;
+        if (TryGetFloat(root, "frequency_penalty", out var fp)) s.FrequencyPenalty = fp;
+        if (TryGetFloat(root, "repeat_penalty", out var rp)) s.RepeatPenalty = rp;
+        if (TryGetLong(root, "seed", out var seed)) s.Seed = seed;
+        if (TryGetInt(root, "max_completion_tokens", out var mct)) s.MaxTokens = mct;
+        else if (TryGetInt(root, "max_tokens", out var mt)) s.MaxTokens = mt;
+        var grammar = GetString(root, "grammar");
+        if (!string.IsNullOrWhiteSpace(grammar)) s.GrammarText = grammar;
+        ReadStopSequences(root, "stop", s.StopSequences);
+        return s;
+    }
+
+    private static void ApplyOpenAiResponseFormat(JsonElement root, SamplingParams s)
+    {
+        if (!root.TryGetProperty("response_format", out var rf) || rf.ValueKind != JsonValueKind.Object) return;
+        var type = GetString(rf, "type");
+        if (string.Equals(type, "json_object", StringComparison.OrdinalIgnoreCase))
+        {
+            s.JsonFormat = true;
+        }
+        else if (string.Equals(type, "json_schema", StringComparison.OrdinalIgnoreCase))
+        {
+            if (rf.TryGetProperty("json_schema", out var js))
+            {
+                if (js.ValueKind == JsonValueKind.Object && js.TryGetProperty("schema", out var inner))
+                    s.JsonSchemaText = inner.GetRawText();
+                else if (js.ValueKind == JsonValueKind.Object)
+                    s.JsonSchemaText = js.GetRawText();
+            }
+        }
+    }
+
+    private static SamplingParams ParseLlamaServerSampling(JsonElement root)
+    {
+        var s = new SamplingParams();
+        if (TryGetFloat(root, "temperature", out var temp)) s.Temperature = temp;
+        if (TryGetInt(root, "top_k", out var topK)) s.TopK = topK;
+        if (TryGetFloat(root, "top_p", out var topP)) s.TopP = topP;
+        if (TryGetFloat(root, "min_p", out var minP)) s.MinP = minP;
+        if (TryGetFloat(root, "typical_p", out var typP)) s.TypicalP = typP;
+        if (TryGetFloat(root, "repeat_penalty", out var rp)) s.RepeatPenalty = rp;
+        if (TryGetInt(root, "repeat_last_n", out var rln)) s.RepeatLastN = rln;
+        if (TryGetFloat(root, "presence_penalty", out var pp)) s.PresencePenalty = pp;
+        if (TryGetFloat(root, "frequency_penalty", out var fp)) s.FrequencyPenalty = fp;
+        if (TryGetInt(root, "mirostat", out var mir)) s.Mirostat = mir;
+        if (TryGetFloat(root, "mirostat_tau", out var tau)) s.MirostatTau = tau;
+        if (TryGetFloat(root, "mirostat_eta", out var eta)) s.MirostatEta = eta;
+        if (TryGetLong(root, "seed", out var seed)) s.Seed = seed;
+        if (TryGetInt(root, "n_predict", out var np)) s.MaxTokens = np;
+        else if (TryGetInt(root, "max_tokens", out var mt)) s.MaxTokens = mt;
+
+        var grammar = GetString(root, "grammar");
+        if (!string.IsNullOrWhiteSpace(grammar)) s.GrammarText = grammar;
+        if (root.TryGetProperty("json_schema", out var jsEl))
+        {
+            if (jsEl.ValueKind == JsonValueKind.Object) s.JsonSchemaText = jsEl.GetRawText();
+            else if (jsEl.ValueKind == JsonValueKind.String) s.JsonSchemaText = jsEl.GetString();
+        }
+        ReadStopSequences(root, "stop", s.StopSequences);
+        return s;
+    }
+
+    private static object BuildLlamaTimings(GenerationResult r)
+    {
+        var ppMs = r.PromptEvalDurationNs / 1_000_000.0;
+        var tgMs = r.EvalDurationNs / 1_000_000.0;
+        return new
+        {
+            prompt_n = r.PromptEvalCount,
+            prompt_ms = ppMs,
+            prompt_per_token_ms = r.PromptEvalCount > 0 ? ppMs / r.PromptEvalCount : 0,
+            prompt_per_second = ppMs > 0 ? r.PromptEvalCount / (ppMs / 1000.0) : 0,
+            predicted_n = r.EvalCount,
+            predicted_ms = tgMs,
+            predicted_per_token_ms = r.EvalCount > 0 ? tgMs / r.EvalCount : 0,
+            predicted_per_second = tgMs > 0 ? r.EvalCount / (tgMs / 1000.0) : 0
+        };
+    }
+
+    private static List<ChatMessage> ParseMessages(JsonElement root)
+    {
+        var list = new List<ChatMessage>();
+        if (!root.TryGetProperty("messages", out var msgsEl) || msgsEl.ValueKind != JsonValueKind.Array)
+            return list;
+
+        foreach (var item in msgsEl.EnumerateArray())
+        {
+            var role = GetString(item, "role") ?? "user";
+            var content = string.Empty;
+            if (item.TryGetProperty("content", out var cEl))
+            {
+                if (cEl.ValueKind == JsonValueKind.String)
+                {
+                    content = cEl.GetString() ?? string.Empty;
+                }
+                else if (cEl.ValueKind == JsonValueKind.Array)
+                {
+                    // OpenAI multi-part message content array: extract text blocks.
+                    var sb = new StringBuilder();
+                    foreach (var part in cEl.EnumerateArray())
+                        if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                            sb.Append(t.GetString());
+                    content = sb.ToString();
+                }
+            }
+            list.Add(new ChatMessage(role, content));
+        }
+        return list;
+    }
+
+    private static TimeSpan? ParseKeepAliveElement(JsonElement root, string prop)
+    {
+        if (!root.TryGetProperty(prop, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.String)
+            return LoadedModel.ParseKeepAlive(el.GetString(), LoadedModel.GetDefaultKeepAlive());
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var secs))
+            return secs < 0 ? TimeSpan.FromMilliseconds(-1) : TimeSpan.FromSeconds(secs);
+        return null;
+    }
+
+    private static void ReadStopSequences(JsonElement obj, string prop, List<string> target)
+    {
+        if (!obj.TryGetProperty(prop, out var el)) return;
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            var s = el.GetString();
+            if (!string.IsNullOrEmpty(s)) target.Add(s);
+        }
+        else if (el.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in el.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(item.GetString()))
+                    target.Add(item.GetString());
+        }
+    }
+
+    private static string GetString(JsonElement obj, string prop)
+        => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    private static bool GetBool(JsonElement obj, string prop, bool fallback)
+        => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var el) && el.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? el.GetBoolean()
+            : fallback;
+
+    private static bool TryGetInt(JsonElement obj, string prop, out int value)
+    {
+        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out value))
+            return true;
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetLong(JsonElement obj, string prop, out long value)
+    {
+        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out value))
+            return true;
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetFloat(JsonElement obj, string prop, out float value)
+    {
+        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetSingle(out value))
+            return true;
+        value = 0;
+        return false;
+    }
+}

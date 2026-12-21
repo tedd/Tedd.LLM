@@ -1,0 +1,24 @@
+<!-- Purpose: unit and integration test suite for Tedd.LLM.Cli (Ollama + llama.cpp + OpenAI drop-in CLI and HTTP server).
+     Responsibilities: verify Modelfile parsing, local & Ollama-layout ModelStore, JSON Schema to GBNF conversion, stochastic/grammar sampling, chat templates, CLI flags, and end-to-end HTTP endpoints using synthetic GGUF models.
+     Design intent: runs deterministically and fast on CPU-only CI hosts with zero network access or external GGUF weights. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <ProjectReference Include="..\Tedd.LLM.Cli\Tedd.LLM.Cli.csproj" />
+  </ItemGroup>
+
+</Project>
