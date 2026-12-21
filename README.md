@@ -39,4 +39,4 @@ dotnet pack src\Tedd.LLM\Tedd.LLM.csproj -c Release
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](https://github.com/tedd/Tedd.LLM/blob/main/LICENSE).

@@ -7,4 +7,28 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true' or '$(CI)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
+
+  <!-- One version for all projects. A change of this value on the deploy branch releases the NuGet package. -->
+  <PropertyGroup>
+    <Version>0.1.0</Version>
+    <Authors>Tedd Hansen</Authors>
+    <Company>Tedd Hansen</Company>
+    <Product>Tedd.LLM</Product>
+    <Copyright>Copyright (c) Tedd Hansen</Copyright>
+  </PropertyGroup>
+
+  <!-- NuGet package metadata. Only the library project (Tedd.LLM) sets IsPackable to true. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <PackageProjectUrl>https://github.com/tedd/Tedd.LLM</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/tedd/Tedd.LLM</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
 </Project>

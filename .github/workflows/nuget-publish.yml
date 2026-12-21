@@ -1,0 +1,152 @@
+name: Build, test and publish NuGet
+
+# Each push and pull request: build and test on Linux and Windows.
+# Push to the deploy branch with a changed <Version> in Directory.Build.props: publish the Tedd.LLM
+# package to nuget.org.
+#
+# Publication uses NuGet Trusted Publishing: no stored API key. It needs, once:
+#   - on nuget.org, a Trusted Publishing policy for this repository and this workflow file (nuget-publish.yml);
+#   - in this repository, an environment with the name "nuget".
+
+on:
+  push:
+    branches: [main, deploy]
+  pull_request:
+    branches: [main, deploy]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  PACKAGES: Tedd.LLM
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    outputs:
+      release-changed: ${{ steps.release.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Detect release version change
+        id: release
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PREVIOUS_REVISION: ${{ github.event.before }}
+        run: |
+          $changed = $false
+          if ($env:GITHUB_REF -ceq 'refs/heads/deploy') {
+            if ($env:EVENT_NAME -eq 'workflow_dispatch' -or $env:PREVIOUS_REVISION -match '^0+$') {
+              $changed = $true
+            } elseif ($env:EVENT_NAME -eq 'push') {
+              $path = 'Directory.Build.props'
+              $current = [xml](Get-Content -LiteralPath $path -Raw)
+              $previousPath = git ls-tree --name-only $env:PREVIOUS_REVISION -- $path
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the previous release commit.' }
+              if (-not $previousPath) {
+                $changed = $true
+              } else {
+                $previousText = git show "${env:PREVIOUS_REVISION}:$path"
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the previous release version.' }
+                $previous = [xml](($previousText -join "`n").TrimStart([char]0xFEFF))
+                $currentVersion = [string]($current.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+                $previousVersion = [string]($previous.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+                $changed = $currentVersion -cne $previousVersion
+              }
+            }
+          }
+          "changed=$($changed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+          global-json-file: global.json
+      - name: Build
+        shell: pwsh
+        run: |
+          dotnet build src/Tedd.LLM.sln --configuration Release --artifacts-path "$env:RUNNER_TEMP/llm-release/artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+      - name: Test
+        shell: pwsh
+        run: |
+          dotnet test src/Tedd.LLM.sln --configuration Release --no-build --artifacts-path "$env:RUNNER_TEMP/llm-release/artifacts" --results-directory "$env:RUNNER_TEMP/llm-release/results" --logger "console;verbosity=minimal" --logger trx
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: test-results-${{ matrix.os }}
+          path: ${{ runner.temp }}/llm-release/results
+          if-no-files-found: ignore
+      - name: Pack
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          foreach ($package in $env:PACKAGES.Split(' ')) {
+            dotnet pack "src/$package/$package.csproj" --configuration Release --no-build --no-restore --artifacts-path "$env:RUNNER_TEMP/llm-release/artifacts" --output "$env:RUNNER_TEMP/llm-release/packages"
+            if ($LASTEXITCODE -ne 0) { throw "Pack of $package failed." }
+          }
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: nuget-packages
+          path: ${{ runner.temp }}/llm-release/packages/*
+          if-no-files-found: error
+
+  publish:
+    needs: build-test
+    if: github.ref == 'refs/heads/deploy' && needs.build-test.outputs.release-changed == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify release branch and version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/deploy') { throw 'Publication requires the deploy branch.' }
+          $project = [xml](Get-Content -LiteralPath 'Directory.Build.props' -Raw)
+          $version = [string]($project.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw 'Version must be MAJOR.MINOR.PATCH with an optional prerelease label.' }
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: nuget-packages
+          path: ${{ runner.temp }}/llm-release/packages
+      - name: Authenticate to NuGet with Trusted Publishing
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER || 'tedd' }}
+      - name: Publish packages and symbols
+        shell: pwsh
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NUGET_API_KEY)) { throw 'NuGet Trusted Publishing did not return a temporary API key.' }
+          $expected = $env:PACKAGES.Split(' ')
+          $packages = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/llm-release/packages" -Filter '*.nupkg')
+          if ($packages.Count -ne $expected.Count) { throw "Expected $($expected.Count) NuGet packages, found $($packages.Count)." }
+          foreach ($name in $expected) {
+            $package = $packages | Where-Object { $_.Name -match "^$([regex]::Escape($name))\.\d" }
+            if (@($package).Count -ne 1) { throw "Package $name is absent or not unique." }
+            dotnet nuget push $package.FullName --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY --skip-duplicate
+            if ($LASTEXITCODE -ne 0) { throw "NuGet publication of $name failed." }
+          }
