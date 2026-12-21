@@ -3044,7 +3044,7 @@ public static class VulkanComputeShaders
             uint seqIdx = gl_WorkGroupID.y;
             if (hv >= pc.nVHeads) return;
             uint j = gl_LocalInvocationID.x;
-            if (j >= pc.headDim) return;
+            bool isActive = j < pc.headDim;
 
             uint hk = hv % pc.nKHeads;
             uint keyDim = pc.nKHeads * pc.headDim;
@@ -3068,9 +3068,9 @@ public static class VulkanComputeShaders
 
             for (uint t = tStart; t < tEnd; t++) {
                 uint cBase = t * convDim;
-                float qv = ConvOut.d[cBase + hk * pc.headDim + j];
-                float kv = ConvOut.d[cBase + keyDim + hk * pc.headDim + j];
-                float vv = ConvOut.d[cBase + 2u * keyDim + hv * pc.headDim + j];
+                float qv = isActive ? ConvOut.d[cBase + hk * pc.headDim + j] : 0.0;
+                float kv = isActive ? ConvOut.d[cBase + keyDim + hk * pc.headDim + j] : 0.0;
+                float vv = isActive ? ConvOut.d[cBase + 2u * keyDim + hv * pc.headDim + j] : 0.0;
 
                 // L2 normalize Q and K per head.
                 redQ[j] = qv * qv;
@@ -3083,28 +3083,32 @@ public static class VulkanComputeShaders
                     }
                     barrier();
                 }
-                qS[j] = qv * inversesqrt(redQ[0] + pc.eps);
-                kS[j] = kv * inversesqrt(redK[0] + pc.eps);
+                if (isActive) {
+                    qS[j] = qv * inversesqrt(redQ[0] + pc.eps);
+                    kS[j] = kv * inversesqrt(redK[0] + pc.eps);
+                }
                 barrier();
 
-                float decay = exp(ssmAVal * softplus(Alpha.d[t * pc.nVHeads + hv] + dtBiasVal));
-                float betaVal = sigmoid(Beta.d[t * pc.nVHeads + hv]);
+                if (isActive) {
+                    float decay = exp(ssmAVal * softplus(Alpha.d[t * pc.nVHeads + hv] + dtBiasVal));
+                    float betaVal = sigmoid(Beta.d[t * pc.nVHeads + hv]);
 
-                float pred = 0.0;
-                for (uint i = 0u; i < pc.headDim; i++) {
-                    float s = State.d[stBase + i * pc.headDim + j] * decay;
-                    State.d[stBase + i * pc.headDim + j] = s;
-                    pred += s * kS[i];
-                }
-                float deltaJ = (vv - pred) * betaVal;
+                    float pred = 0.0;
+                    for (uint i = 0u; i < pc.headDim; i++) {
+                        float s = State.d[stBase + i * pc.headDim + j] * decay;
+                        State.d[stBase + i * pc.headDim + j] = s;
+                        pred += s * kS[i];
+                    }
+                    float deltaJ = (vv - pred) * betaVal;
 
-                float outJ = 0.0;
-                for (uint i = 0u; i < pc.headDim; i++) {
-                    float s = State.d[stBase + i * pc.headDim + j] + deltaJ * kS[i];
-                    State.d[stBase + i * pc.headDim + j] = s;
-                    outJ += s * qS[i];
+                    float outJ = 0.0;
+                    for (uint i = 0u; i < pc.headDim; i++) {
+                        float s = State.d[stBase + i * pc.headDim + j] + deltaJ * kS[i];
+                        State.d[stBase + i * pc.headDim + j] = s;
+                        outJ += s * qS[i];
+                    }
+                    Out.d[t * valDim + hv * pc.headDim + j] = outJ * invSqrtD;
                 }
-                Out.d[t * valDim + hv * pc.headDim + j] = outJ * invSqrtD;
                 barrier();
             }
         }
