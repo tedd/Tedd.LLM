@@ -1,0 +1,1151 @@
+// Purpose: full-offload Vulkan 1.2 compute backend for LlmEngine supporting all six architectures and multi-sequence batching.
+// Responsibilities: upload quantized GGUF tensors to VRAM, manage per-sequence GPU KV/conv/SSM slots, and execute entire forward passes in a single Vulkan command buffer submission.
+// Design intent: delivers RTX 4090 GPU speed with zero LLamaSharp/llama.cpp native binaries and clean OOM fallback to CPU.
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using Silk.NET.Vulkan;
+using Tedd.LLM.Gguf;
+using Tedd.LLM.Kernels;
+using Tedd.LLM.Model;
+
+namespace Tedd.LLM.Vulkan;
+
+/// <summary>Vulkan 1.2 compute backend executing all six architectures directly on GPU VRAM.</summary>
+public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
+{
+    private readonly record struct GpuTensor(VulkanBuffer Buffer, GgmlType Type, uint K, uint M, uint RowBytes)
+    {
+        public ulong Addr => Buffer?.DeviceAddress ?? 0UL;
+    }
+
+    private sealed class GpuLayer
+    {
+        public GpuTensor AttnNorm, AttnQ, AttnK, AttnV, AttnO;
+        public GpuTensor AttnQBias, AttnKBias, AttnVBias, AttnQNorm, AttnKNorm, AttnPostNorm;
+        public GpuTensor FfnNorm, FfnGate, FfnUp, FfnDown, FfnPostNorm;
+        public GpuTensor SsmQkv, SsmGate, SsmConv1d, SsmDtBias, SsmA, SsmAlpha, SsmBeta, SsmNorm, SsmOut;
+        public GpuTensor ShortConvInProj, ShortConvConv, ShortConvOutProj;
+        public GpuTensor PleInpGate, PleProj, PlePostNorm, LayerOutputScale;
+    }
+
+    private sealed class GpuSlot : IDisposable
+    {
+        public VulkanBuffer[] K;
+        public VulkanBuffer[] V;
+        public VulkanBuffer[] Conv;
+        public VulkanBuffer[] Ssm;
+        public int MaxTokens;
+
+        public void Dispose()
+        {
+            DisposeAll(K);
+            DisposeAll(V);
+            DisposeAll(Conv);
+            DisposeAll(Ssm);
+        }
+
+        private static void DisposeAll(VulkanBuffer[] arr)
+        {
+            if (arr == null) return;
+            for (var i = 0; i < arr.Length; i++) arr[i]?.Dispose();
+        }
+    }
+
+    private readonly VulkanContext _ctx;
+    private readonly VulkanShaderLibrary _shaders;
+    private readonly LlmWeights _weights;
+    private readonly LlmHyperParams _hp;
+    private readonly List<VulkanBuffer> _weightBuffers = [];
+    private readonly GpuLayer[] _layers;
+    private readonly GpuTensor _outputNorm;
+    private readonly GpuTensor _outputWeight;
+    private readonly GpuTensor _perLayerModelProj;
+    private readonly GpuTensor _perLayerProjNorm;
+    private readonly GpuTensor _ropeFreqs;
+
+    // Sequence slots keyed by integer slot ID
+    private readonly Dictionary<int, GpuSlot> _slots = new();
+    private int _nextSlotId = 1;
+
+    // Reusable GPU scratch buffers (grown lazily for max tokens per batch)
+    private int _scratchMaxTok;
+    private VulkanBuffer _xBuf, _normBuf, _qBuf, _kBuf, _vBuf, _gateBuf, _attnOutBuf, _projBuf;
+    private VulkanBuffer _ffnGateBuf, _ffnUpBuf, _ffnActBuf, _logitsBuf;
+    private VulkanBuffer _ssmQkvBuf, _ssmConvOutBuf, _ssmZBuf, _ssmAlphaBuf, _ssmBetaBuf;
+    private VulkanBuffer _bcxBuf, _convOutBuf;
+    private VulkanBuffer _pleAllBuf, _pleTokBuf, _pleGateBuf, _pleProjOutBuf;
+    // Small host-visible metadata buffers for per-token positions and batch slot table addresses
+    private VulkanBuffer _posHostBuf;
+    private VulkanBuffer _tableAHostBuf;
+    private VulkanBuffer _tableBHostBuf;
+    private float[] _hostEmbedScratch = [];
+    private float[] _hostPleTokScratch = [];
+    private bool _disposed;
+
+    public int OffloadedLayerCount => _hp.BlockCount;
+    public string DeviceName => _ctx.DeviceName;
+    public bool SupportsSequenceOffload => true;
+
+    private VulkanComputeBackend(
+        VulkanContext ctx,
+        VulkanShaderLibrary shaders,
+        LlmWeights weights,
+        List<VulkanBuffer> weightBuffers,
+        GpuLayer[] layers,
+        GpuTensor outputNorm,
+        GpuTensor outputWeight,
+        GpuTensor perLayerModelProj,
+        GpuTensor perLayerProjNorm,
+        GpuTensor ropeFreqs)
+    {
+        _ctx = ctx;
+        _shaders = shaders;
+        _weights = weights;
+        _hp = weights.Params;
+        _weightBuffers = weightBuffers;
+        _layers = layers;
+        _outputNorm = outputNorm;
+        _outputWeight = outputWeight;
+        _perLayerModelProj = perLayerModelProj;
+        _perLayerProjNorm = perLayerProjNorm;
+        _ropeFreqs = ropeFreqs;
+        _posHostBuf = _ctx.AllocateBuffer(4096 * sizeof(int), deviceLocal: false, mapHost: true);
+        _tableAHostBuf = _ctx.AllocateBuffer(64 * sizeof(ulong), deviceLocal: false, mapHost: true);
+        _tableBHostBuf = _ctx.AllocateBuffer(64 * sizeof(ulong), deviceLocal: false, mapHost: true);
+    }
+
+    /// <summary>Attempt to initialize a full-GPU Vulkan compute backend for <paramref name="weights"/>.</summary>
+    public static VulkanComputeBackend TryCreate(LlmWeights weights, int requestedGpuLayers, out string diagnostic)
+    {
+        diagnostic = null;
+        if (requestedGpuLayers == 0)
+        {
+            diagnostic = "CPU-only mode requested.";
+            return null;
+        }
+        // Only offload full model when requested layers cover all blocks (or < 0 = all).
+        // Partial layer counts smaller than BlockCount fall back cleanly via caller's fallback chain or CPU.
+        if (requestedGpuLayers > 0 && requestedGpuLayers < weights.Params.BlockCount)
+        {
+            diagnostic = $"Requested {requestedGpuLayers} GPU layers < {weights.Params.BlockCount}; full-offload Vulkan requires all layers or CPU fallback.";
+            return null;
+        }
+
+        var ctx = VulkanContext.TryCreate(out diagnostic);
+        if (ctx == null) return null;
+
+        VulkanShaderLibrary shaders = null;
+        var uploaded = new List<VulkanBuffer>();
+        var cache = new Dictionary<GgufTensorInfo, GpuTensor>();
+        try
+        {
+            shaders = VulkanShaderLibrary.Create(ctx, VulkanComputeShaders.GetAll());
+
+            GpuTensor Upload(GgufTensorInfo t)
+            {
+                if (t == null) return default;
+                if (cache.TryGetValue(t, out var existing)) return existing;
+
+                var type = t.Type;
+                var k = checked((uint)t.Ne0);
+                var m = checked((uint)t.RowCount);
+                if (IsDirectGpuQuant(type))
+                {
+                    var buf = ctx.AllocateBuffer((ulong)t.ByteLength, deviceLocal: true);
+                    uploaded.Add(buf);
+                    ctx.UploadToDevice(buf, t.DataPointer, (ulong)t.ByteLength);
+                    var gt = new GpuTensor(buf, type, k, m, checked((uint)t.RowBytes));
+                    cache[t] = gt;
+                    return gt;
+                }
+                else
+                {
+                    // Convert rare quant types (e.g. Q2_K/Q3_K/Q4_1/Q5_1) to F16 on upload so any GGUF still runs on GPU!
+                    var rowBytes = (ulong)k * 2UL;
+                    var totalBytes = rowBytes * m;
+                    var buf = ctx.AllocateBuffer(totalBytes, deviceLocal: true);
+                    uploaded.Add(buf);
+                    var rowF32 = new float[k];
+                    var rowF16 = new ushort[k];
+                    fixed (float* pF32 = rowF32)
+                    fixed (ushort* pF16 = rowF16)
+                    {
+                        for (uint r = 0; r < m; r++)
+                        {
+                            GgmlQuant.DequantizeRow(type, t.GetRowPointer(r), pF32, (int)k);
+                            for (var i = 0; i < (int)k; i++) pF16[i] = GgmlQuant.Fp32ToFp16(pF32[i]);
+                            ctx.UploadToDevice(buf, (byte*)pF16, rowBytes, r * rowBytes);
+                        }
+                    }
+                    var gt = new GpuTensor(buf, GgmlType.F16, k, m, checked((uint)rowBytes));
+                    cache[t] = gt;
+                    return gt;
+                }
+            }
+
+            var outputNorm = Upload(weights.OutputNorm);
+            var outputWeight = Upload(weights.OutputWeight);
+            var pleProj = Upload(weights.PerLayerModelProj);
+            var pleNorm = Upload(weights.PerLayerProjNorm);
+            var ropeFreqs = Upload(weights.RopeFreqs);
+
+            var hp = weights.Params;
+            var layers = new GpuLayer[hp.BlockCount];
+            for (var il = 0; il < hp.BlockCount; il++)
+            {
+                var src = weights.Layers[il];
+                var isSharedKv = !hp.HasOwnKv(il);
+                layers[il] = new GpuLayer
+                {
+                    AttnNorm = Upload(src.AttnNorm),
+                    AttnQ = Upload(src.AttnQ),
+                    AttnK = isSharedKv ? default : Upload(src.AttnK),
+                    AttnV = isSharedKv ? default : Upload(src.AttnV),
+                    AttnO = Upload(src.AttnO),
+                    AttnQBias = Upload(src.AttnQBias),
+                    AttnKBias = isSharedKv ? default : Upload(src.AttnKBias),
+                    AttnVBias = isSharedKv ? default : Upload(src.AttnVBias),
+                    AttnQNorm = Upload(src.AttnQNorm),
+                    AttnKNorm = isSharedKv ? default : Upload(src.AttnKNorm),
+                    AttnPostNorm = Upload(src.AttnPostNorm),
+                    FfnNorm = Upload(src.FfnNorm),
+                    FfnGate = Upload(src.FfnGate),
+                    FfnUp = Upload(src.FfnUp),
+                    FfnDown = Upload(src.FfnDown),
+                    FfnPostNorm = Upload(src.FfnPostNorm),
+                    SsmQkv = Upload(src.SsmQkv),
+                    SsmGate = Upload(src.SsmGate),
+                    SsmConv1d = Upload(src.SsmConv1d),
+                    SsmDtBias = Upload(src.SsmDtBias),
+                    SsmA = Upload(src.SsmA),
+                    SsmAlpha = Upload(src.SsmAlpha),
+                    SsmBeta = Upload(src.SsmBeta),
+                    SsmNorm = Upload(src.SsmNorm),
+                    SsmOut = Upload(src.SsmOut),
+                    ShortConvInProj = Upload(src.ShortConvInProj),
+                    ShortConvConv = Upload(src.ShortConvConv),
+                    ShortConvOutProj = Upload(src.ShortConvOutProj),
+                    PleInpGate = Upload(src.PleInpGate),
+                    PleProj = Upload(src.PleProj),
+                    PlePostNorm = Upload(src.PlePostNorm),
+                    LayerOutputScale = Upload(src.LayerOutputScale),
+                };
+            }
+
+            return new VulkanComputeBackend(ctx, shaders, weights, uploaded, layers, outputNorm, outputWeight, pleProj, pleNorm, ropeFreqs);
+        }
+        catch (OutOfMemoryException oom)
+        {
+            diagnostic = oom.Message;
+            foreach (var b in uploaded) b.Dispose();
+            shaders?.Dispose();
+            ctx.Dispose();
+            throw;
+        }
+        catch (Exception ex)
+        {
+            diagnostic = ex.Message;
+            foreach (var b in uploaded) b.Dispose();
+            shaders?.Dispose();
+            ctx.Dispose();
+            return null;
+        }
+    }
+
+    private static bool IsDirectGpuQuant(GgmlType type) => type is
+        GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K or
+        GgmlType.Q8_0 or GgmlType.Q5_0 or GgmlType.Q4_0 or
+        GgmlType.BF16 or GgmlType.F16 or GgmlType.F32;
+
+    // =========================================================================
+    // Sequence Slot Lifecycle (VRAM KV / Conv / SSM Buffers)
+    // =========================================================================
+
+    public int AllocateSequenceSlot(int maxContextTokens)
+    {
+        var slot = new GpuSlot
+        {
+            MaxTokens = maxContextTokens,
+            K = new VulkanBuffer[_hp.BlockCount],
+            V = new VulkanBuffer[_hp.BlockCount],
+            Conv = new VulkanBuffer[_hp.BlockCount],
+            Ssm = new VulkanBuffer[_hp.BlockCount],
+        };
+        try
+        {
+            for (var il = 0; il < _hp.BlockCount; il++)
+            {
+                if (_hp.HasOwnKv(il))
+                {
+                    var bytes = (ulong)maxContextTokens * (ulong)_hp.HeadCountKv(il) * (ulong)_hp.HeadDim(il) * sizeof(float);
+                    slot.K[il] = _ctx.AllocateBuffer(bytes, deviceLocal: true);
+                    slot.V[il] = _ctx.AllocateBuffer(bytes, deviceLocal: true);
+                }
+                else if (_hp.IsRecurrentLayer[il])
+                {
+                    if (_hp.Architecture == LlmArchitectureKind.Qwen35)
+                    {
+                        var keyDim = _hp.SsmStateSize * _hp.SsmGroupCount;
+                        var valDim = _hp.SsmStateSize * _hp.SsmTimeStepRank;
+                        var convBytes = (ulong)(keyDim * 2 + valDim) * (ulong)(_hp.SsmConvKernel - 1) * sizeof(float);
+                        var ssmBytes = (ulong)_hp.SsmTimeStepRank * (ulong)_hp.SsmStateSize * (ulong)_hp.SsmStateSize * sizeof(float);
+                        slot.Conv[il] = _ctx.AllocateBuffer(convBytes, deviceLocal: true);
+                        slot.Ssm[il] = _ctx.AllocateBuffer(ssmBytes, deviceLocal: true);
+                    }
+                    else if (_hp.Architecture == LlmArchitectureKind.Lfm2)
+                    {
+                        var convBytes = (ulong)_hp.EmbeddingLength * (ulong)(_hp.ShortConvLCache - 1) * sizeof(float);
+                        slot.Conv[il] = _ctx.AllocateBuffer(convBytes, deviceLocal: true);
+                    }
+                }
+            }
+
+            // Zero recurrent buffers so initial state is deterministic.
+            ZeroRecurrentSlot(slot);
+            var id = _nextSlotId++;
+            _slots[id] = slot;
+            return id;
+        }
+        catch
+        {
+            slot.Dispose();
+            throw;
+        }
+    }
+
+    public void FreeSequenceSlot(int slotId)
+    {
+        if (_slots.Remove(slotId, out var slot))
+            slot.Dispose();
+    }
+
+    public void CopySequenceSlot(int srcSlotId, int dstSlotId, int tokenCount)
+    {
+        var src = _slots[srcSlotId];
+        var dst = _slots[dstSlotId];
+        _ctx.BeginCommandBuffer();
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            if (src.K[il] != null && tokenCount > 0)
+            {
+                var bytes = (ulong)tokenCount * (ulong)_hp.HeadCountKv(il) * (ulong)_hp.HeadDim(il) * sizeof(float);
+                var r = new BufferCopy { Size = bytes };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, src.K[il].Handle, dst.K[il].Handle, 1, &r);
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, src.V[il].Handle, dst.V[il].Handle, 1, &r);
+            }
+            if (src.Conv[il] != null)
+            {
+                var r = new BufferCopy { Size = src.Conv[il].Size };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, src.Conv[il].Handle, dst.Conv[il].Handle, 1, &r);
+            }
+            if (src.Ssm[il] != null)
+            {
+                var r = new BufferCopy { Size = src.Ssm[il].Size };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, src.Ssm[il].Handle, dst.Ssm[il].Handle, 1, &r);
+            }
+        }
+        _ctx.EndSubmitAndWait();
+    }
+
+    public void RewindSequenceSlot(int slotId, int newTokenCount)
+    {
+        if (newTokenCount == 0 && _hp.HasAnyRecurrentLayer)
+            ZeroRecurrentSlot(_slots[slotId]);
+    }
+
+    public byte[] SerializeSlot(int slotId, int prefixTokens)
+    {
+        var slot = _slots[slotId];
+        var totalBytes = 12L;
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            if (slot.K[il] != null)
+                totalBytes += 4 + (long)prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il) * 2 * sizeof(ushort);
+        }
+        var buffer = new byte[checked((int)totalBytes)];
+        var span = buffer.AsSpan();
+        BinaryPrimitives.WriteUInt32LittleEndian(span[0..4], 0x4B564353u);
+        BinaryPrimitives.WriteInt32LittleEndian(span[4..8], prefixTokens);
+        BinaryPrimitives.WriteInt32LittleEndian(span[8..12], _hp.BlockCount);
+        var pos = 12;
+
+        float[] tmp = [];
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            if (slot.K[il] == null) continue;
+            var floats = prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il);
+            if (tmp.Length < floats) tmp = new float[floats];
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), il);
+            pos += 4;
+            fixed (float* pTmp = tmp)
+            {
+                _ctx.DownloadFromDevice(slot.K[il], (byte*)pTmp, (ulong)floats * sizeof(float));
+                var dstU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
+                for (var i = 0; i < floats; i++) dstU16[i] = GgmlQuant.Fp32ToFp16(pTmp[i]);
+                pos += floats * 2;
+
+                _ctx.DownloadFromDevice(slot.V[il], (byte*)pTmp, (ulong)floats * sizeof(float));
+                dstU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
+                for (var i = 0; i < floats; i++) dstU16[i] = GgmlQuant.Fp32ToFp16(pTmp[i]);
+                pos += floats * 2;
+            }
+        }
+        return buffer;
+    }
+
+    public void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens)
+    {
+        var slot = _slots[slotId];
+        var span = snapshot.AsSpan();
+        if (span.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(span[0..4]) != 0x4B564353u)
+            throw new InvalidDataException("Invalid GPU KV snapshot header.");
+        var pos = 12;
+        float[] tmp = [];
+        while (pos < span.Length)
+        {
+            var il = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
+            pos += 4;
+            var floats = prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il);
+            if (tmp.Length < floats) tmp = new float[floats];
+            fixed (float* pTmp = tmp)
+            {
+                var srcU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
+                for (var i = 0; i < floats; i++) pTmp[i] = GgmlQuant.Fp16ToFp32(srcU16[i]);
+                _ctx.UploadToDevice(slot.K[il], (byte*)pTmp, (ulong)floats * sizeof(float));
+                pos += floats * 2;
+
+                srcU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
+                for (var i = 0; i < floats; i++) pTmp[i] = GgmlQuant.Fp16ToFp32(srcU16[i]);
+                _ctx.UploadToDevice(slot.V[il], (byte*)pTmp, (ulong)floats * sizeof(float));
+                pos += floats * 2;
+            }
+        }
+    }
+
+    private void ZeroRecurrentSlot(GpuSlot slot)
+    {
+        var any = false;
+        for (var il = 0; il < _hp.BlockCount; il++)
+            if (slot.Conv[il] != null || slot.Ssm[il] != null) { any = true; break; }
+        if (!any) return;
+
+        _ctx.BeginCommandBuffer();
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            if (slot.Conv[il] != null) _ctx.Vk.CmdFillBuffer(_ctx.CommandBuffer, slot.Conv[il].Handle, 0, slot.Conv[il].Size, 0);
+            if (slot.Ssm[il] != null) _ctx.Vk.CmdFillBuffer(_ctx.CommandBuffer, slot.Ssm[il].Handle, 0, slot.Ssm[il].Size, 0);
+        }
+        _ctx.EndSubmitAndWait();
+    }
+
+    // =========================================================================
+    // Single-Command-Buffer Forward Pass (Prefill / Single-Token / Lockstep Batch)
+    // =========================================================================
+
+    public void ForwardTokens(int slotId, int startPos, ReadOnlySpan<int> tokens, Span<float> outLastLogits, bool computeLogits)
+    {
+        var nTok = tokens.Length;
+        var slot = _slots[slotId];
+        EnsureScratch(nTok, minLogitRows: 1);
+
+        // Write positions into host-visible buffer
+        var posPtr = (int*)_posHostBuf.MappedPtr;
+        for (var t = 0; t < nTok; t++) posPtr[t] = startPos + t;
+
+        var xBytes = (ulong)nTok * (ulong)_hp.EmbeddingLength * sizeof(float);
+        var isGemma4Ple = _hp.Architecture == LlmArchitectureKind.Gemma4 && _weights.PerLayerTokenEmbd != null;
+        var pleOff = (xBytes + 15UL) & ~15UL;
+        var pleBytes = isGemma4Ple ? (ulong)nTok * (ulong)(_hp.BlockCount * _hp.EmbeddingLengthPerLayer) * sizeof(float) : 0UL;
+        var logitsBytes = computeLogits ? (ulong)_hp.VocabSize * sizeof(float) : 0UL;
+
+        // Why: fusing embedding upload, forward graph, and logits download into one command-buffer submission
+        // eliminates 2-3 WDDM vkQueueSubmit + vkWaitForFences round-trips per decoded token.
+        var fusedUpload = (pleOff + pleBytes) <= VulkanContext.StagingSizeBytes;
+        var fusedDownload = computeLogits && logitsBytes <= VulkanContext.StagingSizeBytes;
+
+        if (fusedUpload)
+            WriteEmbeddingsToBuffer(tokens, (float*)_ctx.Staging.MappedPtr, isGemma4Ple ? (float*)((byte*)_ctx.Staging.MappedPtr + pleOff) : null);
+        else
+            UploadEmbeddings(tokens);
+
+        _ctx.BeginCommandBuffer();
+        if (fusedUpload)
+        {
+            var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
+            _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
+            if (isGemma4Ple)
+            {
+                var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+            }
+            _ctx.ComputeBarrier();
+        }
+
+        RecordForwardGraph(slot, batchSlots: null, nTok: nTok, computeLogits: computeLogits, logitsOnlyLast: true);
+
+        if (fusedDownload)
+        {
+            _ctx.ComputeBarrier();
+            var rl = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = logitsBytes };
+            _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _logitsBuf.Handle, _ctx.Staging.Handle, 1, &rl);
+        }
+        _ctx.EndSubmitAndWait();
+
+        if (computeLogits)
+        {
+            fixed (float* pOut = outLastLogits)
+            {
+                if (fusedDownload)
+                    System.Buffer.MemoryCopy(_ctx.Staging.MappedPtr, pOut, (long)logitsBytes, (long)logitsBytes);
+                else
+                    _ctx.DownloadFromDevice(_logitsBuf, (byte*)pOut, logitsBytes);
+            }
+        }
+    }
+
+    public void ForwardBatchSingleToken(ReadOnlySpan<int> slotIds, ReadOnlySpan<int> positions, ReadOnlySpan<int> tokens, float[][] outLogits)
+    {
+        var bCount = slotIds.Length;
+        EnsureScratch(bCount, minLogitRows: bCount);
+
+        var posPtr = (int*)_posHostBuf.MappedPtr;
+        var batchSlots = new GpuSlot[bCount];
+        for (var b = 0; b < bCount; b++)
+        {
+            posPtr[b] = positions[b];
+            batchSlots[b] = _slots[slotIds[b]];
+        }
+
+        EnsureBatchTables(bCount);
+
+        var xBytes = (ulong)bCount * (ulong)_hp.EmbeddingLength * sizeof(float);
+        var isGemma4Ple = _hp.Architecture == LlmArchitectureKind.Gemma4 && _weights.PerLayerTokenEmbd != null;
+        var pleOff = (xBytes + 15UL) & ~15UL;
+        var pleBytes = isGemma4Ple ? (ulong)bCount * (ulong)(_hp.BlockCount * _hp.EmbeddingLengthPerLayer) * sizeof(float) : 0UL;
+        var totalFloats = (ulong)bCount * (ulong)_hp.VocabSize;
+        var logitsBytes = totalFloats * sizeof(float);
+
+        var fusedUpload = (pleOff + pleBytes) <= VulkanContext.StagingSizeBytes;
+        var fusedDownload = logitsBytes <= VulkanContext.StagingSizeBytes;
+
+        if (fusedUpload)
+            WriteEmbeddingsToBuffer(tokens, (float*)_ctx.Staging.MappedPtr, isGemma4Ple ? (float*)((byte*)_ctx.Staging.MappedPtr + pleOff) : null);
+        else
+            UploadEmbeddings(tokens);
+
+        _ctx.BeginCommandBuffer();
+        if (fusedUpload)
+        {
+            var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
+            _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
+            if (isGemma4Ple)
+            {
+                var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+            }
+            _ctx.ComputeBarrier();
+        }
+
+        RecordForwardGraph(singleSlot: null, batchSlots: batchSlots, nTok: bCount, computeLogits: true, logitsOnlyLast: false);
+
+        if (fusedDownload)
+        {
+            _ctx.ComputeBarrier();
+            var rl = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = logitsBytes };
+            _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _logitsBuf.Handle, _ctx.Staging.Handle, 1, &rl);
+        }
+        _ctx.EndSubmitAndWait();
+
+        if (fusedDownload)
+        {
+            var srcF = (float*)_ctx.Staging.MappedPtr;
+            var rowBytes = (long)_hp.VocabSize * sizeof(float);
+            for (var b = 0; b < bCount; b++)
+            {
+                fixed (float* pDst = outLogits[b])
+                    System.Buffer.MemoryCopy(srcF + (long)b * _hp.VocabSize, pDst, rowBytes, rowBytes);
+            }
+        }
+        else
+        {
+            var flat = new float[checked((int)totalFloats)];
+            fixed (float* pFlat = flat)
+                _ctx.DownloadFromDevice(_logitsBuf, (byte*)pFlat, logitsBytes);
+            for (var b = 0; b < bCount; b++)
+                Array.Copy(flat, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
+        }
+    }
+
+    private void WriteEmbeddingsToBuffer(ReadOnlySpan<int> tokens, float* dstEmb, float* dstPle)
+    {
+        var nTok = tokens.Length;
+        var embd = _hp.EmbeddingLength;
+        var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
+        var embdScale = isGemma4 ? MathF.Sqrt(embd) : 1f;
+
+        for (var t = 0; t < nTok; t++)
+        {
+            var dst = dstEmb + (long)t * embd;
+            GgmlQuant.DequantizeRow(_weights.TokenEmbd.Type, _weights.TokenEmbd.GetRowPointer(tokens[t]), dst, embd);
+            if (isGemma4) CpuTensorOps.ScaleInPlace(dst, embd, embdScale);
+        }
+
+        if (dstPle != null && isGemma4 && _weights.PerLayerTokenEmbd != null)
+        {
+            var pleTotal = _hp.BlockCount * _hp.EmbeddingLengthPerLayer;
+            var tokScale = MathF.Sqrt(_hp.EmbeddingLengthPerLayer) / MathF.Sqrt(2.0f);
+            for (var t = 0; t < nTok; t++)
+            {
+                var dst = dstPle + (long)t * pleTotal;
+                GgmlQuant.DequantizeRow(_weights.PerLayerTokenEmbd.Type, _weights.PerLayerTokenEmbd.GetRowPointer(tokens[t]), dst, pleTotal);
+                CpuTensorOps.ScaleInPlace(dst, pleTotal, tokScale);
+            }
+        }
+    }
+
+    private void UploadEmbeddings(ReadOnlySpan<int> tokens)
+    {
+        var nTok = tokens.Length;
+        var embd = _hp.EmbeddingLength;
+        var isGemma4Ple = _hp.Architecture == LlmArchitectureKind.Gemma4 && _weights.PerLayerTokenEmbd != null;
+        var pleTotal = _hp.BlockCount * _hp.EmbeddingLengthPerLayer;
+
+        if (_hostEmbedScratch.Length < nTok * embd) _hostEmbedScratch = new float[nTok * embd];
+        if (isGemma4Ple && _hostPleTokScratch.Length < nTok * pleTotal) _hostPleTokScratch = new float[nTok * pleTotal];
+        fixed (float* pEmb = _hostEmbedScratch)
+        fixed (float* pPle = _hostPleTokScratch)
+        {
+            WriteEmbeddingsToBuffer(tokens, pEmb, isGemma4Ple ? pPle : null);
+            _ctx.UploadToDevice(_xBuf, (byte*)pEmb, (ulong)nTok * (ulong)embd * sizeof(float));
+            if (isGemma4Ple)
+                _ctx.UploadToDevice(_pleTokBuf, (byte*)pPle, (ulong)nTok * (ulong)pleTotal * sizeof(float));
+        }
+    }
+
+    private void EnsureBatchTables(int bCount)
+    {
+        var needed = (ulong)_hp.BlockCount * (ulong)bCount * sizeof(ulong);
+        if (_tableAHostBuf.Size < needed)
+        {
+            _tableAHostBuf.Dispose();
+            _tableBHostBuf.Dispose();
+            _tableAHostBuf = _ctx.AllocateBuffer(needed, deviceLocal: false, mapHost: true);
+            _tableBHostBuf = _ctx.AllocateBuffer(needed, deviceLocal: false, mapHost: true);
+        }
+    }
+
+    private void RecordForwardGraph(GpuSlot singleSlot, GpuSlot[] batchSlots, int nTok, bool computeLogits, bool logitsOnlyLast)
+    {
+        var isBatch = batchSlots != null;
+        var embd = (uint)_hp.EmbeddingLength;
+        var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
+        var isQwen35 = _hp.Architecture == LlmArchitectureKind.Qwen35;
+        var isLfm2 = _hp.Architecture == LlmArchitectureKind.Lfm2;
+
+        // Pre-populate per-layer slot address tables if in multi-sequence batch mode.
+        var tableAPtr = (ulong*)_tableAHostBuf.MappedPtr;
+        var tableBPtr = (ulong*)_tableBHostBuf.MappedPtr;
+        if (isBatch)
+        {
+            for (var il = 0; il < _hp.BlockCount; il++)
+            {
+                var rowOff = il * nTok;
+                if (_hp.IsRecurrentLayer[il])
+                {
+                    for (var b = 0; b < nTok; b++)
+                    {
+                        tableAPtr[rowOff + b] = batchSlots[b].Conv[il]?.DeviceAddress ?? 0UL;
+                        tableBPtr[rowOff + b] = batchSlots[b].Ssm[il]?.DeviceAddress ?? 0UL;
+                    }
+                }
+                else
+                {
+                    var eff = _hp.EffectiveKvLayer(il);
+                    for (var b = 0; b < nTok; b++)
+                    {
+                        tableAPtr[rowOff + b] = batchSlots[b].K[eff].DeviceAddress;
+                        tableBPtr[rowOff + b] = batchSlots[b].V[eff].DeviceAddress;
+                    }
+                }
+            }
+        }
+
+        // Gemma 4 PLE projection up front from initial scaled embeddings.
+        if (isGemma4 && _perLayerModelProj.Buffer != null)
+        {
+            var pleDim = (uint)_hp.EmbeddingLengthPerLayer;
+            var totalPleRows = (uint)(nTok * _hp.BlockCount);
+            DispatchMatMul(_perLayerModelProj, _xBuf.DeviceAddress, _pleAllBuf.DeviceAddress, 0UL, (uint)nTok);
+            _ctx.ComputeBarrier();
+            DispatchGemma4PleCombine(_pleAllBuf.DeviceAddress, _pleTokBuf.DeviceAddress, _perLayerProjNorm.Addr,
+                pleDim, totalPleRows, _hp.RmsNormEps * _hp.EmbeddingLength, 1f / MathF.Sqrt(2.0f));
+            _ctx.ComputeBarrier();
+        }
+
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            var layer = _layers[il];
+
+            // Pre-attention RMSNorm
+            DispatchRmsNorm(_xBuf.DeviceAddress, layer.AttnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+            _ctx.ComputeBarrier();
+
+            if (_hp.IsRecurrentLayer[il])
+            {
+                var convAddr = isBatch ? _tableAHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.Conv[il].DeviceAddress;
+                if (isQwen35)
+                {
+                    var ssmAddr = isBatch ? _tableBHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.Ssm[il].DeviceAddress;
+                    var headDim = (uint)_hp.SsmStateSize;
+                    var nK = (uint)_hp.SsmGroupCount;
+                    var nV = (uint)_hp.SsmTimeStepRank;
+                    var convDim = headDim * nK * 2u + headDim * nV;
+
+                    DispatchMatMul(layer.SsmQkv, _normBuf.DeviceAddress, _ssmQkvBuf.DeviceAddress, 0UL, (uint)nTok);
+                    DispatchMatMul(layer.SsmGate, _normBuf.DeviceAddress, _ssmZBuf.DeviceAddress, 0UL, (uint)nTok);
+                    DispatchMatMul(layer.SsmAlpha, _normBuf.DeviceAddress, _ssmAlphaBuf.DeviceAddress, 0UL, (uint)nTok);
+                    DispatchMatMul(layer.SsmBeta, _normBuf.DeviceAddress, _ssmBetaBuf.DeviceAddress, 0UL, (uint)nTok);
+                    _ctx.ComputeBarrier();
+
+                    DispatchQwen35Conv1D(_ssmQkvBuf.DeviceAddress, convAddr, layer.SsmConv1d.Addr, _ssmConvOutBuf.DeviceAddress,
+                        convDim, (uint)_hp.SsmConvKernel, (uint)nTok, isBatch ? 1u : 0u);
+                    _ctx.ComputeBarrier();
+
+                    DispatchQwen35Gdn(_ssmConvOutBuf.DeviceAddress, _ssmAlphaBuf.DeviceAddress, _ssmBetaBuf.DeviceAddress,
+                        layer.SsmA.Addr, layer.SsmDtBias.Addr, ssmAddr, _attnOutBuf.DeviceAddress,
+                        nK, nV, headDim, (uint)nTok, isBatch ? 1u : 0u, _hp.RmsNormEps);
+                    _ctx.ComputeBarrier();
+
+                    DispatchQwen35GatedNorm(_attnOutBuf.DeviceAddress, layer.SsmNorm.Addr, _ssmZBuf.DeviceAddress,
+                        headDim, (uint)nTok * nV, _hp.RmsNormEps);
+                    _ctx.ComputeBarrier();
+
+                    DispatchMatMul(layer.SsmOut, _attnOutBuf.DeviceAddress, _projBuf.DeviceAddress, 0UL, (uint)nTok);
+                }
+                else if (isLfm2)
+                {
+                    DispatchMatMul(layer.ShortConvInProj, _normBuf.DeviceAddress, _bcxBuf.DeviceAddress, 0UL, (uint)nTok);
+                    _ctx.ComputeBarrier();
+
+                    DispatchLfm2ShortConv(_bcxBuf.DeviceAddress, convAddr, layer.ShortConvConv.Addr, _convOutBuf.DeviceAddress,
+                        embd, (uint)_hp.ShortConvLCache, (uint)nTok, isBatch ? 1u : 0u);
+                    _ctx.ComputeBarrier();
+
+                    DispatchMatMul(layer.ShortConvOutProj, _convOutBuf.DeviceAddress, _projBuf.DeviceAddress, 0UL, (uint)nTok);
+                }
+            }
+            else
+            {
+                var isSwa = _hp.IsSwaLayer[il];
+                var nHeads = (uint)_hp.HeadCount;
+                var nKvHeads = (uint)_hp.HeadCountKv(il);
+                var headDim = (uint)_hp.HeadDim(il);
+                var qDim = nHeads * headDim;
+                var hasOwnKv = _hp.HasOwnKv(il);
+                var effKv = _hp.EffectiveKvLayer(il);
+                var rotDim = (uint)(isSwa ? _hp.RopeDimCountSwa : _hp.RopeDimCount);
+                var freqBase = isSwa ? _hp.RopeFreqBaseSwa : _hp.RopeFreqBase;
+                var freqFactorsAddr = (isGemma4 && !isSwa) ? _ropeFreqs.Addr : 0UL;
+                var attnScale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
+                var swaWindow = (uint)(isSwa ? _hp.SlidingWindow : 0);
+
+                // Q projection (+ Qwen3.5 QG split)
+                if (isQwen35)
+                {
+                    DispatchMatMul(layer.AttnQ, _normBuf.DeviceAddress, _ssmQkvBuf.DeviceAddress, 0UL, (uint)nTok);
+                    _ctx.ComputeBarrier();
+                    DispatchQwen35SplitQg(_ssmQkvBuf.DeviceAddress, _qBuf.DeviceAddress, _gateBuf.DeviceAddress, nHeads, headDim, (uint)nTok);
+                }
+                else
+                {
+                    DispatchMatMul(layer.AttnQ, _normBuf.DeviceAddress, _qBuf.DeviceAddress, layer.AttnQBias.Addr, (uint)nTok);
+                }
+
+                if (hasOwnKv)
+                {
+                    DispatchMatMul(layer.AttnK, _normBuf.DeviceAddress, _kBuf.DeviceAddress, layer.AttnKBias.Addr, (uint)nTok);
+                    if (layer.AttnV.Buffer != null)
+                        DispatchMatMul(layer.AttnV, _normBuf.DeviceAddress, _vBuf.DeviceAddress, layer.AttnVBias.Addr, (uint)nTok);
+                    else
+                    {
+                        _ctx.ComputeBarrier();
+                        var copyLen = (ulong)nTok * (ulong)(nKvHeads * headDim) * sizeof(float);
+                        var r = new BufferCopy { Size = copyLen };
+                        _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _kBuf.Handle, _vBuf.Handle, 1, &r);
+                    }
+                }
+                _ctx.ComputeBarrier();
+
+                // QK norms + Gemma 4 weightless V norm
+                var anyNorm = false;
+                if (layer.AttnQNorm.Buffer != null)
+                {
+                    DispatchRmsNorm(_qBuf.DeviceAddress, layer.AttnQNorm.Addr, _qBuf.DeviceAddress, headDim, (uint)nTok * nHeads, _hp.RmsNormEps, 1f);
+                    anyNorm = true;
+                }
+                if (hasOwnKv && layer.AttnKNorm.Buffer != null)
+                {
+                    DispatchRmsNorm(_kBuf.DeviceAddress, layer.AttnKNorm.Addr, _kBuf.DeviceAddress, headDim, (uint)nTok * nKvHeads, _hp.RmsNormEps, 1f);
+                    anyNorm = true;
+                }
+                if (hasOwnKv && isGemma4)
+                {
+                    DispatchRmsNorm(_vBuf.DeviceAddress, 0UL, _vBuf.DeviceAddress, headDim, (uint)nTok * nKvHeads, _hp.RmsNormEps, 1f);
+                    anyNorm = true;
+                }
+                if (anyNorm) _ctx.ComputeBarrier();
+
+                // RoPE on Q and K
+                DispatchRoPE(_qBuf.DeviceAddress, _posHostBuf.DeviceAddress, freqFactorsAddr, nHeads, headDim, rotDim, (uint)nTok, (uint)_hp.RopeMode, freqBase);
+                if (hasOwnKv)
+                    DispatchRoPE(_kBuf.DeviceAddress, _posHostBuf.DeviceAddress, freqFactorsAddr, nKvHeads, headDim, rotDim, (uint)nTok, (uint)_hp.RopeMode, freqBase);
+                _ctx.ComputeBarrier();
+
+                var kCacheAddr = isBatch ? _tableAHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.K[effKv].DeviceAddress;
+                var vCacheAddr = isBatch ? _tableBHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.V[effKv].DeviceAddress;
+
+                if (hasOwnKv)
+                {
+                    DispatchKvStore(_kBuf.DeviceAddress, _vBuf.DeviceAddress, kCacheAddr, vCacheAddr, _posHostBuf.DeviceAddress, nKvHeads * headDim, (uint)nTok, isBatch ? 1u : 0u);
+                    _ctx.ComputeBarrier();
+                }
+
+                DispatchGqaAttn(_qBuf.DeviceAddress, kCacheAddr, vCacheAddr, _attnOutBuf.DeviceAddress, _posHostBuf.DeviceAddress,
+                    nHeads, nKvHeads, headDim, (uint)nTok, swaWindow, isBatch ? 1u : 0u, attnScale);
+                _ctx.ComputeBarrier();
+
+                if (isQwen35)
+                {
+                    DispatchElemOp(_attnOutBuf.DeviceAddress, _gateBuf.DeviceAddress, _attnOutBuf.DeviceAddress, (uint)nTok * qDim, mode: 5u, 0f);
+                    _ctx.ComputeBarrier();
+                }
+
+                DispatchMatMul(layer.AttnO, _attnOutBuf.DeviceAddress, _projBuf.DeviceAddress, 0UL, (uint)nTok);
+            }
+            _ctx.ComputeBarrier();
+
+            // Post-attention norm (Gemma 4 only)
+            if (isGemma4 && layer.AttnPostNorm.Buffer != null)
+            {
+                DispatchRmsNorm(_projBuf.DeviceAddress, layer.AttnPostNorm.Addr, _projBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                _ctx.ComputeBarrier();
+            }
+
+            // Residual x += proj
+            DispatchElemOp(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
+            _ctx.ComputeBarrier();
+
+            // FFN block
+            var nFf = (uint)_hp.FeedForwardLength(il);
+            DispatchRmsNorm(_xBuf.DeviceAddress, layer.FfnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+            _ctx.ComputeBarrier();
+
+            DispatchMatMul(layer.FfnGate, _normBuf.DeviceAddress, _ffnGateBuf.DeviceAddress, 0UL, (uint)nTok);
+            DispatchMatMul(layer.FfnUp, _normBuf.DeviceAddress, _ffnUpBuf.DeviceAddress, 0UL, (uint)nTok);
+            _ctx.ComputeBarrier();
+
+            DispatchElemOp(_ffnGateBuf.DeviceAddress, _ffnUpBuf.DeviceAddress, _ffnActBuf.DeviceAddress, (uint)nTok * nFf, mode: isGemma4 ? 1u : 0u, 0f);
+            _ctx.ComputeBarrier();
+
+            DispatchMatMul(layer.FfnDown, _ffnActBuf.DeviceAddress, _projBuf.DeviceAddress, 0UL, (uint)nTok);
+            _ctx.ComputeBarrier();
+
+            if (isGemma4 && layer.FfnPostNorm.Buffer != null)
+            {
+                DispatchRmsNorm(_projBuf.DeviceAddress, layer.FfnPostNorm.Addr, _projBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                _ctx.ComputeBarrier();
+            }
+
+            // FFN residual x += proj
+            DispatchElemOp(_xBuf.DeviceAddress, _projBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
+            _ctx.ComputeBarrier();
+
+            // Gemma 4 PLE layer gate + fused gelu*pleAll + proj + post_norm + residual
+            if (isGemma4 && layer.PleInpGate.Buffer != null)
+            {
+                var pleDim = (uint)_hp.EmbeddingLengthPerLayer;
+                DispatchMatMul(layer.PleInpGate, _xBuf.DeviceAddress, _pleGateBuf.DeviceAddress, 0UL, (uint)nTok);
+                _ctx.ComputeBarrier();
+                DispatchGemma4PleMul(_pleGateBuf.DeviceAddress, _pleAllBuf.DeviceAddress, pleDim, (uint)_hp.BlockCount, (uint)il, (uint)nTok);
+                _ctx.ComputeBarrier();
+                DispatchMatMul(layer.PleProj, _pleGateBuf.DeviceAddress, _pleProjOutBuf.DeviceAddress, 0UL, (uint)nTok);
+                _ctx.ComputeBarrier();
+                DispatchRmsNorm(_pleProjOutBuf.DeviceAddress, layer.PlePostNorm.Addr, _pleProjOutBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
+                _ctx.ComputeBarrier();
+                DispatchElemOp(_xBuf.DeviceAddress, _pleProjOutBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 2u, 0f);
+                _ctx.ComputeBarrier();
+            }
+
+            if (layer.LayerOutputScale.Buffer != null)
+            {
+                DispatchElemOp(_xBuf.DeviceAddress, layer.LayerOutputScale.Addr, _xBuf.DeviceAddress, (uint)nTok * embd, mode: 8u, 0f);
+                _ctx.ComputeBarrier();
+            }
+        }
+
+        // Final norm + LM head
+        if (computeLogits)
+        {
+            var outToks = logitsOnlyLast ? 1u : (uint)nTok;
+            var srcXAddr = logitsOnlyLast
+                ? _xBuf.DeviceAddress + (ulong)(nTok - 1) * embd * sizeof(float)
+                : _xBuf.DeviceAddress;
+            DispatchRmsNorm(srcXAddr, _outputNorm.Addr, _normBuf.DeviceAddress, embd, outToks, _hp.RmsNormEps, 1f);
+            _ctx.ComputeBarrier();
+
+            DispatchMatMul(_outputWeight, _normBuf.DeviceAddress, _logitsBuf.DeviceAddress, 0UL, outToks);
+            if (_hp.FinalLogitSoftcapping > 0f)
+            {
+                _ctx.ComputeBarrier();
+                DispatchElemOp(_logitsBuf.DeviceAddress, 0UL, _logitsBuf.DeviceAddress, outToks * (uint)_hp.VocabSize, mode: 7u, _hp.FinalLogitSoftcapping);
+            }
+        }
+    }
+
+    // =========================================================================
+    // Typed Push-Constant Dispatch Helpers
+    // =========================================================================
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MatMulPush { public ulong W, X, Y, Bias; public uint K, M, N, RowBytes; }
+
+    private void DispatchMatMul(GpuTensor w, ulong xAddr, ulong yAddr, ulong biasAddr, uint nTok)
+    {
+        var shaderName = w.Type switch
+        {
+            GgmlType.Q4_K => "matmul_q4_k",
+            GgmlType.Q5_K => "matmul_q5_k",
+            GgmlType.Q6_K => "matmul_q6_k",
+            GgmlType.Q8_0 => "matmul_q8_0",
+            GgmlType.Q5_0 => "matmul_q5_0",
+            GgmlType.Q4_0 => "matmul_q4_0",
+            GgmlType.BF16 => "matmul_bf16",
+            GgmlType.F16 => "matmul_f16",
+            GgmlType.F32 => "matmul_f32",
+            _ => throw new NotSupportedException($"Unsupported GPU MatMul type {w.Type}")
+        };
+        var pc = new MatMulPush { W = w.Addr, X = xAddr, Y = yAddr, Bias = biasAddr, K = w.K, M = w.M, N = nTok, RowBytes = w.RowBytes };
+        BindAndDispatch(shaderName, &pc, (uint)sizeof(MatMulPush), (w.M + 3u) / 4u, (nTok + 3u) / 4u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RmsNormPush { public ulong Src, W, Dst; public uint N, Rows; public float Eps, ExtraScale; }
+
+    private void DispatchRmsNorm(ulong src, ulong w, ulong dst, uint n, uint rows, float eps, float extraScale)
+    {
+        var pc = new RmsNormPush { Src = src, W = w, Dst = dst, N = n, Rows = rows, Eps = eps, ExtraScale = extraScale };
+        BindAndDispatch("rms_norm", &pc, (uint)sizeof(RmsNormPush), rows, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RopePush { public ulong Data, Pos, FreqFactors; public uint NHeads, HeadDim, RotDim, NTok, Mode; public float FreqBase; }
+
+    private void DispatchRoPE(ulong data, ulong pos, ulong freqFactors, uint nHeads, uint headDim, uint rotDim, uint nTok, uint mode, float freqBase)
+    {
+        var pc = new RopePush { Data = data, Pos = pos, FreqFactors = freqFactors, NHeads = nHeads, HeadDim = headDim, RotDim = rotDim, NTok = nTok, Mode = mode, FreqBase = freqBase };
+        var totalPairs = nTok * nHeads * (rotDim >> 1);
+        BindAndDispatch("rope", &pc, (uint)sizeof(RopePush), (totalPairs + 63u) / 64u, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ElemOpPush { public ulong A, B, Dst; public uint N, Mode; public float Scalar; }
+
+    private void DispatchElemOp(ulong a, ulong b, ulong dst, uint n, uint mode, float scalar)
+    {
+        var pc = new ElemOpPush { A = a, B = b, Dst = dst, N = n, Mode = mode, Scalar = scalar };
+        BindAndDispatch("elem_op", &pc, (uint)sizeof(ElemOpPush), (n + 255u) / 256u, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SplitQgPush { public ulong Src, Q, Gate; public uint NHeads, HeadDim, NTok; }
+
+    private void DispatchQwen35SplitQg(ulong src, ulong q, ulong gate, uint nHeads, uint headDim, uint nTok)
+    {
+        var pc = new SplitQgPush { Src = src, Q = q, Gate = gate, NHeads = nHeads, HeadDim = headDim, NTok = nTok };
+        var total = nTok * nHeads * headDim;
+        BindAndDispatch("qwen35_split_qg", &pc, (uint)sizeof(SplitQgPush), (total + 255u) / 256u, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GatedNormPush { public ulong X, W, Z; public uint HeadDim, TotalHeads; public float Eps; }
+
+    private void DispatchQwen35GatedNorm(ulong x, ulong w, ulong z, uint headDim, uint totalHeads, float eps)
+    {
+        var pc = new GatedNormPush { X = x, W = w, Z = z, HeadDim = headDim, TotalHeads = totalHeads, Eps = eps };
+        BindAndDispatch("qwen35_gated_norm", &pc, (uint)sizeof(GatedNormPush), totalHeads, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KvStorePush { public ulong KSrc, VSrc, KDst, VDst, Pos; public uint KvDim, NTok, TableMode; }
+
+    private void DispatchKvStore(ulong kSrc, ulong vSrc, ulong kDst, ulong vDst, ulong pos, uint kvDim, uint nTok, uint tableMode)
+    {
+        var pc = new KvStorePush { KSrc = kSrc, VSrc = vSrc, KDst = kDst, VDst = vDst, Pos = pos, KvDim = kvDim, NTok = nTok, TableMode = tableMode };
+        var total = nTok * kvDim;
+        BindAndDispatch("kv_store", &pc, (uint)sizeof(KvStorePush), (total + 255u) / 256u, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GqaAttnPush { public ulong Q, KC, VC, Out, Pos; public uint NHeads, NKvHeads, HeadDim, NTok, SwaWindow, TableMode; public float Scale; }
+
+    private void DispatchGqaAttn(ulong q, ulong kc, ulong vc, ulong outAddr, ulong pos, uint nHeads, uint nKvHeads, uint headDim, uint nTok, uint swaWindow, uint tableMode, float scale)
+    {
+        var pc = new GqaAttnPush { Q = q, KC = kc, VC = vc, Out = outAddr, Pos = pos, NHeads = nHeads, NKvHeads = nKvHeads, HeadDim = headDim, NTok = nTok, SwaWindow = swaWindow, TableMode = tableMode, Scale = scale };
+        BindAndDispatch("gqa_attn", &pc, (uint)sizeof(GqaAttnPush), nHeads, nTok, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ShortConvPush { public ulong Bcx, State, W, Out; public uint Embd, KernelSize, NTok, TableMode; }
+
+    private void DispatchLfm2ShortConv(ulong bcx, ulong state, ulong w, ulong outAddr, uint embd, uint kernel, uint nTok, uint tableMode)
+    {
+        var pc = new ShortConvPush { Bcx = bcx, State = state, W = w, Out = outAddr, Embd = embd, KernelSize = kernel, NTok = nTok, TableMode = tableMode };
+        BindAndDispatch("lfm2_shortconv", &pc, (uint)sizeof(ShortConvPush), (embd + 255u) / 256u, tableMode != 0u ? nTok : 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Conv1DPush { public ulong Qkv, State, W, Out; public uint Channels, KernelSize, NTok, TableMode; }
+
+    private void DispatchQwen35Conv1D(ulong qkv, ulong state, ulong w, ulong outAddr, uint channels, uint kernel, uint nTok, uint tableMode)
+    {
+        var pc = new Conv1DPush { Qkv = qkv, State = state, W = w, Out = outAddr, Channels = channels, KernelSize = kernel, NTok = nTok, TableMode = tableMode };
+        BindAndDispatch("qwen35_conv1d", &pc, (uint)sizeof(Conv1DPush), (channels + 255u) / 256u, tableMode != 0u ? nTok : 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GdnPush { public ulong ConvOut, Alpha, Beta, SsmA, DtBias, SsmState, Out; public uint NKHeads, NVHeads, HeadDim, NTok, TableMode; public float Eps; }
+
+    private void DispatchQwen35Gdn(ulong convOut, ulong alpha, ulong beta, ulong ssmA, ulong dtBias, ulong ssmState, ulong outAddr, uint nK, uint nV, uint headDim, uint nTok, uint tableMode, float eps)
+    {
+        var pc = new GdnPush { ConvOut = convOut, Alpha = alpha, Beta = beta, SsmA = ssmA, DtBias = dtBias, SsmState = ssmState, Out = outAddr, NKHeads = nK, NVHeads = nV, HeadDim = headDim, NTok = nTok, TableMode = tableMode, Eps = eps };
+        BindAndDispatch("qwen35_gdn", &pc, (uint)sizeof(GdnPush), nV, tableMode != 0u ? nTok : 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PleCombinePush { public ulong PleProj, PleTok, NormW; public uint PleDim, TotalRows; public float ProjEps, InvSqrt2; }
+
+    private void DispatchGemma4PleCombine(ulong pleProj, ulong pleTok, ulong normW, uint pleDim, uint totalRows, float projEps, float invSqrt2)
+    {
+        var pc = new PleCombinePush { PleProj = pleProj, PleTok = pleTok, NormW = normW, PleDim = pleDim, TotalRows = totalRows, ProjEps = projEps, InvSqrt2 = invSqrt2 };
+        BindAndDispatch("gemma4_ple_combine", &pc, (uint)sizeof(PleCombinePush), totalRows, 1u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PleMulPush { public ulong PleGate, PleAll; public uint PleDim, NLayers, LayerIdx, NTok; }
+
+    private void DispatchGemma4PleMul(ulong pleGate, ulong pleAll, uint pleDim, uint nLayers, uint layerIdx, uint nTok)
+    {
+        var pc = new PleMulPush { PleGate = pleGate, PleAll = pleAll, PleDim = pleDim, NLayers = nLayers, LayerIdx = layerIdx, NTok = nTok };
+        var total = nTok * pleDim;
+        BindAndDispatch("gemma4_ple_mul", &pc, (uint)sizeof(PleMulPush), (total + 255u) / 256u, 1u, 1u);
+    }
+
+    private void BindAndDispatch(string shaderName, void* pushConstants, uint pcBytes, uint gx, uint gy, uint gz)
+    {
+        _ctx.Vk.CmdBindPipeline(_ctx.CommandBuffer, PipelineBindPoint.Compute, _shaders.Get(shaderName));
+        _ctx.Vk.CmdPushConstants(_ctx.CommandBuffer, _shaders.Layout, ShaderStageFlags.ComputeBit, 0, pcBytes, pushConstants);
+        _ctx.Vk.CmdDispatch(_ctx.CommandBuffer, gx, gy, gz);
+    }
+
+    private int _scratchLogitRows;
+
+    private void EnsureScratch(int nTok, int minLogitRows)
+    {
+        var neededPosBytes = (ulong)nTok * sizeof(int);
+        if (_posHostBuf.Size < neededPosBytes)
+        {
+            _posHostBuf.Dispose();
+            _posHostBuf = _ctx.AllocateBuffer(neededPosBytes, deviceLocal: false, mapHost: true);
+        }
+
+        if (nTok <= _scratchMaxTok && minLogitRows <= _scratchLogitRows) return;
+        DisposeScratch();
+        _scratchMaxTok = Math.Max(nTok, 16);
+        _scratchLogitRows = Math.Max(minLogitRows, 16);
+
+        var embd = (ulong)_hp.EmbeddingLength;
+        var maxHeadDim = (ulong)Math.Max(_hp.KeyLength, _hp.KeyLengthSwa);
+        var maxQDim = (ulong)_hp.HeadCount * maxHeadDim;
+        var maxKvHeads = 1UL;
+        for (var i = 0; i < _hp.BlockCount; i++) maxKvHeads = Math.Max(maxKvHeads, (ulong)_hp.HeadCountKv(i));
+        var maxKvDim = maxKvHeads * maxHeadDim;
+        var maxFf = 0UL;
+        for (var i = 0; i < _hp.BlockCount; i++) maxFf = Math.Max(maxFf, (ulong)_hp.FeedForwardLength(i));
+
+        var nt = (ulong)_scratchMaxTok;
+        _xBuf = _ctx.AllocateBuffer(nt * embd * 4, true);
+        _normBuf = _ctx.AllocateBuffer(nt * embd * 4, true);
+        _qBuf = _ctx.AllocateBuffer(nt * maxQDim * 4, true);
+        _kBuf = _ctx.AllocateBuffer(nt * maxKvDim * 4, true);
+        _vBuf = _ctx.AllocateBuffer(nt * maxKvDim * 4, true);
+        _gateBuf = _ctx.AllocateBuffer(nt * maxQDim * 4, true);
+        _projBuf = _ctx.AllocateBuffer(nt * embd * 4, true);
+        _ffnGateBuf = _ctx.AllocateBuffer(nt * maxFf * 4, true);
+        _ffnUpBuf = _ctx.AllocateBuffer(nt * maxFf * 4, true);
+        _ffnActBuf = _ctx.AllocateBuffer(nt * maxFf * 4, true);
+
+        // Logits buffer holds at least _scratchLogitRows vocab rows (covers single-token prefill & multi-sequence batch decode).
+        _logitsBuf = _ctx.AllocateBuffer((ulong)_scratchLogitRows * (ulong)_hp.VocabSize * 4, true);
+
+        var attnDim = maxQDim;
+        if (_hp.Architecture == LlmArchitectureKind.Qwen35)
+        {
+            var keyDim = (ulong)(_hp.SsmStateSize * _hp.SsmGroupCount);
+            var valDim = (ulong)(_hp.SsmStateSize * _hp.SsmTimeStepRank);
+            var convDim = keyDim * 2 + valDim;
+            attnDim = Math.Max(attnDim, valDim);
+            _ssmQkvBuf = _ctx.AllocateBuffer(nt * Math.Max(convDim, 2 * maxQDim) * 4, true);
+            _ssmConvOutBuf = _ctx.AllocateBuffer(nt * convDim * 4, true);
+            _ssmZBuf = _ctx.AllocateBuffer(nt * valDim * 4, true);
+            _ssmAlphaBuf = _ctx.AllocateBuffer(nt * (ulong)_hp.SsmTimeStepRank * 4, true);
+            _ssmBetaBuf = _ctx.AllocateBuffer(nt * (ulong)_hp.SsmTimeStepRank * 4, true);
+        }
+        _attnOutBuf = _ctx.AllocateBuffer(nt * attnDim * 4, true);
+
+        if (_hp.Architecture == LlmArchitectureKind.Lfm2)
+        {
+            _bcxBuf = _ctx.AllocateBuffer(nt * 3 * embd * 4, true);
+            _convOutBuf = _ctx.AllocateBuffer(nt * embd * 4, true);
+        }
+
+        if (_hp.Architecture == LlmArchitectureKind.Gemma4 && _hp.EmbeddingLengthPerLayer > 0)
+        {
+            var pleDim = (ulong)_hp.EmbeddingLengthPerLayer;
+            var pleTotal = (ulong)_hp.BlockCount * pleDim;
+            _pleAllBuf = _ctx.AllocateBuffer(nt * pleTotal * 4, true);
+            _pleTokBuf = _ctx.AllocateBuffer(nt * pleTotal * 4, true);
+            _pleGateBuf = _ctx.AllocateBuffer(nt * pleDim * 4, true);
+            _pleProjOutBuf = _ctx.AllocateBuffer(nt * embd * 4, true);
+        }
+    }
+
+    private void DisposeScratch()
+    {
+        VulkanBuffer[] bufs =
+        [
+            _xBuf, _normBuf, _qBuf, _kBuf, _vBuf, _gateBuf, _attnOutBuf, _projBuf,
+            _ffnGateBuf, _ffnUpBuf, _ffnActBuf, _logitsBuf,
+            _ssmQkvBuf, _ssmConvOutBuf, _ssmZBuf, _ssmAlphaBuf, _ssmBetaBuf,
+            _bcxBuf, _convOutBuf, _pleAllBuf, _pleTokBuf, _pleGateBuf, _pleProjOutBuf
+        ];
+        foreach (var b in bufs) b?.Dispose();
+        _scratchMaxTok = 0;
+        _scratchLogitRows = 0;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var s in _slots.Values) s.Dispose();
+        _slots.Clear();
+        DisposeScratch();
+        _posHostBuf?.Dispose();
+        _tableAHostBuf?.Dispose();
+        _tableBHostBuf?.Dispose();
+        foreach (var b in _weightBuffers) b.Dispose();
+        _weightBuffers.Clear();
+        _shaders.Dispose();
+        _ctx.Dispose();
+    }
+}

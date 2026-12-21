@@ -1,0 +1,10 @@
+<Project>
+  <!--
+    Repository root build boundary. Prevents MSBuild from walking above D:\SourceCode\Tedd.LLM
+    and picking up unrelated Directory.Build.props / Directory.Packages.props files from sibling repos.
+  -->
+  <PropertyGroup>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true' or '$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

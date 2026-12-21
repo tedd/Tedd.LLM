@@ -1,0 +1,53 @@
+<!-- Purpose: standalone pure-C# GGUF LLM inference NuGet library with AVX2/FMA CPU and Silk.NET Vulkan 1.2 compute backends.
+     Responsibilities: read GGUF v2/v3 models, tokenize BPE/SPM vocabularies, enforce GBNF grammars, and execute quantized inference without native llama.cpp binaries.
+     Design intent: zero C++ inference library dependencies; all math, KV/recurrent caching, and SPIR-V compute shaders are owned directly in C# and GLSL. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net10.0;net8.0</TargetFrameworks>
+    <LangVersion Condition="'$(TargetFramework)' == 'net11.0'">preview</LangVersion>
+    <LangVersion Condition="'$(TargetFramework)' != 'net11.0'">latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+
+    <PackageId>Tedd.LLM</PackageId>
+    <AssemblyName>Tedd.LLM</AssemblyName>
+    <RootNamespace>Tedd.LLM</RootNamespace>
+    <Version>0.1.0</Version>
+    <Authors>Tedd Hansen</Authors>
+    <Company>Tedd Hansen</Company>
+    <Copyright>Copyright © Tedd Hansen</Copyright>
+    <Description>Pure-C# GGUF Large Language Model (LLM) inference engine for .NET with AVX2/FMA SIMD CPU execution and Silk.NET Vulkan 1.2 compute GPU offload. Includes zero-copy GGUF v2/v3 reader, GPT-2 BPE and Gemma 4 SPM tokenizers, incremental GBNF grammar-constrained greedy sampling, lockstep multi-sequence batching, FP16 KV checkpointing, and support for Llama, Qwen2, Qwen3, Qwen3.5 (Gated DeltaNet), LFM2 (ShortConv), and Gemma 4 (SWA/shared-KV/PLE) architectures.</Description>
+    <PackageTags>llm;gguf;ai;inference;vulkan;simd;avx2;gbnf;bpe;tokenizer;gemma;qwen;llama;lfm2;dotnet</PackageTags>
+    <PackageProjectUrl>https://github.com/tedd/Tedd.LLM</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/tedd/Tedd.LLM.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.23.0" />
+    <PackageReference Include="Silk.NET.Shaderc" Version="2.23.0" />
+    <PackageReference Include="Ahwoo.BRUTAL.ShaderC.Native" Version="2026.10.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tedd.LLM.Tests" />
+  </ItemGroup>
+
+</Project>

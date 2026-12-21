@@ -1,0 +1,27 @@
+<!-- Purpose: unit test suite for the standalone Tedd.LLM NuGet library.
+     Responsibilities: verify GGUF binary round-trip, GGML quantization and AVX2 dot products, BPE/SPM tokenization, GBNF grammar enforcement, SIMD greedy sampling, CPU tensor operators, multi-sequence/checkpoint engine lifecycle, and SPIR-V 1.5 shader compilation.
+     Design intent: runs fast and deterministically on CPU-only CI hosts without requiring downloaded GGUF weights or a Vulkan GPU. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net10.0;net8.0</TargetFrameworks>
+    <LangVersion Condition="'$(TargetFramework)' == 'net11.0'">preview</LangVersion>
+    <LangVersion Condition="'$(TargetFramework)' != 'net11.0'">latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <ProjectReference Include="..\Tedd.LLM\Tedd.LLM.csproj" />
+  </ItemGroup>
+
+</Project>

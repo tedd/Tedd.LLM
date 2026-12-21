@@ -1,0 +1,210 @@
+// Purpose: parse and normalize GGUF hyperparameters across all six supported LLM architectures.
+// Responsibilities: map GGUF metadata keys into typed per-layer attention, SWA, KV-sharing, RoPE, PLE, ShortConv, and Gated DeltaNet geometry.
+// Design intent: centralizes architecture quirks (Gemma 4 shared KV & dual RoPE, Qwen3.5 recurrent layers & partial RoPE, LFM2 per-layer KV heads) in one validated descriptor.
+using Tedd.LLM.Gguf;
+using Tedd.LLM.Kernels;
+
+namespace Tedd.LLM.Model;
+
+/// <summary>Supported GGUF model architectures.</summary>
+public enum LlmArchitectureKind
+{
+    Llama,
+    Qwen2,
+    Qwen3,
+    Qwen35,
+    Lfm2,
+    Gemma4,
+}
+
+/// <summary>Validated architectural hyperparameters derived from GGUF metadata.</summary>
+public sealed class LlmHyperParams
+{
+    public LlmArchitectureKind Architecture { get; init; }
+    public string ArchitectureName { get; init; }
+    public int BlockCount { get; init; }
+    public int ContextLength { get; init; }
+    public int EmbeddingLength { get; init; }
+    public int VocabSize { get; init; }
+    public int HeadCount { get; init; }
+    public int[] HeadCountKvPerLayer { get; init; }
+    public int[] FeedForwardLengthPerLayer { get; init; }
+    public int KeyLength { get; init; }
+    public int ValueLength { get; init; }
+    public int KeyLengthSwa { get; init; }
+    public int ValueLengthSwa { get; init; }
+    public float RmsNormEps { get; init; }
+    public RopeMode RopeMode { get; init; }
+    public float RopeFreqBase { get; init; }
+    public float RopeFreqBaseSwa { get; init; }
+    public int RopeDimCount { get; init; }
+    public int RopeDimCountSwa { get; init; }
+    public float AttentionScale { get; init; }
+    public float FinalLogitSoftcapping { get; init; }
+    public int SlidingWindow { get; init; }
+    public bool[] IsSwaLayer { get; init; }
+    public int SharedKvLayers { get; init; }
+    public int[] KvSourceLayer { get; init; } // -1 when layer owns its KV cache; else index of source layer
+    public int EmbeddingLengthPerLayer { get; init; }
+    public bool[] IsRecurrentLayer { get; init; }
+    public bool HasAnyRecurrentLayer { get; init; }
+    public int SsmConvKernel { get; init; }
+    public int SsmStateSize { get; init; }
+    public int SsmGroupCount { get; init; }
+    public int SsmTimeStepRank { get; init; }
+    public int SsmInnerSize { get; init; }
+    public int ShortConvLCache { get; init; }
+
+    public int HeadDim(int layer) => IsSwaLayer[layer] && KeyLengthSwa > 0 ? KeyLengthSwa : KeyLength;
+    public int HeadCountKv(int layer) => HeadCountKvPerLayer[layer];
+    public int FeedForwardLength(int layer) => FeedForwardLengthPerLayer[layer];
+    public bool HasOwnKv(int layer) => !IsRecurrentLayer[layer] && KvSourceLayer[layer] < 0 && HeadCountKvPerLayer[layer] > 0;
+    public int EffectiveKvLayer(int layer) => KvSourceLayer[layer] >= 0 ? KvSourceLayer[layer] : layer;
+
+    /// <summary>Parse all hyperparameters for the GGUF model's architecture.</summary>
+    public static LlmHyperParams FromGguf(GgufFile gguf, int vocabSize)
+    {
+        var archName = (gguf.GetString("general.architecture") ?? throw new InvalidDataException("GGUF missing general.architecture.")).Trim().ToLowerInvariant();
+        var arch = archName switch
+        {
+            "llama" => LlmArchitectureKind.Llama,
+            "qwen2" => LlmArchitectureKind.Qwen2,
+            "qwen3" => LlmArchitectureKind.Qwen3,
+            "qwen35" => LlmArchitectureKind.Qwen35,
+            "lfm2" => LlmArchitectureKind.Lfm2,
+            "gemma4" => LlmArchitectureKind.Gemma4,
+            _ => throw new NotSupportedException($"Unsupported GGUF architecture '{archName}'.")
+        };
+
+        string Key(string suffix) => archName + "." + suffix;
+
+        var blockCount = gguf.GetInt(Key("block_count"));
+        if (blockCount <= 0) throw new InvalidDataException($"Invalid {Key("block_count")} = {blockCount}.");
+
+        var contextLength = gguf.GetInt(Key("context_length"), 4096);
+        var embd = gguf.GetInt(Key("embedding_length"));
+        var headCount = gguf.GetInt(Key("attention.head_count"));
+
+        var kvArr = ExpandPerLayer(gguf.GetIntArray(Key("attention.head_count_kv")), blockCount, headCount);
+        var ffArr = ExpandPerLayer(gguf.GetIntArray(Key("feed_forward_length")), blockCount, 0);
+
+        var defaultHeadDim = embd / headCount;
+        var keyLen = gguf.GetInt(Key("attention.key_length"), defaultHeadDim);
+        var valLen = gguf.GetInt(Key("attention.value_length"), keyLen);
+        var keyLenSwa = gguf.GetInt(Key("attention.key_length_swa"), 0);
+        var valLenSwa = gguf.GetInt(Key("attention.value_length_swa"), keyLenSwa);
+
+        var rmsEps = gguf.GetFloat(Key("attention.layer_norm_rms_epsilon"), 1e-5f);
+        var ropeFreqBase = gguf.GetFloat(Key("rope.freq_base"), 10000f);
+        var ropeFreqBaseSwa = gguf.GetFloat(Key("rope.freq_base_swa"), ropeFreqBase);
+        var ropeDim = gguf.GetInt(Key("rope.dimension_count"), keyLen);
+        var ropeDimSwa = gguf.GetInt(Key("rope.dimension_count_swa"), keyLenSwa > 0 ? keyLenSwa : ropeDim);
+
+        var ropeMode = arch == LlmArchitectureKind.Llama ? RopeMode.Normal : RopeMode.NeoX;
+        var attnScale = arch == LlmArchitectureKind.Gemma4 ? 1.0f : 0f;
+        var softcap = gguf.GetFloat(Key("final_logit_softcapping"), 0f);
+        var slidingWindow = gguf.GetInt(Key("attention.sliding_window"), 0);
+
+        var isSwa = new bool[blockCount];
+        var swaPattern = gguf.GetBoolArray(Key("attention.sliding_window_pattern"));
+        if (swaPattern != null)
+        {
+            for (var i = 0; i < blockCount; i++)
+                isSwa[i] = i < swaPattern.Length && swaPattern[i];
+        }
+
+        var sharedKv = gguf.GetInt(Key("attention.shared_kv_layers"), 0);
+        var kvSource = new int[blockCount];
+        Array.Fill(kvSource, -1);
+        if (arch == LlmArchitectureKind.Gemma4 && sharedKv > 0)
+        {
+            var nKvFromStart = blockCount - sharedKv;
+            // Matches llama_model_gemma4::load_arch_hparams: shared layers reuse the last non-shared layer of matching SWA type.
+            for (var il = nKvFromStart; il < blockCount; il++)
+                kvSource[il] = nKvFromStart - (isSwa[il] ? 2 : 1);
+        }
+
+        var embdPerLayer = gguf.GetInt(Key("embedding_length_per_layer_input"), 0);
+
+        var isRecr = new bool[blockCount];
+        if (arch == LlmArchitectureKind.Qwen35)
+        {
+            var recrArr = gguf.GetBoolArray(Key("attention.recurrent_layers"));
+            if (recrArr != null && recrArr.Length >= blockCount)
+            {
+                Array.Copy(recrArr, isRecr, blockCount);
+            }
+            else
+            {
+                var fullInterval = gguf.GetInt(Key("full_attention_interval"), 4);
+                for (var i = 0; i < blockCount; i++)
+                    isRecr[i] = ((i + 1) % fullInterval) != 0;
+            }
+        }
+        else if (arch == LlmArchitectureKind.Lfm2)
+        {
+            for (var i = 0; i < blockCount; i++)
+                isRecr[i] = kvArr[i] == 0;
+        }
+
+        var hasRecr = false;
+        for (var i = 0; i < blockCount; i++)
+            if (isRecr[i]) { hasRecr = true; break; }
+
+        return new LlmHyperParams
+        {
+            Architecture = arch,
+            ArchitectureName = archName,
+            BlockCount = blockCount,
+            ContextLength = contextLength,
+            EmbeddingLength = embd,
+            VocabSize = vocabSize,
+            HeadCount = headCount,
+            HeadCountKvPerLayer = kvArr,
+            FeedForwardLengthPerLayer = ffArr,
+            KeyLength = keyLen,
+            ValueLength = valLen,
+            KeyLengthSwa = keyLenSwa,
+            ValueLengthSwa = valLenSwa,
+            RmsNormEps = rmsEps,
+            RopeMode = ropeMode,
+            RopeFreqBase = ropeFreqBase,
+            RopeFreqBaseSwa = ropeFreqBaseSwa,
+            RopeDimCount = ropeDim,
+            RopeDimCountSwa = ropeDimSwa,
+            AttentionScale = attnScale,
+            FinalLogitSoftcapping = softcap,
+            SlidingWindow = slidingWindow,
+            IsSwaLayer = isSwa,
+            SharedKvLayers = sharedKv,
+            KvSourceLayer = kvSource,
+            EmbeddingLengthPerLayer = embdPerLayer,
+            IsRecurrentLayer = isRecr,
+            HasAnyRecurrentLayer = hasRecr,
+            SsmConvKernel = gguf.GetInt(Key("ssm.conv_kernel"), 0),
+            SsmStateSize = gguf.GetInt(Key("ssm.state_size"), 0),
+            SsmGroupCount = gguf.GetInt(Key("ssm.group_count"), 0),
+            SsmTimeStepRank = gguf.GetInt(Key("ssm.time_step_rank"), 0),
+            SsmInnerSize = gguf.GetInt(Key("ssm.inner_size"), 0),
+            ShortConvLCache = gguf.GetInt(Key("shortconv.l_cache"), 0),
+        };
+    }
+
+    private static int[] ExpandPerLayer(int[] values, int blockCount, int fallback)
+    {
+        var result = new int[blockCount];
+        if (values == null || values.Length == 0)
+        {
+            Array.Fill(result, fallback);
+            return result;
+        }
+        if (values.Length == 1)
+        {
+            Array.Fill(result, values[0]);
+            return result;
+        }
+        for (var i = 0; i < blockCount; i++)
+            result[i] = i < values.Length ? values[i] : values[^1];
+        return result;
+    }
+}
