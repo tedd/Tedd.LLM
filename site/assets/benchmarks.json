@@ -1,0 +1,58 @@
+{
+  "measuredAt": "2026-12-21",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 5950X (16C/32T)",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "dotnet": ".NET 10.0 (SDK 11.0.101)"
+  },
+  "shape": {
+    "promptTokens": 128,
+    "genTokens": 64,
+    "contextSize": 2048,
+    "threads": 16,
+    "warmupRuns": 1,
+    "runs": 3
+  },
+  "models": [
+    {
+      "id": "smollm2-360m",
+      "label": "SmolLM2-360M Q4_K_M",
+      "architecture": "llama",
+      "layers": 32,
+      "sizeMiB": 258.1,
+      "parityNote": "64/64 exact greedy token parity across tedd-cpu, tedd-vulkan, llamasharp-cpu, and llamasharp-vulkan",
+      "gpu": [
+        { "engine": "tedd-vulkan", "label": "Tedd.LLM · Vulkan (C#)", "device": "Vulkan 1.2 (RTX 4090)", "prefill": 19231.6, "prefillStd": 288.8, "decode": 848.8, "decodeStd": 1.2, "msPerTok": 1.18, "ours": true },
+        { "engine": "llama-bench-gpu", "label": "llama.cpp CLI · CUDA", "device": "llama-bench (CUDA)", "prefill": 17284.2, "prefillStd": 6892.4, "decode": 758.1, "decodeStd": 13.5, "msPerTok": 1.32, "ours": false },
+        { "engine": "ollama-gpu", "label": "Ollama · GPU", "device": "Ollama GPU", "prefill": 6536.5, "prefillStd": 520.5, "decode": 537.8, "decodeStd": 7.2, "msPerTok": 1.86, "ours": false },
+        { "engine": "llamasharp-vulkan", "label": "LLamaSharp 0.30 · Vulkan", "device": "llama.cpp Vulkan", "prefill": 9699.9, "prefillStd": 4270.9, "decode": 312.9, "decodeStd": 23.6, "msPerTok": 3.20, "ours": false }
+      ],
+      "cpu": [
+        { "engine": "tedd-cpu", "label": "Tedd.LLM · CPU (C#)", "device": "CPU AVX2/FMA (16t)", "prefill": 798.7, "prefillStd": 51.8, "decode": 57.8, "decodeStd": 21.0, "msPerTok": 17.30, "ours": true },
+        { "engine": "ollama-cpu", "label": "Ollama · CPU", "device": "Ollama CPU (16t)", "prefill": 536.4, "prefillStd": 17.9, "decode": 81.0, "decodeStd": 4.7, "msPerTok": 12.34, "ours": false },
+        { "engine": "llama-bench-cpu", "label": "llama.cpp CLI · CPU", "device": "llama-bench CPU (16t)", "prefill": 533.7, "prefillStd": 106.1, "decode": 40.3, "decodeStd": 3.4, "msPerTok": 24.80, "ours": false },
+        { "engine": "llamasharp-cpu", "label": "LLamaSharp 0.30 · CPU", "device": "llama.cpp CPU (16t)", "prefill": 446.7, "prefillStd": 22.9, "decode": 28.9, "decodeStd": 17.2, "msPerTok": 34.62, "ours": false }
+      ]
+    },
+    {
+      "id": "qwen3-0.6b",
+      "label": "Qwen3-0.6B Q4_K_M",
+      "architecture": "qwen3",
+      "layers": 28,
+      "sizeMiB": 378.3,
+      "parityNote": "tedd-vulkan matches llamasharp-vulkan identically (24/64 prefix, 25/64 exact vs CPU fp32/fp16 rounding)",
+      "gpu": [
+        { "engine": "tedd-vulkan", "label": "Tedd.LLM · Vulkan (C#)", "device": "Vulkan 1.2 (RTX 4090)", "prefill": 17856.1, "prefillStd": 1194.3, "decode": 736.8, "decodeStd": 14.0, "msPerTok": 1.36, "ours": true },
+        { "engine": "llama-bench-gpu", "label": "llama.cpp CLI · CUDA", "device": "llama-bench (CUDA)", "prefill": 17124.5, "prefillStd": 7923.4, "decode": 674.9, "decodeStd": 22.9, "msPerTok": 1.48, "ours": false },
+        { "engine": "ollama-gpu", "label": "Ollama · GPU", "device": "Ollama GPU", "prefill": 3916.5, "prefillStd": 802.8, "decode": 294.3, "decodeStd": 7.3, "msPerTok": 3.40, "ours": false },
+        { "engine": "llamasharp-vulkan", "label": "LLamaSharp 0.30 · Vulkan", "device": "llama.cpp Vulkan", "prefill": 9994.0, "prefillStd": 4822.9, "decode": 292.6, "decodeStd": 9.4, "msPerTok": 3.42, "ours": false }
+      ],
+      "cpu": [
+        { "engine": "tedd-cpu", "label": "Tedd.LLM · CPU (C#)", "device": "CPU AVX2/FMA (16t)", "prefill": 858.1, "prefillStd": 28.7, "decode": 55.1, "decodeStd": 3.1, "msPerTok": 18.15, "ours": true },
+        { "engine": "llama-bench-cpu", "label": "llama.cpp CLI · CPU", "device": "llama-bench CPU (16t)", "prefill": 987.8, "prefillStd": 32.7, "decode": 71.9, "decodeStd": 2.0, "msPerTok": 13.91, "ours": false },
+        { "engine": "llamasharp-cpu", "label": "LLamaSharp 0.30 · CPU", "device": "llama.cpp CPU (16t)", "prefill": 859.4, "prefillStd": 35.8, "decode": 64.5, "decodeStd": 0.5, "msPerTok": 15.51, "ours": false },
+        { "engine": "ollama-cpu", "label": "Ollama · CPU", "device": "Ollama CPU (16t)", "prefill": 923.3, "prefillStd": 25.3, "decode": 61.8, "decodeStd": 1.3, "msPerTok": 16.18, "ours": false }
+      ]
+    }
+  ]
+}

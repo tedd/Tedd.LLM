@@ -119,6 +119,9 @@ h1 em { color: var(--aqua); font-style: normal; }
   font-size: clamp(1rem, 1.2vw, 1.12rem);
 }
 .lede code { color: #24665f; font-size: .88em; }
+.hero-evidence { max-width: 580px; margin: 1.1rem 0 0; color: #536970; font-size: .86rem; }
+.hero-evidence strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.hero-evidence a { color: var(--aqua-dark); text-decoration: underline; text-underline-offset: 3px; }
 .hero-badges {
   display: flex;
   flex-wrap: wrap;
@@ -466,6 +469,87 @@ h1 em { color: var(--aqua); font-style: normal; }
   text-underline-offset: 4px;
 }
 
+/* Benchmarks */
+.benchmark-section { background: #f2f7f5; }
+.benchmark-controls {
+  max-width: 1450px;
+  margin: 0 auto 1.3rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .7rem 1.2rem;
+  font-size: .82rem;
+}
+.benchmark-controls label { display: inline-flex; align-items: center; gap: .55rem; font-weight: 700; }
+.benchmark-controls select {
+  padding: .55rem .9rem;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--ink);
+  background: #fff;
+  font: inherit;
+}
+.benchmark-controls .control-meta { color: var(--muted); font-size: .78rem; }
+.chart-grid {
+  max-width: 1450px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.2rem;
+  margin: 0 auto 1.4rem;
+}
+.benchmark-chart { min-width: 0; display: flex; flex-direction: column; }
+.bar-chart {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+  padding: clamp(1.3rem, 2.5vw, 2.2rem);
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.bar-chart figcaption { display: grid; margin-bottom: 1.5rem; }
+.bar-chart figcaption span {
+  color: var(--aqua);
+  font: 700 .67rem var(--display);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+.bar-chart figcaption strong { margin-top: .25rem; font: 600 1.38rem var(--display); }
+.bar-chart figcaption small { color: var(--muted); font-size: .76rem; }
+.bar-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 185px) minmax(0, 1fr) 74px;
+  gap: .75rem;
+  align-items: center;
+  margin-top: .95rem;
+  font-size: .78rem;
+}
+.bar-row b { font-variant-numeric: tabular-nums; text-align: right; }
+.bar-track { height: 22px; background: #edf2f1; }
+.bar { height: 100%; display: block; transition: width .22s ease; }
+.bar.ours { background: var(--aqua); }
+.bar.other { background: #99a6ab; }
+.comparison-ours { color: var(--aqua-dark); font-weight: 700; }
+.results-panel .comparison-ours { background: #e8f6f1; }
+.best { color: var(--aqua-dark); font-weight: 700; }
+.chart-summary {
+  margin: 0;
+  padding: .95rem 1.3rem;
+  color: var(--muted);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-top: 0;
+  font-size: .8rem;
+}
+.chart-summary strong { color: var(--aqua-dark); font-variant-numeric: tabular-nums; }
+.benchmark-method {
+  max-width: 1450px;
+  margin: 1.3rem auto 0;
+  color: #5c7073;
+  font-size: .78rem;
+}
+.benchmark-method a { color: var(--aqua-dark); text-decoration: underline; text-underline-offset: 3px; }
+.benchmark-method code { color: #24665f; font-size: .9em; }
+
 /* Tables / Quantization */
 .quant-section { background: #fff; }
 .results-panel {
@@ -564,7 +648,7 @@ footer div { display: flex; flex-wrap: wrap; gap: .7rem 1.5rem; }
   .fact-strip p:nth-child(2) { border-right: 0; }
   .fact-strip p:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
   .section-intro, .boundaries-section { grid-template-columns: 1fr; gap: 1.5rem; }
-  .algorithm-grid, .serving-grid, .api-detail-grid, .example-grid { grid-template-columns: 1fr; }
+  .algorithm-grid, .serving-grid, .api-detail-grid, .example-grid, .chart-grid { grid-template-columns: 1fr; }
   .code-window pre { min-height: 0; }
 }
 @media (max-width: 560px) {
@@ -575,6 +659,7 @@ footer div { display: flex; flex-wrap: wrap; gap: .7rem 1.5rem; }
   .fact-strip p { min-height: 76px; border-right: 0; border-bottom: 1px solid var(--line); }
   .fact-strip p:last-child { border-bottom: 0; }
   .pipeline-stage { grid-template-columns: 24px minmax(0, 1fr); }
+  .bar-row { grid-template-columns: 122px minmax(0, 1fr) 58px; gap: .45rem; font-size: .7rem; }
   .stage-tag { grid-column: 2; justify-self: start; }
   .diagram-result, .source-note, .results-heading { align-items: flex-start; flex-direction: column; }
   nav .nav-cta { display: none; }
