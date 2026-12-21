@@ -1114,8 +1114,8 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             }
         }
 
-        // Multi-warp Split-K decode fast path (1 row/WG -> 2x-4x SM occupancy & shorter K loop on M <= 4096)!
-        if (nTok == 1u && w.M <= 4096u)
+        // Multi-warp Split-K decode fast path (1 row/WG -> 2x-4x SM occupancy & shorter K loop on M <= 8192)!
+        if (nTok == 1u && w.M <= 8192u)
         {
             var splitShader = w.Type switch
             {
@@ -1317,7 +1317,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private void DispatchQwen35Conv1D(ulong qkv, ulong state, ulong w, ulong outAddr, uint channels, uint kernel, uint nTok, uint tableMode)
     {
         var pc = new Conv1DPush { Qkv = qkv, State = state, W = w, Out = outAddr, Channels = channels, KernelSize = kernel, NTok = nTok, TableMode = tableMode };
-        BindAndDispatch("qwen35_conv1d", &pc, (uint)sizeof(Conv1DPush), (channels + 255u) / 256u, tableMode != 0u ? nTok : 1u, 1u);
+        BindAndDispatch("qwen35_conv1d", &pc, (uint)sizeof(Conv1DPush), (channels + 63u) / 64u, tableMode != 0u ? nTok : 1u, 1u);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1326,7 +1326,10 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private void DispatchQwen35Gdn(ulong convOut, ulong alpha, ulong beta, ulong ssmA, ulong dtBias, ulong ssmState, ulong outAddr, uint nK, uint nV, uint headDim, uint nTok, uint tableMode, float eps)
     {
         var pc = new GdnPush { ConvOut = convOut, Alpha = alpha, Beta = beta, SsmA = ssmA, DtBias = dtBias, SsmState = ssmState, Out = outAddr, NKHeads = nK, NVHeads = nV, HeadDim = headDim, NTok = nTok, TableMode = tableMode, Eps = eps };
-        BindAndDispatch("qwen35_gdn", &pc, (uint)sizeof(GdnPush), nV, tableMode != 0u ? nTok : 1u, 1u);
+        if (headDim == 128u && _ctx.SubgroupSize == 32u && _ctx.SupportsSubgroupShuffle)
+            BindAndDispatch("qwen35_gdn_128", &pc, (uint)sizeof(GdnPush), nV * 32u, tableMode != 0u ? nTok : 1u, 1u);
+        else
+            BindAndDispatch("qwen35_gdn", &pc, (uint)sizeof(GdnPush), nV, tableMode != 0u ? nTok : 1u, 1u);
     }
 
     [StructLayout(LayoutKind.Sequential)]

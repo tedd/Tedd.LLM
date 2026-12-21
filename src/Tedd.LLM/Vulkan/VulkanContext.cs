@@ -70,6 +70,7 @@ public sealed unsafe class VulkanContext : IDisposable
     public string DeviceName { get; }
     public ulong DeviceLocalMemoryBytes { get; }
     public uint SubgroupSize { get; }
+    public bool SupportsSubgroupShuffle { get; }
     public bool SupportsCooperativeMatrix { get; }
     public VulkanBuffer Staging { get; }
 
@@ -91,6 +92,7 @@ public sealed unsafe class VulkanContext : IDisposable
         string deviceName,
         ulong deviceLocalMemoryBytes,
         uint subgroupSize,
+        bool supportsSubgroupShuffle,
         bool supportsCooperativeMatrix,
         PhysicalDeviceMemoryProperties memProps)
     {
@@ -108,6 +110,7 @@ public sealed unsafe class VulkanContext : IDisposable
         DeviceName = deviceName;
         DeviceLocalMemoryBytes = deviceLocalMemoryBytes;
         SubgroupSize = subgroupSize;
+        SupportsSubgroupShuffle = supportsSubgroupShuffle;
         SupportsCooperativeMatrix = supportsCooperativeMatrix;
         _memProps = memProps;
         Staging = AllocateBuffer(StagingSizeBytes, deviceLocal: false, mapHost: true);
@@ -166,6 +169,7 @@ public sealed unsafe class VulkanContext : IDisposable
             string chosenName = null;
             ulong chosenVram = 0;
             uint chosenSubgroup = 32;
+            var chosenSubgroupShuffle = false;
             var chosenCoopMat = false;
             var bestScore = -1;
 
@@ -253,6 +257,7 @@ public sealed unsafe class VulkanContext : IDisposable
                     chosenName = Marshal.PtrToStringUTF8((nint)props2.Properties.DeviceName) ?? "Vulkan GPU";
                     chosenVram = vram;
                     chosenSubgroup = subgroupProps.SubgroupSize;
+                    chosenSubgroupShuffle = (subgroupProps.SupportedOperations & SubgroupFeatureFlags.ShuffleBit) != 0;
                     chosenCoopMat = supportsCoop16;
                 }
             }
@@ -343,7 +348,7 @@ public sealed unsafe class VulkanContext : IDisposable
             Check(vk.CreateFence(device, &fenceInfo, null, &fence), "vkCreateFence");
 
             vk.GetPhysicalDeviceMemoryProperties(chosen, out var memProps);
-            return new VulkanContext(vk, instance, chosen, device, queue, chosenQueueFamily, pool, cmds[0], cmds[1], cmds[2], fence, chosenName, chosenVram, chosenSubgroup, chosenCoopMat, memProps);
+            return new VulkanContext(vk, instance, chosen, device, queue, chosenQueueFamily, pool, cmds[0], cmds[1], cmds[2], fence, chosenName, chosenVram, chosenSubgroup, chosenSubgroupShuffle, chosenCoopMat, memProps);
         }
         catch (Exception ex)
         {

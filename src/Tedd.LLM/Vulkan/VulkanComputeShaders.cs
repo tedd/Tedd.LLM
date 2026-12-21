@@ -192,6 +192,7 @@ public static class VulkanComputeShaders
         ("lfm2_shortconv", BuildLfm2ShortConv()),
         ("qwen35_conv1d", BuildQwen35Conv1D()),
         ("qwen35_gdn", BuildQwen35Gdn()),
+        ("qwen35_gdn_128", BuildQwen35Gdn128()),
         ("gemma4_ple_combine", BuildGemma4PleCombine()),
         ("gemma4_ple_mul", BuildGemma4PleMul()),
     ];
@@ -2483,12 +2484,14 @@ public static class VulkanComputeShaders
             uint totalHeads;
             float eps;
         } pc;
-        shared float sdata[128];
+        shared float sWarp[4];
 
         void main() {
             uint row = gl_WorkGroupID.x;
             if (row >= pc.totalHeads) return;
             uint tid = gl_LocalInvocationID.x;
+            uint lane = tid & 31u;
+            uint wid = tid >> 5u;
             FloatBuf X = FloatBuf(pc.xAddr);
             FloatBuf W = FloatBuf(pc.wAddr);
             FloatBuf Z = FloatBuf(pc.zAddr);
@@ -2499,13 +2502,11 @@ public static class VulkanComputeShaders
                 float v = X.d[base + i];
                 ss += v * v;
             }
-            sdata[tid] = ss;
+            float wSum = subgroupAdd(ss);
+            if (lane == 0u) sWarp[wid] = wSum;
             barrier();
-            for (uint s = 64u; s > 0u; s >>= 1u) {
-                if (tid < s) sdata[tid] += sdata[tid + s];
-                barrier();
-            }
-            float inv = inversesqrt(sdata[0] / float(pc.headDim) + pc.eps);
+            float total = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+            float inv = inversesqrt(total / float(pc.headDim) + pc.eps);
             for (uint i = tid; i < pc.headDim; i += 128u)
                 X.d[base + i] = X.d[base + i] * inv * W.d[i] * silu(Z.d[base + i]);
         }
@@ -2964,7 +2965,7 @@ public static class VulkanComputeShaders
 
     private static string BuildQwen35Conv1D() => Header + """
 
-        layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+        layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
         layout(push_constant) uniform PC {
             uint64_t qkvAddr;
             uint64_t convStateAddr;
@@ -2988,14 +2989,30 @@ public static class VulkanComputeShaders
             if (pc.tableMode == 0u) {
                 FloatBuf St = FloatBuf(pc.convStateAddr);
                 uint stBase = c * histLen;
-                for (uint t = 0u; t < pc.nTok; t++) {
-                    float cur = Inp.d[t * pc.channels + c];
-                    float acc = 0.0;
-                    for (uint k = 0u; k < histLen; k++) acc += St.d[stBase + k] * W.d[wBase + k];
-                    acc += cur * W.d[wBase + histLen];
-                    for (uint k = 0u; k + 1u < histLen; k++) St.d[stBase + k] = St.d[stBase + k + 1u];
-                    if (histLen > 0u) St.d[stBase + histLen - 1u] = cur;
-                    Out.d[t * pc.channels + c] = silu(acc);
+                // Register-cached fast path for kernelSize == 4 (eliminates 6x global St reads/writes per token!).
+                if (pc.kernelSize == 4u) {
+                    float w0 = W.d[wBase], w1 = W.d[wBase + 1u], w2 = W.d[wBase + 2u], w3 = W.d[wBase + 3u];
+                    float s0 = St.d[stBase], s1 = St.d[stBase + 1u], s2 = St.d[stBase + 2u];
+                    for (uint t = 0u; t < pc.nTok; t++) {
+                        uint idx = t * pc.channels + c;
+                        float cur = Inp.d[idx];
+                        float acc = fma(s0, w0, fma(s1, w1, fma(s2, w2, cur * w3)));
+                        s0 = s1; s1 = s2; s2 = cur;
+                        Out.d[idx] = silu(acc);
+                    }
+                    St.d[stBase] = s0;
+                    St.d[stBase + 1u] = s1;
+                    St.d[stBase + 2u] = s2;
+                } else {
+                    for (uint t = 0u; t < pc.nTok; t++) {
+                        float cur = Inp.d[t * pc.channels + c];
+                        float acc = 0.0;
+                        for (uint k = 0u; k < histLen; k++) acc += St.d[stBase + k] * W.d[wBase + k];
+                        acc += cur * W.d[wBase + histLen];
+                        for (uint k = 0u; k + 1u < histLen; k++) St.d[stBase + k] = St.d[stBase + k + 1u];
+                        if (histLen > 0u) St.d[stBase + histLen - 1u] = cur;
+                        Out.d[t * pc.channels + c] = silu(acc);
+                    }
                 }
             } else {
                 uint t = gl_WorkGroupID.y;
@@ -3113,6 +3130,123 @@ public static class VulkanComputeShaders
             }
         }
         """;
+
+    // High-occupancy 1-warp register-resident Qwen3.5 Gated DeltaNet for headDim == 128!
+    // Why: launches 32 WGs per V-head (512 WGs = 4 warps/SM saturating all 4 RTX 4090 warp schedulers/SM!),
+    // holds all 16 state floats/thread in 4 named vec4 hardware registers (zero spill, 256x less global State traffic), and uses 0 WG barriers!
+    private static string BuildQwen35Gdn128()
+    {
+        var sb = new System.Text.StringBuilder(4096);
+        sb.Append(Header.Replace(
+            "#extension GL_KHR_shader_subgroup_arithmetic : require",
+            "#extension GL_KHR_shader_subgroup_arithmetic : require\n#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_shuffle : require",
+            StringComparison.Ordinal));
+        sb.Append("""
+
+        layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+        layout(push_constant) uniform PC {
+            uint64_t convOutAddr;
+            uint64_t alphaAddr;
+            uint64_t betaAddr;
+            uint64_t ssmAAddr;
+            uint64_t dtBiasAddr;
+            uint64_t ssmStateAddr;
+            uint64_t outAddr;
+            uint nKHeads;
+            uint nVHeads;
+            uint headDim;
+            uint nTok;
+            uint tableMode;
+            float eps;
+        } pc;
+
+        shared vec4 qS[32];
+        shared vec4 kS[32];
+
+        void main() {
+            uint wg = gl_WorkGroupID.x;
+            uint hv = wg >> 5u;
+            uint tileJ = wg & 31u;
+            uint seqIdx = gl_WorkGroupID.y;
+            if (hv >= pc.nVHeads) return;
+
+            uint lane = gl_LocalInvocationID.x;
+            uint col = lane & 3u;
+            uint seg = lane >> 2u; // 0..7 (each lane owns 16 rows = 4 vec4s!)
+            uint j = (tileJ << 2u) + col;
+
+            uint hk = hv % pc.nKHeads;
+            uint keyDim = pc.nKHeads * 128u;
+            uint valDim = pc.nVHeads * 128u;
+            uint convDim = keyDim * 2u + valDim;
+            float ssmAVal = FloatBuf(pc.ssmAAddr).d[hv];
+            float dtBiasVal = FloatBuf(pc.dtBiasAddr).d[hv];
+
+            FloatBuf ConvOut = FloatBuf(pc.convOutAddr);
+            Vec4Buf Conv4 = Vec4Buf(pc.convOutAddr);
+            FloatBuf Alpha = FloatBuf(pc.alphaAddr);
+            FloatBuf Beta = FloatBuf(pc.betaAddr);
+            FloatBuf Out = FloatBuf(pc.outAddr);
+
+            uint64_t stAddr = (pc.tableMode != 0u) ? U64Buf(pc.ssmStateAddr).d[seqIdx] : pc.ssmStateAddr;
+            FloatBuf State = FloatBuf(stAddr);
+            uint stBase = hv * 16384u + seg * 2048u + j;
+
+            // Load 16 state floats into 4 named vec4 hardware registers ONCE before the token loop!
+            vec4 s0 = vec4(State.d[stBase +    0u], State.d[stBase +  128u], State.d[stBase +  256u], State.d[stBase +  384u]);
+            vec4 s1 = vec4(State.d[stBase +  512u], State.d[stBase +  640u], State.d[stBase +  768u], State.d[stBase +  896u]);
+            vec4 s2 = vec4(State.d[stBase + 1024u], State.d[stBase + 1152u], State.d[stBase + 1280u], State.d[stBase + 1408u]);
+            vec4 s3 = vec4(State.d[stBase + 1536u], State.d[stBase + 1664u], State.d[stBase + 1792u], State.d[stBase + 1920u]);
+
+            uint kOff = seg * 4u;
+            uint tStart = (pc.tableMode != 0u) ? seqIdx : 0u;
+            uint tEnd   = (pc.tableMode != 0u) ? (seqIdx + 1u) : pc.nTok;
+
+            for (uint t = tStart; t < tEnd; t++) {
+                uint c4Base = (t * convDim) >> 2u;
+                vec4 q4 = Conv4.d[c4Base + (hk << 5u) + lane];
+                vec4 k4 = Conv4.d[c4Base + (keyDim >> 2u) + (hk << 5u) + lane];
+                float qInv = inversesqrt(subgroupAdd(dot(q4, q4)) + pc.eps);
+                float kInv = inversesqrt(subgroupAdd(dot(k4, k4)) + pc.eps);
+                qS[lane] = q4 * qInv;
+                kS[lane] = k4 * kInv;
+                subgroupBarrier();
+
+                float decay = exp(ssmAVal * softplus(Alpha.d[t * pc.nVHeads + hv] + dtBiasVal));
+                float betaVal = sigmoid(Beta.d[t * pc.nVHeads + hv]);
+                float vv = ConvOut.d[t * convDim + 2u * keyDim + hv * 128u + j];
+
+                vec4 k0 = kS[kOff + 0u], k1 = kS[kOff + 1u], k2 = kS[kOff + 2u], k3 = kS[kOff + 3u];
+                float predPart = dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3);
+                predPart += subgroupShuffleXor(predPart, 4u);
+                predPart += subgroupShuffleXor(predPart, 8u);
+                float rawPred = predPart + subgroupShuffleXor(predPart, 16u);
+
+                float deltaJ = (vv - rawPred * decay) * betaVal;
+                vec4 vDecay = vec4(decay);
+                vec4 vDelta = vec4(deltaJ);
+
+                s0 = fma(s0, vDecay, vDelta * k0);
+                s1 = fma(s1, vDecay, vDelta * k1);
+                s2 = fma(s2, vDecay, vDelta * k2);
+                s3 = fma(s3, vDecay, vDelta * k3);
+
+                float outPart = dot(s0, qS[kOff + 0u]) + dot(s1, qS[kOff + 1u]) + dot(s2, qS[kOff + 2u]) + dot(s3, qS[kOff + 3u]);
+                outPart += subgroupShuffleXor(outPart, 4u);
+                outPart += subgroupShuffleXor(outPart, 8u);
+                float outJ = (outPart + subgroupShuffleXor(outPart, 16u)) * 0.08838834764831845;
+                if (seg == 0u) Out.d[t * valDim + hv * 128u + j] = outJ;
+                subgroupBarrier();
+            }
+
+            State.d[stBase +    0u] = s0.x; State.d[stBase +  128u] = s0.y; State.d[stBase +  256u] = s0.z; State.d[stBase +  384u] = s0.w;
+            State.d[stBase +  512u] = s1.x; State.d[stBase +  640u] = s1.y; State.d[stBase +  768u] = s1.z; State.d[stBase +  896u] = s1.w;
+            State.d[stBase + 1024u] = s2.x; State.d[stBase + 1152u] = s2.y; State.d[stBase + 1280u] = s2.z; State.d[stBase + 1408u] = s2.w;
+            State.d[stBase + 1536u] = s3.x; State.d[stBase + 1664u] = s3.y; State.d[stBase + 1792u] = s3.z; State.d[stBase + 1920u] = s3.w;
+        }
+        """);
+        return sb.ToString();
+    }
 
     // Gemma 4 PLE combine: RMSNorm(pleProj[t, il], projNormW, projEps) * invSqrt2 + pleTok[t, il]
     private static string BuildGemma4PleCombine() => Header + """

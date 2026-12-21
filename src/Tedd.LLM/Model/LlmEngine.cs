@@ -698,58 +698,22 @@ public sealed unsafe class LlmEngine : IDisposable
         fixed (float* zPtr = _ssmZ)
         fixed (float* alphaPtr = _ssmAlpha)
         fixed (float* betaPtr = _ssmBeta)
-        fixed (float* gPtr = _ssmG)
         fixed (float* attnOutPtr = _attnOut)
         fixed (float* convStatePtr = seq.ConvStates[il])
         fixed (float* ssmStatePtr = seq.SsmStates[il])
         {
-            // Batched projections across all nTok tokens!
-            CpuTensorOps.MatMul(layer.SsmQkv, normPtr, qkvPtr, nTok, threads);
-            CpuTensorOps.MatMul(layer.SsmGate, normPtr, zPtr, nTok, threads);
-            CpuTensorOps.MatMul(layer.SsmAlpha, normPtr, alphaPtr, nTok, threads);
-            CpuTensorOps.MatMul(layer.SsmBeta, normPtr, betaPtr, nTok, threads);
+            // Fused single-barrier 4-projection MatMul (quantizes normPtr ONCE instead of 4x!)
+            CpuTensorOps.MatMul4(
+                layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
+                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, nTok, threads);
 
-            for (var t = 0; t < nTok; t++)
-            {
-                var qkvT = qkvPtr + (long)t * convDim;
-                var convOutT = convOutPtr;
-                CpuTensorOps.CausalConv1DStep(qkvT, convStatePtr, convWeight, convOutT, convDim, kernel, applySilu: true);
+            // Parallel AVX2+FMA multi-token causal Conv1D with register-cached history state + FastExp256 SiLU
+            CpuTensorOps.CausalConv1DBatch(qkvPtr, convStatePtr, convWeight, convOutPtr, convDim, kernel, nTok, applySilu: true, threads);
 
-                var qT = convOutT;
-                var kT = convOutT + keyDim;
-                var vT = convOutT + 2 * keyDim;
-
-                for (var h = 0; h < nKHeads; h++)
-                {
-                    CpuTensorOps.L2NormInPlace(qT + h * headDim, headDim, _hp.RmsNormEps);
-                    CpuTensorOps.L2NormInPlace(kT + h * headDim, headDim, _hp.RmsNormEps);
-                }
-
-                var aT = alphaPtr + (long)t * nVHeads;
-                var bT = betaPtr + (long)t * nVHeads;
-                for (var h = 0; h < nVHeads; h++)
-                {
-                    bT[h] = CpuTensorOps.Sigmoid(bT[h]);
-                    gPtr[h] = ssmA[h] * CpuTensorOps.Softplus(aT[h] + ssmDtBias[h]);
-                }
-
-                var outT = attnOutPtr + (long)t * valDim;
-                CpuTensorOps.GatedDeltaNetStep(qT, kT, vT, gPtr, bT, ssmStatePtr, outT, nKHeads, nVHeads, headDim, threads);
-
-                // Gated RMSNorm: RMSNorm(out_h, ssm_norm) * SiLU(z_h)
-                var zT = zPtr + (long)t * valDim;
-                for (var h = 0; h < nVHeads; h++)
-                {
-                    var oh = outT + h * headDim;
-                    var zh = zT + h * headDim;
-                    CpuTensorOps.RmsNorm(oh, ssmNormW, oh, headDim, _hp.RmsNormEps);
-                    for (var i = 0; i < headDim; i++)
-                    {
-                        var zv = zh[i];
-                        oh[i] *= zv / (1f + MathF.Exp(-zv));
-                    }
-                }
-            }
+            // Single-barrier head-parallel L2Norm + L1-resident row-outer Gated DeltaNet + AVX2 Gated RMSNorm!
+            CpuTensorOps.GatedDeltaNetAndNormBatch(
+                convOutPtr, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW,
+                ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads);
 
             CpuTensorOps.MatMul(layer.SsmOut, attnOutPtr, projPtr, nTok, threads);
         }
@@ -879,7 +843,7 @@ public sealed unsafe class LlmEngine : IDisposable
             var convDim = keyDim * 2 + valDim;
             attnDim = Math.Max(attnDim, valDim);
             EnsureSize(ref _ssmQkv, nTok * Math.Max(convDim, 2 * maxQDim));
-            EnsureSize(ref _ssmConvOut, convDim);
+            EnsureSize(ref _ssmConvOut, nTok * convDim);
             EnsureSize(ref _ssmZ, nTok * valDim);
             EnsureSize(ref _ssmAlpha, nTok * _hp.SsmTimeStepRank);
             EnsureSize(ref _ssmBeta, nTok * _hp.SsmTimeStepRank);
