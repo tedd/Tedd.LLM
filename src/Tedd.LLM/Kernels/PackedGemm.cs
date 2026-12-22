@@ -220,26 +220,45 @@ internal static unsafe class PackedGemm
         var tmp0 = (float*)(scratch + PanelBytes);
         var tmp1 = tmp0 + (long)j.Tokens * Rows;
         var projections = (GemmProjection*)Unsafe.AsPointer(ref j.P0);
+        var gated = j.Act != GemmActivation.None;
+        var claimed = -1;
+        var warm = false;
         while (true)
         {
-            var g = Interlocked.Increment(ref j.NextGroup) - 1;
+            var g = claimed >= 0 ? claimed : Interlocked.Increment(ref j.NextGroup) - 1;
             if (g >= j.Groups) return;
 
-            if (j.Act != GemmActivation.None)
+            // Claim the next group early, so that its weights arrive from DRAM while the kernels of this group run. Not near the end:
+            // there, a claimed group that waits for its worker would delay the whole job.
+            claimed = g + 2 * nThreads < j.Groups ? Interlocked.Increment(ref j.NextGroup) - 1 : -1;
+            GemmProjection* nextP = null;
+            var nextRow = 0;
+            if (claimed >= 0 && claimed < j.Groups) Locate(projections, claimed, gated, out nextP, out nextRow);
+
+            if (gated)
             {
-                RunGroup(ref j, projections, g * Rows, tmp0, Rows, scratch);
-                RunGroup(ref j, projections + 1, g * Rows, tmp1, Rows, scratch);
+                RunGroup(ref j, projections, g * Rows, tmp0, Rows, scratch, warm, projections + 1, g * Rows);
+                RunGroup(ref j, projections + 1, g * Rows, tmp1, Rows, scratch, true, nextP, nextRow);
+                warm = nextP != null;
                 ApplyActivation(tmp0, tmp1, projections->Out + g * Rows, projections->M, j.Tokens, Math.Min(Rows, projections->M - g * Rows), j.Act == GemmActivation.GeGlu);
                 continue;
             }
 
-            var p = projections;
-            for (int n; g >= (n = (p->M + Rows - 1) / Rows); p++) g -= n;
-            var r0 = g * Rows;
+            Locate(projections, g, false, out var p, out var r0);
             var rows = Math.Min(Rows, p->M - r0);
-            RunGroup(ref j, p, r0, tmp0, Rows, scratch);
+            RunGroup(ref j, p, r0, tmp0, Rows, scratch, warm, nextP, nextRow);
+            warm = nextP != null;
             CopyGroup(tmp0, p->Out + r0, p->M, p->Bias == null ? null : p->Bias + r0, rows, j.Tokens);
         }
+    }
+
+    /// <summary>Map a group index of the job to its projection and its first row. With an activation, a group covers the same rows of projections 0 and 1.</summary>
+    private static void Locate(GemmProjection* projections, int g, bool gated, out GemmProjection* p, out int row)
+    {
+        p = projections;
+        if (!gated)
+            for (int n; g >= (n = (p->M + Rows - 1) / Rows); p++) g -= n;
+        row = g * Rows;
     }
 
     /// <summary>Copy a finished group into the output matrix. Each output line is written once: managed output arrays are not 64-byte aligned, so neighbouring groups share lines.</summary>
@@ -280,8 +299,12 @@ internal static unsafe class PackedGemm
     }
 
     /// <summary>acc[t, 0..15] = X[t] * W[r0..r0+15] for all tokens. Rows past the end of the matrix are computed as zero.</summary>
-    private static void RunGroup(ref Job j, GemmProjection* p, int r0, float* acc, long accStride, byte* panel)
+    private static void RunGroup(ref Job j, GemmProjection* p, int r0, float* acc, long accStride, byte* panel, bool warm, GemmProjection* nextP, int nextRow)
     {
+        // The 16 rows of a panel are 16 short streams, which the hardware prefetcher does not follow. Without software prefetch, packing waits for
+        // DRAM for most of its time. Between kernel calls, fetch the weights of the next block into L2, a few lines at a time.
+        var kernelCalls = (j.Tokens + 3) / 4;
+        if (!warm) new WeightPrefetch(p, r0, 0, Math.Min(BlockCols, j.K)).Advance(int.MaxValue);
         var rows = Math.Min(Rows, p->M - r0);
         var w = p->W + r0 * p->RowBytes;
         var isK = IsK(p->Type);
@@ -298,14 +321,63 @@ internal static unsafe class PackedGemm
             var q = (isK ? j.QK : j.QB) + c;
             var meta = isK ? j.MetaK + c / 256 * KMetaBytes : j.MetaB + c / 32 * BMetaBytes;
             var metaStride = isK ? j.MetaKStride : j.MetaBStride;
+            var next = c + BlockCols < j.K ? new WeightPrefetch(p, r0, c + BlockCols, Math.Min(BlockCols, j.K - c - BlockCols))
+                : nextP != null ? new WeightPrefetch(nextP, nextRow, 0, Math.Min(BlockCols, j.K)) : default;
+            var linesPerCall = next.Lines / kernelCalls + 1;
             var t = 0;
             for (; t <= j.Tokens - 4; t += 4)
+            {
+                next.Advance(linesPerCall);
                 Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride);
+            }
+            next.Advance(int.MaxValue);
             switch (j.Tokens - t)
             {
                 case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride); break;
                 case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride); break;
                 case 1: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride); break;
+            }
+        }
+    }
+
+    /// <summary>Incremental L2 prefetch of one weight block: a range of columns of up to 16 rows.</summary>
+    private struct WeightPrefetch
+    {
+        private byte* _row, _line;
+        private readonly long _rowBytes, _segmentBytes;
+        private int _rowsLeft;
+        public readonly int Lines;
+
+        public WeightPrefetch(GemmProjection* p, int row, int col, int cols)
+        {
+            var blockSize = GgmlTypeInfo.BlockSize(p->Type);
+            var typeSize = GgmlTypeInfo.TypeSize(p->Type);
+            _rowBytes = p->RowBytes;
+            _segmentBytes = cols / blockSize * typeSize;
+            _rowsLeft = Math.Min(Rows, p->M - row);
+            _row = p->W + row * _rowBytes + col / blockSize * typeSize;
+            if (_segmentBytes == _rowBytes)
+            {
+                // The block covers full rows, so the rows are one contiguous range.
+                _segmentBytes *= _rowsLeft;
+                _rowsLeft = 1;
+            }
+            _line = _row;
+            Lines = (int)(_segmentBytes / 64 + 1) * _rowsLeft;
+        }
+
+        public void Advance(int lines)
+        {
+            while (_rowsLeft > 0)
+            {
+                for (var end = _row + _segmentBytes; _line < end; _line += 64)
+                {
+                    if (lines-- <= 0) return;
+                    Sse.Prefetch1(_line);
+                }
+                _row += _rowBytes;
+                _line = _row;
+                _rowsLeft--;
             }
         }
     }
