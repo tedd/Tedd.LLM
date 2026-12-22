@@ -2166,7 +2166,7 @@ public static unsafe class CpuTensorOps
     private struct GqaTask
     {
         public float* Q, KCache, VCache, AttnOut;
-        public int NHeads, HeadsPerKv, HeadDim, KvStride, StartPos, EndPos;
+        public int NHeads, HeadsPerKv, HeadDim, KvStride, StartPos, EndPos, UnitsPerKv, Units;
         public float Scale;
     }
 
@@ -2293,6 +2293,186 @@ public static unsafe class CpuTensorOps
             ScaleInPlace(outH, headDim, 1f / sumE);
     }
 
+    /// <summary>
+    /// Attention for up to 3 query heads that share one KV head (MEM-11/MEM-14): each K/V line is fetched once for all of them.
+    /// Later positions are prefetched, because the per-position stride (up to one 4 KB page) defeats the hardware prefetcher.
+    /// Results are bit-identical to <see cref="ComputeGqaHead"/>: same dot product and same per-lane accumulation order.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeGqaSharedKv(ref GqaTask s, int h0, int heads)
+    {
+        const int PrefetchPositions = 6;
+        var headDim = s.HeadDim;
+        var stride = (long)s.KvStride;
+        var kvOff = (long)(h0 / s.HeadsPerKv) * headDim;
+        var attendLen = s.EndPos - s.StartPos;
+        var kBase = s.KCache + s.StartPos * stride + kvOff;
+        var vBase = s.VCache + s.StartPos * stride + kvOff;
+        var q0 = s.Q + (long)h0 * headDim;
+        var out0 = s.AttnOut + (long)h0 * headDim;
+        float* scores = stackalloc float[attendLen * heads];
+
+        // Pass 1: K dot products for every query head while the K row is in L1.
+        for (var i = 0; i < attendLen; i++)
+        {
+            var kp = kBase + i * stride;
+            if (i + PrefetchPositions < attendLen)
+            {
+                var pf = kp + PrefetchPositions * stride;
+                for (var d = 0; d < headDim; d += 16) Sse.Prefetch0(pf + d);
+            }
+            for (var j = 0; j < heads; j++)
+                scores[j * attendLen + i] = GgmlQuant.VecDotF32(q0 + (long)j * headDim, kp, headDim) * s.Scale;
+        }
+
+        // Pass 2: softmax per head.
+        for (var j = 0; j < heads; j++)
+            SoftmaxInPlace(scores + j * attendLen, attendLen);
+
+        // Pass 3: V accumulation in blocks of 8 positions, so each V row is consumed while it is in L1. A full-length column
+        // sweep would alias when the stride is 4 KB (every row maps to one 8-way L1 set). Next block goes to L2 for the same reason.
+        // 32-float columns: 3 heads x 4 accumulators + 3 weights fit in 16 YMM registers.
+        const int BlockPositions = 8;
+        new Span<float>(out0, headDim * heads).Clear();
+        for (var i0 = 0; i0 < attendLen; i0 += BlockPositions)
+        {
+            var i1 = Math.Min(i0 + BlockPositions, attendLen);
+            var w0 = scores + i0;
+            var w1 = w0 + attendLen;
+            var w2 = w1 + attendLen;
+            var vBlock = vBase + i0 * stride;
+            for (var d = 0; d < headDim; d += 32)
+            {
+                var n = i1 - i0;
+                var oa = out0 + d;
+                var a0 = Avx.LoadVector256(oa); var a1 = Avx.LoadVector256(oa + 8);
+                var a2 = Avx.LoadVector256(oa + 16); var a3 = Avx.LoadVector256(oa + 24);
+                var vp = vBlock + d;
+                if (heads == 1)
+                {
+                    for (var i = 0; i < n; i++, vp += stride)
+                    {
+                        // A prefetch past the last position is harmless: a prefetch of an invalid address does not fault.
+                        Sse.Prefetch1(vp + BlockPositions * stride);
+                        Sse.Prefetch1(vp + BlockPositions * stride + 16);
+                        var w = Vector256.Create(w0[i]);
+                        a0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, a0);
+                        a1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, a1);
+                        a2 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 16), w, a2);
+                        a3 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 24), w, a3);
+                    }
+                }
+                else
+                {
+                    var ob = oa + headDim;
+                    var b0 = Avx.LoadVector256(ob); var b1 = Avx.LoadVector256(ob + 8);
+                    var b2 = Avx.LoadVector256(ob + 16); var b3 = Avx.LoadVector256(ob + 24);
+                    if (heads == 2)
+                    {
+                        for (var i = 0; i < n; i++, vp += stride)
+                        {
+                            Sse.Prefetch1(vp + BlockPositions * stride);
+                            Sse.Prefetch1(vp + BlockPositions * stride + 16);
+                            var v0 = Avx.LoadVector256(vp); var v1 = Avx.LoadVector256(vp + 8);
+                            var v2 = Avx.LoadVector256(vp + 16); var v3 = Avx.LoadVector256(vp + 24);
+                            var w = Vector256.Create(w0[i]);
+                            a0 = Fma.MultiplyAdd(v0, w, a0); a1 = Fma.MultiplyAdd(v1, w, a1);
+                            a2 = Fma.MultiplyAdd(v2, w, a2); a3 = Fma.MultiplyAdd(v3, w, a3);
+                            w = Vector256.Create(w1[i]);
+                            b0 = Fma.MultiplyAdd(v0, w, b0); b1 = Fma.MultiplyAdd(v1, w, b1);
+                            b2 = Fma.MultiplyAdd(v2, w, b2); b3 = Fma.MultiplyAdd(v3, w, b3);
+                        }
+                    }
+                    else
+                    {
+                        var oc = ob + headDim;
+                        var c0 = Avx.LoadVector256(oc); var c1 = Avx.LoadVector256(oc + 8);
+                        var c2 = Avx.LoadVector256(oc + 16); var c3 = Avx.LoadVector256(oc + 24);
+                        for (var i = 0; i < n; i++, vp += stride)
+                        {
+                            Sse.Prefetch1(vp + BlockPositions * stride);
+                            Sse.Prefetch1(vp + BlockPositions * stride + 16);
+                            var w = Vector256.Create(w0[i]);
+                            a0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, a0);
+                            a1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, a1);
+                            a2 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 16), w, a2);
+                            a3 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 24), w, a3);
+                            w = Vector256.Create(w1[i]);
+                            b0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, b0);
+                            b1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, b1);
+                            b2 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 16), w, b2);
+                            b3 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 24), w, b3);
+                            w = Vector256.Create(w2[i]);
+                            c0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, c0);
+                            c1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, c1);
+                            c2 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 16), w, c2);
+                            c3 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 24), w, c3);
+                        }
+                        Avx.Store(oc, c0); Avx.Store(oc + 8, c1); Avx.Store(oc + 16, c2); Avx.Store(oc + 24, c3);
+                    }
+                    Avx.Store(ob, b0); Avx.Store(ob + 8, b1); Avx.Store(ob + 16, b2); Avx.Store(ob + 24, b3);
+                }
+                Avx.Store(oa, a0); Avx.Store(oa + 8, a1); Avx.Store(oa + 16, a2); Avx.Store(oa + 24, a3);
+            }
+        }
+    }
+
+    /// <summary>AVX2 softmax over <paramref name="n"/> scores; identical arithmetic to pass 2 of <see cref="ComputeGqaHead"/>.</summary>
+    private static void SoftmaxInPlace(float* scores, int n)
+    {
+        var maxScore = float.NegativeInfinity;
+        for (var i = 0; i < n; i++)
+            if (scores[i] > maxScore) maxScore = scores[i];
+
+        var vMax = Vector256.Create(maxScore);
+        var vSum = Vector256<float>.Zero;
+        var idx = 0;
+        for (; idx <= n - 8; idx += 8)
+        {
+            var w = GgmlQuant.FastExp256(Avx.Subtract(Avx.LoadVector256(scores + idx), vMax));
+            Avx.Store(scores + idx, w);
+            vSum = Avx.Add(vSum, w);
+        }
+        var s128 = Sse.Add(vSum.GetLower(), Avx.ExtractVector128(vSum, 1));
+        s128 = Sse.Add(s128, Sse.MoveHighToLow(s128, s128));
+        var sumExp = Sse.AddScalar(s128, Sse.Shuffle(s128, s128, 0x55)).ToScalar();
+        for (; idx < n; idx++)
+        {
+            var w = MathF.Exp(scores[idx] - maxScore);
+            scores[idx] = w;
+            sumExp += w;
+        }
+
+        var invSum = sumExp > 0f ? 1f / sumExp : 0f;
+        var vInv = Vector256.Create(invSum);
+        idx = 0;
+        for (; idx <= n - 8; idx += 8)
+            Avx.Store(scores + idx, Avx.Multiply(Avx.LoadVector256(scores + idx), vInv));
+        for (; idx < n; idx++)
+            scores[idx] *= invSum;
+    }
+
+    // One work unit = up to 3 query heads of the same KV head, so workers rarely fetch the same K/V rows twice.
+    private static int GqaUnitsPerKv(int headsPerKv, int nKvHeads) =>
+        Math.Min(headsPerKv, Math.Max((headsPerKv + 2) / 3, (4 + nKvHeads - 1) / nKvHeads));
+
+    private static void ComputeGqaUnit(ref GqaTask s, int unit)
+    {
+        var perKv = s.UnitsPerKv;
+        var kvh = unit / perKv;
+        var sub = unit - kvh * perKv;
+        var h0 = sub * s.HeadsPerKv / perKv;
+        var h1 = (sub + 1) * s.HeadsPerKv / perKv;
+        ComputeGqaSharedKv(ref s, kvh * s.HeadsPerKv + h0, h1 - h0);
+    }
+
+    private static void GqaUnitWorker(int tid, int nThreads, void* state)
+    {
+        ref var s = ref *(GqaTask*)state;
+        for (var u = tid; u < s.Units; u += nThreads)
+            ComputeGqaUnit(ref s, u);
+    }
+
     private static void GqaWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(GqaTask*)state;
@@ -2331,6 +2511,22 @@ public static unsafe class CpuTensorOps
             NHeads = nHeads, HeadsPerKv = nHeads / nKvHeads, HeadDim = headDim,
             KvStride = nKvHeads * headDim, StartPos = startPos, EndPos = endPos, Scale = scale
         };
+
+        // Shared-KV path: query heads grouped by KV head. The stack score buffer bounds the attended length.
+        if (attendLen <= 2048 && headDim % 32 == 0 && nHeads % nKvHeads == 0 && Avx2.IsSupported && Fma.IsSupported)
+        {
+            task.UnitsPerKv = GqaUnitsPerKv(task.HeadsPerKv, nKvHeads);
+            task.Units = task.UnitsPerKv * nKvHeads;
+            if (threads <= 1 || task.Units <= 2 || attendLen * nHeads < 1024)
+            {
+                for (var u = 0; u < task.Units; u++) ComputeGqaUnit(ref task, u);
+            }
+            else
+            {
+                CpuWorkerPool.Shared.Run(Math.Min(threads, task.Units), &GqaUnitWorker, &task);
+            }
+            return;
+        }
 
         // Avoid waking all workers across CCDs for tiny < 10 us attention steps.
         if (threads <= 1 || nHeads <= 2 || attendLen * nHeads < 1024)
