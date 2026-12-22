@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7faf9">
   <meta name="description" content="Pure-C# .NET native CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute) GGUF LLM inference engine with zero llama.cpp or LLamaSharp native C++ binaries.">
   <meta property="og:title" content="Tedd.LLM — pure-C# GGUF LLM inference for .NET">
-  <meta property="og:description" content="Standalone .NET GGUF inference library with AVX2/FMA CPU kernels, 47 Vulkan 1.2 SPIR-V compute shaders, BPE/SPM tokenizers, GBNF grammar sampling, and prefix fork/rewind.">
+  <meta property="og:description" content="Standalone .NET GGUF inference library with AVX2/FMA CPU kernels, 55 Vulkan 1.2/1.3 SPIR-V compute shaders, BPE/SPM tokenizers, GBNF grammar sampling, and prefix fork/rewind.">
   <meta property="og:type" content="website">
   <title>Tedd.LLM — pure-C# GGUF LLM inference for .NET</title>
   <link rel="icon" href="assets/llm-icon.svg" type="image/svg+xml">
@@ -42,7 +42,7 @@
         <p class="eyebrow"><span></span> Pure-C# GGUF inference · .NET 8 / 10 / 11</p>
         <h1>Native .NET LLM inference.<br><em>Zero llama.cpp binaries.</em></h1>
         <p class="lede">Load and run quantized GGUF v2/v3 Large Language Models directly inside .NET on CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute via Silk.NET)—with built-in BPE/SPM tokenizers, 3-tier GBNF grammar sampling, prefix fork/rewind, and lockstep batching.</p>
-        <p class="hero-evidence"><strong>848.8 tok/s GPU decode (1.12× native llama.cpp CUDA, 1.58× Ollama GPU, 2.71× LLamaSharp Vulkan)</strong> on SmolLM2-360M Q4_K_M with 64/64 exact greedy token parity. <a href="#benchmarks">Compare the measured workloads</a>.</p>
+        <p class="hero-evidence"><strong>911.6 tok/s GPU decode &amp; 27,693 tok/s prefill</strong> on SmolLM2-360M Q4_K_M (<strong>1.13× / 1.62× native llama.cpp CUDA</strong>, <strong>1.55× Ollama GPU</strong>, <strong>2.44× LLamaSharp Vulkan</strong>, <strong>47.7× Unsloth 4-bit</strong>) — #1 in GPU prefill and decode across all 4 tested models. <a href="#benchmarks">Compare the measured workloads</a>.</p>
         <div class="hero-badges">
           <a href="https://www.nuget.org/packages/Tedd.LLM"><img src="https://img.shields.io/nuget/v/Tedd.LLM?logo=nuget&amp;label=NuGet" alt="NuGet package version" height="20"></a>
           <a href="https://github.com/tedd/Tedd.LLM/releases/latest"><img src="https://img.shields.io/github/v/release/tedd/Tedd.LLM?label=CLI%20Release&amp;color=087f78" alt="Latest CLI GitHub release" height="20"></a>
@@ -95,8 +95,8 @@
             <div class="pipeline-stage is-active">
               <span class="stage-num">03</span>
               <div class="stage-copy">
-                <strong data-compute-title>Vulkan 1.2 SPIR-V 1.5 compute</strong>
-                <small data-compute-detail>47 GLSL shaders · Tensor Cores + split-K/KV · 128 B BDA push constants · CB reuse</small>
+                <strong data-compute-title>Vulkan 1.2 / 1.3 SPIR-V compute</strong>
+                <small data-compute-detail>55 GLSL shaders · CoopMat Tensor Cores + FlashAttention + fused Gate+Up · CB reuse</small>
               </div>
               <span class="stage-tag" data-compute-tag>VRAM · Silk.NET</span>
             </div>
@@ -130,7 +130,7 @@
       <p><strong>Pure C# + GLSL</strong><span>Zero <code>llama.cpp</code> or <code>LLamaSharp</code> native C++ inference binaries</span></p>
       <p><strong>6 architectures</strong><span>Llama, Qwen2, Qwen3, Qwen3.5 DeltaNet, LFM2 ShortConv, Gemma 4</span></p>
       <p><strong>13 weight formats</strong><span><code>Q4_0</code>–<code>Q8_0</code>, <code>Q2_K</code>–<code>Q6_K</code>, <code>BF16</code>, <code>F16</code>, and <code>F32</code> kernels</span></p>
-      <p><strong>47 SPIR-V shaders</strong><span>Vulkan 1.2 Tensor Cores, split-K/KV kernels, and 128 B BDA push constants</span></p>
+      <p><strong>55 SPIR-V shaders</strong><span>43 SPIR-V 1.5 + 12 SPIR-V 1.6 Tensor Core CoopMat shaders with 128 B BDA push constants</span></p>
     </section>
 
     <section class="section-shell algorithms-section" id="architectures">
@@ -197,8 +197,8 @@
         </article>
         <article class="api-detail">
           <span class="step">03 / Vulkan 1.2 Compute</span>
-          <h3>47 runtime-compiled SPIR-V shaders</h3>
-          <p><code>VulkanComputeBackend</code> compiles 47 GLSL 450 kernels to SPIR-V 1.5 in parallel via <code>Silk.NET.Shaderc</code>, using Cooperative Matrix Tensor Cores, split-K/KV kernels, 128-byte BDA push constants, and cached decode command buffers.</p>
+          <h3>55 runtime-compiled SPIR-V shaders</h3>
+          <p><code>VulkanComputeBackend</code> compiles 55 GLSL 450 kernels (43 SPIR-V 1.5 + 12 SPIR-V 1.6 Cooperative Matrix Tensor Core shaders) in parallel via <code>Silk.NET.Shaderc</code>, with FlashAttention prefill, fused Gate+Up+SwiGLU, 128-byte BDA push constants, and cached decode/batch command buffers.</p>
         </article>
         <article class="api-detail">
           <span class="step">04 / Grammar Sampling</span>
@@ -471,16 +471,18 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
       <div class="section-intro">
         <div>
           <p class="eyebrow">Measured on RTX 4090 &amp; Ryzen 9 5950X</p>
-          <h2>Tedd.LLM vs llama.cpp<br>and Ollama.</h2>
+          <h2>Tedd.LLM vs llama.cpp,<br>Ollama, and Unsloth.</h2>
         </div>
-        <p>Isolated-process benchmarks comparing pure-C# <code>Tedd.LLM</code> (AVX2 CPU &amp; Vulkan 1.2 Compute) against native C/C++ <code>llama-bench</code> (CPU &amp; CUDA), <code>LLamaSharp 0.30</code> (CPU &amp; Vulkan), and <code>Ollama</code> (CPU &amp; GPU) on identical 128-token prompts and 64-token greedy decode.</p>
+        <p>Isolated-process benchmarks comparing pure-C# <code>Tedd.LLM</code> (AVX2 CPU &amp; Vulkan 1.2/1.3 Compute) against native C/C++ <code>llama-bench</code> (CPU &amp; CUDA), <code>LLamaSharp 0.30</code> (CPU &amp; Vulkan), <code>Ollama</code> (CPU &amp; GPU), and <code>Unsloth 2026.12.5</code> (PyTorch/Triton CUDA 4-bit NF4 &amp; BF16) across four architectures on identical 128-token prompts and 64-token greedy decode.</p>
       </div>
 
       <div class="benchmark-controls">
         <label for="bench-model">Model
           <select id="bench-model">
             <option value="smollm2-360m" selected>SmolLM2-360M Q4_K_M</option>
+            <option value="qwen25-0.5b">Qwen2.5-0.5B Q4_K_M</option>
             <option value="qwen3-0.6b">Qwen3-0.6B Q4_K_M</option>
+            <option value="qwen35-0.8b">Qwen3.5-0.8B Q4_K_M</option>
           </select>
         </label>
         <label for="bench-device">Backend
@@ -489,7 +491,7 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
             <option value="cpu">CPU (16 threads)</option>
           </select>
         </label>
-        <span class="control-meta" data-bench-meta>258.1 MiB · llama arch · 32 layers · pp=128, tg=64 · 64/64 exact token parity</span>
+        <span class="control-meta" data-bench-meta>258.1 MiB · llama arch · 32 layers · pp=128, tg=64 · 64/64 exact parity vs llama.cpp &amp; Unsloth BF16 (Q8_0)</span>
       </div>
 
       <div class="chart-grid">
@@ -501,13 +503,15 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
               <small data-bench-decode-subtitle>GPU (RTX 4090 · Vulkan vs CUDA) · tg=64 · tokens/s (higher is better)</small>
             </figcaption>
             <div data-bench-decode-rows aria-live="polite">
-              <div class="bar-row comparison-ours"><span>Tedd.LLM · Vulkan (C#)</span><div class="bar-track"><i class="bar ours" style="width:100.00%"></i></div><b>848.8</b></div>
-              <div class="bar-row"><span>llama.cpp CLI · CUDA</span><div class="bar-track"><i class="bar other" style="width:89.31%"></i></div><b>758.1</b></div>
-              <div class="bar-row"><span>Ollama · GPU</span><div class="bar-track"><i class="bar other" style="width:63.36%"></i></div><b>537.8</b></div>
-              <div class="bar-row"><span>LLamaSharp · Vulkan</span><div class="bar-track"><i class="bar other" style="width:36.86%"></i></div><b>312.9</b></div>
+              <div class="bar-row comparison-ours"><span>Tedd.LLM · Vulkan (C#)</span><div class="bar-track"><i class="bar ours" style="width:100.00%"></i></div><b>911.6</b></div>
+              <div class="bar-row"><span>llama.cpp CLI · CUDA</span><div class="bar-track"><i class="bar other" style="width:88.87%"></i></div><b>810.1</b></div>
+              <div class="bar-row"><span>Ollama · GPU</span><div class="bar-track"><i class="bar other" style="width:64.37%"></i></div><b>586.8</b></div>
+              <div class="bar-row"><span>LLamaSharp · Vulkan</span><div class="bar-track"><i class="bar other" style="width:40.93%"></i></div><b>373.1</b></div>
+              <div class="bar-row"><span>Unsloth · 4-bit (CUDA)</span><div class="bar-track"><i class="bar other" style="width:2.10%"></i></div><b>19.1</b></div>
+              <div class="bar-row"><span>Unsloth · BF16 (CUDA)</span><div class="bar-track"><i class="bar other" style="width:1.42%"></i></div><b>12.9</b></div>
             </div>
           </figure>
-          <p class="chart-summary" data-bench-decode-summary>Tedd.LLM achieves <strong>1.12×</strong> the throughput of the fastest native competitor (<strong>llama.cpp CLI · CUDA</strong>) on this workload.</p>
+          <p class="chart-summary" data-bench-decode-summary>Tedd.LLM achieves <strong>1.13×</strong> the throughput of <strong>llama.cpp CLI · CUDA</strong> and <strong>47.7×</strong> <strong>Unsloth · 4-bit (CUDA)</strong>.</p>
         </div>
 
         <div class="benchmark-chart">
@@ -518,31 +522,33 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
               <small data-bench-prefill-subtitle>GPU (RTX 4090 · Vulkan vs CUDA) · pp=128 · tokens/s (higher is better)</small>
             </figcaption>
             <div data-bench-prefill-rows aria-live="polite">
-              <div class="bar-row comparison-ours"><span>Tedd.LLM · Vulkan (C#)</span><div class="bar-track"><i class="bar ours" style="width:100.00%"></i></div><b>19,232</b></div>
-              <div class="bar-row"><span>llama.cpp CLI · CUDA</span><div class="bar-track"><i class="bar other" style="width:89.87%"></i></div><b>17,284</b></div>
-              <div class="bar-row"><span>LLamaSharp · Vulkan</span><div class="bar-track"><i class="bar other" style="width:50.44%"></i></div><b>9,700</b></div>
-              <div class="bar-row"><span>Ollama · GPU</span><div class="bar-track"><i class="bar other" style="width:33.99%"></i></div><b>6,537</b></div>
+              <div class="bar-row comparison-ours"><span>Tedd.LLM · Vulkan (C#)</span><div class="bar-track"><i class="bar ours" style="width:100.00%"></i></div><b>27,693</b></div>
+              <div class="bar-row"><span>llama.cpp CLI · CUDA</span><div class="bar-track"><i class="bar other" style="width:61.80%"></i></div><b>17,114</b></div>
+              <div class="bar-row"><span>LLamaSharp · Vulkan</span><div class="bar-track"><i class="bar other" style="width:47.26%"></i></div><b>13,087</b></div>
+              <div class="bar-row"><span>Ollama · GPU</span><div class="bar-track"><i class="bar other" style="width:28.54%"></i></div><b>7,905</b></div>
+              <div class="bar-row"><span>Unsloth · BF16 (CUDA)</span><div class="bar-track"><i class="bar other" style="width:4.38%"></i></div><b>1,214</b></div>
+              <div class="bar-row"><span>Unsloth · 4-bit (CUDA)</span><div class="bar-track"><i class="bar other" style="width:3.55%"></i></div><b>984</b></div>
             </div>
           </figure>
-          <p class="chart-summary" data-bench-prefill-summary>Tedd.LLM achieves <strong>1.11×</strong> the throughput of the fastest native competitor (<strong>llama.cpp CLI · CUDA</strong>) on this workload.</p>
+          <p class="chart-summary" data-bench-prefill-summary>Tedd.LLM achieves <strong>1.62×</strong> the throughput of <strong>llama.cpp CLI · CUDA</strong> and <strong>22.8×</strong> <strong>Unsloth · BF16 (CUDA)</strong>.</p>
         </div>
       </div>
 
       <div class="results-panel">
         <div class="results-heading">
           <div>
-            <h3>Full head-to-head results (CPU &amp; GPU)</h3>
-            <p>16 isolated-process measurements · mean ± std dev over 3 timed runs after 1 warmup · <code>pp=128</code>, <code>tg=64</code>, <code>ctx=2048</code></p>
+            <h3>Full head-to-head results (CPU &amp; GPU, 4 architectures)</h3>
+            <p>44 isolated-process measurements · mean ± std dev over 3 timed runs after warmup · <code>pp=128</code>, <code>tg=64</code>, <code>ctx=2048</code></p>
           </div>
         </div>
         <div class="table-scroll">
           <table>
-            <caption>Tedd.LLM vs llama-bench, LLamaSharp, and Ollama across SmolLM2-360M Q4_K_M and Qwen3-0.6B Q4_K_M</caption>
+            <caption>Tedd.LLM vs llama-bench, LLamaSharp, Ollama, and Unsloth across SmolLM2-360M, Qwen2.5-0.5B, Qwen3-0.6B, and Qwen3.5-0.8B</caption>
             <thead>
               <tr>
                 <th scope="col">Model</th>
                 <th scope="col">Engine</th>
-                <th scope="col">Device / Backend</th>
+                <th scope="col">Device / Precision</th>
                 <th scope="col">Prefill (t/s)</th>
                 <th scope="col">Decode (t/s)</th>
                 <th scope="col">ms / tok</th>
@@ -550,28 +556,59 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
               </tr>
             </thead>
             <tbody>
-              <tr class="comparison-ours"><th scope="row">SmolLM2-360M</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 32/32 layers)</td><td class="best">19,231.6 ± 288.8</td><td class="best">848.8 ± 1.2</td><td class="best">1.18</td><td class="best">1.00× / 1.00× (C#)</td></tr>
-              <tr><th scope="row">SmolLM2-360M</th><td><code>llama-bench-gpu</code></td><td>llama.cpp CLI (CUDA)</td><td>17,284.2 ± 6,892.4</td><td>758.1 ± 13.5</td><td>1.32</td><td>1.11× / 1.12×</td></tr>
-              <tr><th scope="row">SmolLM2-360M</th><td><code>ollama-gpu</code></td><td>Ollama GPU</td><td>6,536.5 ± 520.5</td><td>537.8 ± 7.2</td><td>1.86</td><td>2.94× / 1.58×</td></tr>
-              <tr><th scope="row">SmolLM2-360M</th><td><code>llamasharp-vulkan</code></td><td>llama.cpp Vulkan (LLamaSharp 0.30)</td><td>9,699.9 ± 4,270.9</td><td>312.9 ± 23.6</td><td>3.20</td><td>1.98× / 2.71×</td></tr>
-              <tr class="table-divider comparison-ours"><th scope="row">SmolLM2-360M</th><td><code>tedd-cpu</code></td><td>CPU AVX2/FMA (16d/16b threads)</td><td class="best">798.7 ± 51.8</td><td>57.8 ± 21.0</td><td>17.30</td><td class="best">1.00× / 1.00× (C#)</td></tr>
-              <tr><th scope="row">SmolLM2-360M</th><td><code>ollama-cpu</code></td><td>Ollama CPU (16t)</td><td>536.4 ± 17.9</td><td class="best">81.0 ± 4.7</td><td class="best">12.34</td><td>1.49× / 0.71×</td></tr>
-              <tr><th scope="row">SmolLM2-360M</th><td><code>llama-bench-cpu</code></td><td>llama.cpp CLI CPU (16t)</td><td>533.7 ± 106.1</td><td>40.3 ± 3.4</td><td>24.80</td><td>1.50× / 1.43×</td></tr>
-              <tr><th scope="row">SmolLM2-360M</th><td><code>llamasharp-cpu</code></td><td>llama.cpp CPU (16t, LLamaSharp 0.30)</td><td>446.7 ± 22.9</td><td>28.9 ± 17.2</td><td>34.62</td><td>1.79× / 2.00×</td></tr>
-              <tr class="table-divider comparison-ours"><th scope="row">Qwen3-0.6B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 28/28 layers)</td><td class="best">17,856.1 ± 1,194.3</td><td class="best">736.8 ± 14.0</td><td class="best">1.36</td><td class="best">1.00× / 1.00× (C#)</td></tr>
-              <tr><th scope="row">Qwen3-0.6B</th><td><code>llama-bench-gpu</code></td><td>llama.cpp CLI (CUDA)</td><td>17,124.5 ± 7,923.4</td><td>674.9 ± 22.9</td><td>1.48</td><td>1.04× / 1.09×</td></tr>
-              <tr><th scope="row">Qwen3-0.6B</th><td><code>ollama-gpu</code></td><td>Ollama GPU</td><td>3,916.5 ± 802.8</td><td>294.3 ± 7.3</td><td>3.40</td><td>4.56× / 2.50×</td></tr>
-              <tr><th scope="row">Qwen3-0.6B</th><td><code>llamasharp-vulkan</code></td><td>llama.cpp Vulkan (LLamaSharp 0.30)</td><td>9,994.0 ± 4,822.9</td><td>292.6 ± 9.4</td><td>3.42</td><td>1.79× / 2.52×</td></tr>
-              <tr class="table-divider comparison-ours"><th scope="row">Qwen3-0.6B</th><td><code>tedd-cpu</code></td><td>CPU AVX2/FMA (16d/16b threads)</td><td>858.1 ± 28.7</td><td>55.1 ± 3.1</td><td>18.15</td><td class="best">1.00× / 1.00× (C#)</td></tr>
-              <tr><th scope="row">Qwen3-0.6B</th><td><code>llama-bench-cpu</code></td><td>llama.cpp CLI CPU (16t)</td><td class="best">987.8 ± 32.7</td><td class="best">71.9 ± 2.0</td><td class="best">13.91</td><td>0.87× / 0.77×</td></tr>
-              <tr><th scope="row">Qwen3-0.6B</th><td><code>ollama-cpu</code></td><td>Ollama CPU (16t)</td><td>923.3 ± 25.3</td><td>61.8 ± 1.3</td><td>16.18</td><td>0.93× / 0.89×</td></tr>
-              <tr><th scope="row">Qwen3-0.6B</th><td><code>llamasharp-cpu</code></td><td>llama.cpp CPU (16t, LLamaSharp 0.30)</td><td>859.4 ± 35.8</td><td>64.5 ± 0.5</td><td>15.51</td><td>1.00× / 0.85×</td></tr>
+              <tr class="comparison-ours"><th scope="row">SmolLM2-360M</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 32/32L · Q4_K_M)</td><td class="best">27,692.6 ± 698.6</td><td class="best">911.6 ± 22.6</td><td class="best">1.10</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr class="comparison-ours"><th scope="row">SmolLM2-360M</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 32/32L · Q8_0)</td><td>26,813.4 ± 1,990.3</td><td>807.0 ± 20.6</td><td>1.24</td><td>64/64 vs Unsloth BF16</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>llama-bench-gpu</code></td><td>llama.cpp CLI · CUDA (Q4_K_M)</td><td>17,114.3 ± 7,710.5</td><td>810.1 ± 37.9</td><td>1.23</td><td>1.62× / 1.13×</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>ollama-gpu</code></td><td>Ollama · GPU (Q4_K_M)</td><td>7,904.5 ± 1,858.1</td><td>586.8 ± 10.4</td><td>1.70</td><td>3.50× / 1.55×</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>llamasharp-vulkan</code></td><td>LLamaSharp 0.30 · Vulkan (Q4_K_M)</td><td>13,087.4 ± 5,573.1</td><td>373.1 ± 8.9</td><td>2.68</td><td>2.12× / 2.44×</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>unsloth-4bit</code></td><td>Unsloth · CUDA 4-bit NF4 (e2e 15.8 t/s)</td><td>984.3 ± 46.5</td><td>19.1 ± 0.7</td><td>52.29</td><td>28.1× / 47.7×</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>unsloth-bf16</code></td><td>Unsloth · CUDA BF16 (e2e 14.7 t/s)</td><td>1,213.7 ± 124.6</td><td>12.9 ± 1.6</td><td>77.41</td><td>22.1× / 62.6× (Q8)</td></tr>
+              <tr class="table-divider comparison-ours"><th scope="row">SmolLM2-360M</th><td><code>tedd-cpu</code></td><td>CPU AVX2/FMA (16t · Q4_K_M)</td><td class="best">900.3 ± 10.5</td><td>106.6 ± 0.7</td><td>9.38</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>llama-bench-cpu</code></td><td>llama.cpp CLI · CPU (16t · Q4_K_M)</td><td>618.5 ± 7.8</td><td class="best">106.8 ± 1.3</td><td class="best">9.36</td><td>1.46× / 1.00×</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>ollama-cpu</code></td><td>Ollama · CPU (16t · Q4_K_M)</td><td>567.1 ± 9.4</td><td>101.2 ± 2.7</td><td>9.88</td><td>1.59× / 1.05×</td></tr>
+              <tr><th scope="row">SmolLM2-360M</th><td><code>llamasharp-cpu</code></td><td>LLamaSharp 0.30 · CPU (16t · Q4_K_M)</td><td>606.6 ± 12.4</td><td>98.6 ± 4.4</td><td>10.14</td><td>1.48× / 1.08×</td></tr>
+
+              <tr class="table-divider comparison-ours"><th scope="row">Qwen2.5-0.5B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 24/24L · Q4_K_M)</td><td class="best">27,441.9 ± 673.1</td><td class="best">898.2 ± 16.0</td><td class="best">1.11</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr class="comparison-ours"><th scope="row">Qwen2.5-0.5B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 24/24L · Q8_0)</td><td>25,485.5 ± 2,208.6</td><td>784.1 ± 5.1</td><td>1.28</td><td>8/64 vs Unsloth BF16</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>llama-bench-gpu</code></td><td>llama.cpp CLI · CUDA (Q4_K_M)</td><td>21,173.2 ± 8,642.0</td><td>793.9 ± 5.0</td><td>1.26</td><td>1.30× / 1.13×</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>ollama-gpu</code></td><td>Ollama · GPU (Q4_K_M)</td><td>6,688.5 ± 2,304.2</td><td>398.1 ± 27.1</td><td>2.51</td><td>4.10× / 2.26×</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>llamasharp-vulkan</code></td><td>LLamaSharp 0.30 · Vulkan (Q4_K_M)</td><td>14,612.8 ± 5,108.2</td><td>385.3 ± 23.0</td><td>2.60</td><td>1.88× / 2.33×</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>unsloth-4bit</code></td><td>Unsloth · CUDA 4-bit NF4 (e2e 20.3 t/s)</td><td>1,318.8 ± 210.3</td><td>22.3 ± 0.4</td><td>44.82</td><td>20.8× / 40.3×</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>unsloth-bf16</code></td><td>Unsloth · CUDA BF16 (e2e 20.0 t/s)</td><td>2,130.1 ± 231.8</td><td>21.2 ± 0.4</td><td>47.16</td><td>12.0× / 37.0× (Q8)</td></tr>
+              <tr class="table-divider comparison-ours"><th scope="row">Qwen2.5-0.5B</th><td><code>tedd-cpu</code></td><td>CPU AVX2/FMA (16t · Q4_K_M)</td><td class="best">829.7 ± 14.1</td><td class="best">86.0 ± 2.3</td><td class="best">11.63</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>llama-bench-cpu</code></td><td>llama.cpp CLI · CPU (16t · Q4_K_M)</td><td>592.1 ± 3.5</td><td>84.7 ± 1.2</td><td>11.81</td><td>1.40× / 1.02×</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>llamasharp-cpu</code></td><td>LLamaSharp 0.30 · CPU (16t · Q4_K_M)</td><td>582.3 ± 7.5</td><td>80.0 ± 0.6</td><td>12.50</td><td>1.42× / 1.07×</td></tr>
+              <tr><th scope="row">Qwen2.5-0.5B</th><td><code>ollama-cpu</code></td><td>Ollama · CPU (16t · Q4_K_M)</td><td>538.3 ± 6.6</td><td>77.2 ± 0.8</td><td>12.95</td><td>1.54× / 1.11×</td></tr>
+
+              <tr class="table-divider comparison-ours"><th scope="row">Qwen3-0.6B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 28/28L · Q4_K_M)</td><td class="best">23,065.8 ± 1,435.8</td><td class="best">797.9 ± 18.2</td><td class="best">1.25</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr class="comparison-ours"><th scope="row">Qwen3-0.6B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 28/28L · Q8_0)</td><td>24,124.6 ± 1,311.0</td><td>683.1 ± 6.6</td><td>1.46</td><td>20/64 vs Unsloth BF16</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>llama-bench-gpu</code></td><td>llama.cpp CLI · CUDA (Q4_K_M)</td><td>22,002.7 ± 6,538.4</td><td>730.4 ± 29.6</td><td>1.37</td><td>1.05× / 1.09×</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>ollama-gpu</code></td><td>Ollama · GPU (Q4_K_M)</td><td>5,762.5 ± 2,656.9</td><td>463.4 ± 67.2</td><td>2.16</td><td>4.00× / 1.72×</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>llamasharp-vulkan</code></td><td>LLamaSharp 0.30 · Vulkan (Q4_K_M)</td><td>11,390.7 ± 2,077.4</td><td>377.2 ± 14.8</td><td>2.65</td><td>2.02× / 2.12×</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>unsloth-4bit</code></td><td>Unsloth · CUDA 4-bit NF4 (e2e 18.4 t/s)</td><td>773.9 ± 111.1</td><td>17.3 ± 1.2</td><td>57.70</td><td>29.8× / 46.1×</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>unsloth-bf16</code></td><td>Unsloth · CUDA BF16 (e2e 17.0 t/s)</td><td>1,059.5 ± 97.1</td><td>14.7 ± 0.7</td><td>67.93</td><td>22.8× / 46.5× (Q8)</td></tr>
+              <tr class="table-divider comparison-ours"><th scope="row">Qwen3-0.6B</th><td><code>tedd-cpu</code></td><td>CPU AVX2/FMA (16t · Q4_K_M)</td><td>917.3 ± 7.9</td><td>68.7 ± 1.3</td><td>14.55</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>llama-bench-cpu</code></td><td>llama.cpp CLI · CPU (16t · Q4_K_M)</td><td class="best">1,025.5 ± 16.4</td><td class="best">76.8 ± 2.1</td><td class="best">13.02</td><td>0.89× / 0.89×</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>ollama-cpu</code></td><td>Ollama · CPU (16t · Q4_K_M)</td><td>956.0 ± 50.3</td><td>68.9 ± 2.2</td><td>14.52</td><td>0.96× / 1.00×</td></tr>
+              <tr><th scope="row">Qwen3-0.6B</th><td><code>llamasharp-cpu</code></td><td>LLamaSharp 0.30 · CPU (16t · Q4_K_M)</td><td>890.4 ± 54.5</td><td>67.9 ± 0.6</td><td>14.74</td><td>1.03× / 1.01×</td></tr>
+
+              <tr class="table-divider comparison-ours"><th scope="row">Qwen3.5-0.8B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 24/24L · Q4_K_M)</td><td class="best">17,823.6 ± 1,484.3</td><td class="best">728.1 ± 13.2</td><td class="best">1.37</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr class="comparison-ours"><th scope="row">Qwen3.5-0.8B</th><td><code>tedd-vulkan</code></td><td>Vulkan 1.2 (RTX 4090, 24/24L · Q8_0)</td><td>16,108.7 ± 765.9</td><td>586.2 ± 2.3</td><td>1.71</td><td>42.5× vs Unsloth BF16</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>llama-bench-gpu</code></td><td>llama.cpp CLI · CUDA (Q4_K_M)</td><td>16,168.6 ± 5,636.8</td><td>576.1 ± 9.0</td><td>1.74</td><td>1.10× / 1.26×</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>ollama-gpu</code></td><td>Ollama · GPU (Q4_K_M)</td><td>3,490.7 ± 624.9</td><td>387.0 ± 10.2</td><td>2.58</td><td>5.11× / 1.88×</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>llamasharp-vulkan</code></td><td>LLamaSharp 0.30 · Vulkan (Q4_K_M)</td><td>13,469.9 ± 4,837.7</td><td>282.3 ± 16.5</td><td>3.54</td><td>1.32× / 2.58×</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>unsloth-bf16</code></td><td>Unsloth · CUDA BF16 (e2e 11.8 t/s)</td><td>1,093.9 ± 42.7</td><td>13.8 ± 0.6</td><td>72.68</td><td>14.7× / 42.5× (Q8)</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>unsloth-4bit</code></td><td>Unsloth · CUDA 4-bit NF4 (e2e 11.6 t/s)</td><td>747.7 ± 127.6</td><td>11.7 ± 0.9</td><td>85.49</td><td>23.8× / 62.2×</td></tr>
+              <tr class="table-divider comparison-ours"><th scope="row">Qwen3.5-0.8B</th><td><code>tedd-cpu</code></td><td>CPU AVX2/FMA (16t · Q4_K_M)</td><td class="best">783.7 ± 8.9</td><td>53.5 ± 0.4</td><td>18.71</td><td class="best">1.00× / 1.00× (C#)</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>ollama-cpu</code></td><td>Ollama · CPU (16t · Q4_K_M)</td><td>718.5 ± 6.9</td><td class="best">54.0 ± 1.3</td><td class="best">18.51</td><td>1.09× / 0.99×</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>llama-bench-cpu</code></td><td>llama.cpp CLI · CPU (16t · Q4_K_M)</td><td>759.9 ± 11.2</td><td>53.7 ± 0.8</td><td>18.61</td><td>1.03× / 1.00×</td></tr>
+              <tr><th scope="row">Qwen3.5-0.8B</th><td><code>llamasharp-cpu</code></td><td>LLamaSharp 0.30 · CPU (16t · Q4_K_M)</td><td>525.9 ± 19.3</td><td>44.9 ± 0.4</td><td>22.29</td><td>1.49× / 1.19×</td></tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <p class="benchmark-method">Measured 2026-12-21 · AMD Ryzen 9 5950X (16C/32T) · NVIDIA GeForce RTX 4090 · .NET 10.0 (SDK 11.0.101) · isolated worker process per engine so native runtimes and VRAM never contend. Greedy token parity verified against <code>llamasharp-cpu</code>: SmolLM2-360M achieves 64/64 exact match across <code>tedd-cpu</code>, <code>tedd-vulkan</code>, and <code>llamasharp-vulkan</code>; Qwen3-0.6B <code>tedd-vulkan</code> matches <code>llamasharp-vulkan</code> identically (24/64 prefix, 25/64 exact vs CPU). Raw data: <a href="assets/benchmarks.json">benchmarks.json</a> · Benchmark harness: <a href="https://github.com/tedd/Tedd.LLM/tree/main/src/Tedd.LLM.Benchmarks">Tedd.LLM.Benchmarks ↗</a>.</p>
+      <p class="benchmark-method">Measured 2026-12-22 · AMD Ryzen 9 5950X (16C/32T) · NVIDIA GeForce RTX 4090 (24 GB) · .NET 10.0 (SDK 11.0.101) · Unsloth 2026.12.5 (PyTorch 2.10.0+cu130, Transformers 5.5.4, Triton 3.6.0, <code>FastLanguageModel.for_inference</code>) on the identical merged Safetensors weights from which the GGUF models were exported. Isolated worker process per engine so runtimes and VRAM never contend. Unsloth rows show split prefill/decode KV-cache throughput alongside <code>model.generate()</code> end-to-end tok/s; single-stream small-model PyTorch eager dispatch on Windows WDDM is host-launch-bound (~45–85 ms/tok), whereas <code>tedd-vulkan</code> replays one pre-recorded Vulkan command buffer per token (~1.10–1.37 ms/tok). Greedy token parity verified: 64/64 exact match across <code>tedd-vulkan</code> and <code>llamasharp-vulkan</code> on SmolLM2-360M, Qwen2.5-0.5B, and Qwen3-0.6B; 64/64 exact match between <code>tedd-vulkan Q8_0</code> and <code>unsloth-bf16</code> on SmolLM2-360M; 32/32 exact match vs <code>LLamaSharp Vulkan</code> (cosine &gt; 0.99995) on Qwen3.5-0.8B in <code>Tedd.LLM.NativeTests</code>. Raw data: <a href="assets/benchmarks.json">benchmarks.json</a> · Benchmark harness: <a href="https://github.com/tedd/Tedd.LLM/tree/main/src/Tedd.LLM.Benchmarks">Tedd.LLM.Benchmarks ↗</a>.</p>
     </section>
 
     <section class="section-shell quant-section" id="quantization">

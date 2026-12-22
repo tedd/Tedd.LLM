@@ -14,6 +14,19 @@ A pure-C# .NET native CPU and GPU Large Language Model (LLM) inference engine an
 - **Drop-In CLI & HTTP Server (`tedd-llm`)** — Single self-contained executable supporting both **Ollama** (`serve`, `run`, `pull`, `create`, `list`, `show`, `ps`, `cp`, `rm`, `stop` + `/api/*`) and **llama.cpp** (`-m`, `-p`, `-cnv`, `-ngl`, `--grammar`, `-j`, `server`, `bench` + `/completion`, `/tokenize`, `/v1/*`).
 - **Production Serving Features** — Prefix fork/rewind, FP16 KV checkpoint serialization, lockstep multi-sequence batched decode (`ForwardBatchSingleToken`), zero-allocation `TokenToSpan` UTF-8 decoding, and 3-tier AVX2 GBNF grammar-constrained sampling.
 
+## Benchmarks (RTX 4090 & Ryzen 9 5950X)
+
+Isolated-process benchmarks (`pp=128`, `tg=64`, `ctx=2048`, `16t` CPU / RTX 4090 GPU, `Q4_K_M` GGUFs vs identical merged Safetensors on Unsloth `2026.12.5`):
+
+| Model (`Q4_K_M`) | `tedd-vulkan` (C#) | `llama-bench` (CUDA) | `Ollama` GPU | `LLamaSharp` Vulkan | `Unsloth` 4-bit / BF16 | `tedd-cpu` (C#, 16t) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **SmolLM2-360M** | **27,693 pp / 911.6 tg** | 17,114 / 810.1 | 7,905 / 586.8 | 13,087 / 373.1 | 984 / 19.1 · 1,214 / 12.9 | **900.3 pp / 106.6 tg** |
+| **Qwen2.5-0.5B** | **27,442 pp / 898.2 tg** | 21,173 / 793.9 | 6,689 / 398.1 | 14,613 / 385.3 | 1,319 / 22.3 · 2,130 / 21.2 | **829.7 pp / 86.0 tg** |
+| **Qwen3-0.6B** | **23,066 pp / 797.9 tg** | 22,003 / 730.4 | 5,763 / 463.4 | 11,391 / 377.2 | 774 / 17.3 · 1,060 / 14.7 | **917.3 pp / 68.7 tg** |
+| **Qwen3.5-0.8B** | **17,824 pp / 728.1 tg** | 16,169 / 576.1 | 3,491 / 387.0 | 13,470 / 282.3 | 748 / 11.7 · 1,094 / 13.8 | **783.7 pp / 53.5 tg** |
+
+All throughput values are tokens/second (higher is better). See interactive charts, `Q8_0` parity results (64/64 exact greedy match vs Unsloth BF16 on SmolLM2-360M at 807.0 tok/s), and full CPU/GPU tables on the [GitHub Pages site](https://tedd.github.io/Tedd.LLM/#benchmarks).
+
 ## Command-Line Drop-In Replacement (`tedd-llm`)
 
 Download precompiled self-contained binaries for Windows, Linux, and macOS from [GitHub Releases](https://github.com/tedd/Tedd.LLM/releases/latest) (also linked on the [documentation site](https://tedd.github.io/Tedd.LLM/#cli)):

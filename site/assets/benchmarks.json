@@ -1,9 +1,10 @@
 {
-  "measuredAt": "2026-12-21",
+  "measuredAt": "2026-12-22",
   "hardware": {
     "cpu": "AMD Ryzen 9 5950X (16C/32T)",
-    "gpu": "NVIDIA GeForce RTX 4090",
-    "dotnet": ".NET 10.0 (SDK 11.0.101)"
+    "gpu": "NVIDIA GeForce RTX 4090 (24 GB)",
+    "dotnet": ".NET 10.0 (SDK 11.0.101)",
+    "unsloth": "Unsloth 2026.12.5 \u00b7 PyTorch 2.10.0+cu130 \u00b7 Transformers 5.5.4 \u00b7 Triton 3.6.0"
   },
   "shape": {
     "promptTokens": 128,
@@ -17,41 +18,593 @@
     {
       "id": "smollm2-360m",
       "label": "SmolLM2-360M Q4_K_M",
+      "shortLabel": "SmolLM2-360M",
       "architecture": "llama",
       "layers": 32,
       "sizeMiB": 258.1,
-      "parityNote": "64/64 exact greedy token parity across tedd-cpu, tedd-vulkan, llamasharp-cpu, and llamasharp-vulkan",
+      "parityNote": "64/64 exact greedy parity across tedd-vulkan, tedd-cpu, llamasharp-vulkan, and llamasharp-cpu (and 64/64 exact between tedd-vulkan Q8_0 and unsloth-bf16)",
       "gpu": [
-        { "engine": "tedd-vulkan", "label": "Tedd.LLM · Vulkan (C#)", "device": "Vulkan 1.2 (RTX 4090)", "prefill": 19231.6, "prefillStd": 288.8, "decode": 848.8, "decodeStd": 1.2, "msPerTok": 1.18, "ours": true },
-        { "engine": "llama-bench-gpu", "label": "llama.cpp CLI · CUDA", "device": "llama-bench (CUDA)", "prefill": 17284.2, "prefillStd": 6892.4, "decode": 758.1, "decodeStd": 13.5, "msPerTok": 1.32, "ours": false },
-        { "engine": "ollama-gpu", "label": "Ollama · GPU", "device": "Ollama GPU", "prefill": 6536.5, "prefillStd": 520.5, "decode": 537.8, "decodeStd": 7.2, "msPerTok": 1.86, "ours": false },
-        { "engine": "llamasharp-vulkan", "label": "LLamaSharp 0.30 · Vulkan", "device": "llama.cpp Vulkan", "prefill": 9699.9, "prefillStd": 4270.9, "decode": 312.9, "decodeStd": 23.6, "msPerTok": 3.20, "ours": false }
+        {
+          "engine": "tedd-vulkan",
+          "label": "Tedd.LLM \u00b7 Vulkan (C#)",
+          "device": "Vulkan 1.2 (RTX 4090, 32/32 layers)",
+          "precision": "Q4_K_M",
+          "prefill": 27692.6,
+          "prefillStd": 698.6,
+          "decode": 911.6,
+          "decodeStd": 22.6,
+          "msPerTok": 1.1,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-gpu",
+          "label": "llama.cpp CLI \u00b7 CUDA",
+          "device": "llama.cpp CLI (CUDA)",
+          "precision": "Q4_K_M",
+          "prefill": 17114.3,
+          "prefillStd": 7710.5,
+          "decode": 810.1,
+          "decodeStd": 37.9,
+          "msPerTok": 1.23,
+          "ours": false
+        },
+        {
+          "engine": "ollama-gpu",
+          "label": "Ollama \u00b7 GPU",
+          "device": "Ollama GPU",
+          "precision": "Q4_K_M",
+          "prefill": 7904.5,
+          "prefillStd": 1858.1,
+          "decode": 586.8,
+          "decodeStd": 10.4,
+          "msPerTok": 1.7,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-vulkan",
+          "label": "LLamaSharp 0.30 \u00b7 Vulkan",
+          "device": "llama.cpp Vulkan (LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 13087.4,
+          "prefillStd": 5573.1,
+          "decode": 373.1,
+          "decodeStd": 8.9,
+          "msPerTok": 2.68,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-4bit",
+          "label": "Unsloth \u00b7 4-bit (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (4-bit NF4)",
+          "precision": "NF4 / BF16",
+          "prefill": 984.3,
+          "prefillStd": 46.5,
+          "decode": 19.1,
+          "decodeStd": 0.7,
+          "msPerTok": 52.29,
+          "generateE2e": 15.8,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-bf16",
+          "label": "Unsloth \u00b7 BF16 (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (BF16)",
+          "precision": "BF16",
+          "prefill": 1213.7,
+          "prefillStd": 124.6,
+          "decode": 12.9,
+          "decodeStd": 1.6,
+          "msPerTok": 77.41,
+          "generateE2e": 14.7,
+          "ours": false
+        }
       ],
+      "gpuQ8": {
+        "engine": "tedd-vulkan-q8_0",
+        "label": "Tedd.LLM \u00b7 Vulkan Q8_0 (C#)",
+        "device": "Vulkan 1.2 (RTX 4090, 32/32 layers, Q8_0)",
+        "precision": "Q8_0",
+        "prefill": 26813.4,
+        "prefillStd": 1990.3,
+        "decode": 807.0,
+        "decodeStd": 20.6,
+        "msPerTok": 1.24,
+        "parityVsUnslothBf16": "64/64",
+        "ours": true
+      },
       "cpu": [
-        { "engine": "tedd-cpu", "label": "Tedd.LLM · CPU (C#)", "device": "CPU AVX2/FMA (16t)", "prefill": 798.7, "prefillStd": 51.8, "decode": 57.8, "decodeStd": 21.0, "msPerTok": 17.30, "ours": true },
-        { "engine": "ollama-cpu", "label": "Ollama · CPU", "device": "Ollama CPU (16t)", "prefill": 536.4, "prefillStd": 17.9, "decode": 81.0, "decodeStd": 4.7, "msPerTok": 12.34, "ours": false },
-        { "engine": "llama-bench-cpu", "label": "llama.cpp CLI · CPU", "device": "llama-bench CPU (16t)", "prefill": 533.7, "prefillStd": 106.1, "decode": 40.3, "decodeStd": 3.4, "msPerTok": 24.80, "ours": false },
-        { "engine": "llamasharp-cpu", "label": "LLamaSharp 0.30 · CPU", "device": "llama.cpp CPU (16t)", "prefill": 446.7, "prefillStd": 22.9, "decode": 28.9, "decodeStd": 17.2, "msPerTok": 34.62, "ours": false }
+        {
+          "engine": "tedd-cpu",
+          "label": "Tedd.LLM \u00b7 CPU (C#)",
+          "device": "CPU AVX2/FMA (16d/16b threads)",
+          "precision": "Q4_K_M",
+          "prefill": 900.3,
+          "prefillStd": 10.5,
+          "decode": 106.6,
+          "decodeStd": 0.7,
+          "msPerTok": 9.38,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-cpu",
+          "label": "llama.cpp CLI \u00b7 CPU",
+          "device": "llama.cpp CLI CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 618.5,
+          "prefillStd": 7.8,
+          "decode": 106.8,
+          "decodeStd": 1.3,
+          "msPerTok": 9.36,
+          "ours": false
+        },
+        {
+          "engine": "ollama-cpu",
+          "label": "Ollama \u00b7 CPU",
+          "device": "Ollama CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 567.1,
+          "prefillStd": 9.4,
+          "decode": 101.2,
+          "decodeStd": 2.7,
+          "msPerTok": 9.88,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-cpu",
+          "label": "LLamaSharp 0.30 \u00b7 CPU",
+          "device": "llama.cpp CPU (16t, LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 606.6,
+          "prefillStd": 12.4,
+          "decode": 98.6,
+          "decodeStd": 4.4,
+          "msPerTok": 10.14,
+          "ours": false
+        }
+      ]
+    },
+    {
+      "id": "qwen25-0.5b",
+      "label": "Qwen2.5-0.5B Q4_K_M",
+      "shortLabel": "Qwen2.5-0.5B",
+      "architecture": "qwen2",
+      "layers": 24,
+      "sizeMiB": 379.4,
+      "parityNote": "64/64 exact greedy parity between tedd-vulkan and llamasharp-vulkan (tedd-vulkan Q8_0 matches 8/64 vs unsloth-bf16; unsloth-4bit matches 1/64)",
+      "gpu": [
+        {
+          "engine": "tedd-vulkan",
+          "label": "Tedd.LLM \u00b7 Vulkan (C#)",
+          "device": "Vulkan 1.2 (RTX 4090, 24/24 layers)",
+          "precision": "Q4_K_M",
+          "prefill": 27441.9,
+          "prefillStd": 673.1,
+          "decode": 898.2,
+          "decodeStd": 16.0,
+          "msPerTok": 1.11,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-gpu",
+          "label": "llama.cpp CLI \u00b7 CUDA",
+          "device": "llama.cpp CLI (CUDA)",
+          "precision": "Q4_K_M",
+          "prefill": 21173.2,
+          "prefillStd": 8642.0,
+          "decode": 793.9,
+          "decodeStd": 5.0,
+          "msPerTok": 1.26,
+          "ours": false
+        },
+        {
+          "engine": "ollama-gpu",
+          "label": "Ollama \u00b7 GPU",
+          "device": "Ollama GPU",
+          "precision": "Q4_K_M",
+          "prefill": 6688.5,
+          "prefillStd": 2304.2,
+          "decode": 398.1,
+          "decodeStd": 27.1,
+          "msPerTok": 2.51,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-vulkan",
+          "label": "LLamaSharp 0.30 \u00b7 Vulkan",
+          "device": "llama.cpp Vulkan (LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 14612.8,
+          "prefillStd": 5108.2,
+          "decode": 385.3,
+          "decodeStd": 23.0,
+          "msPerTok": 2.6,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-4bit",
+          "label": "Unsloth \u00b7 4-bit (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (4-bit NF4)",
+          "precision": "NF4 / BF16",
+          "prefill": 1318.8,
+          "prefillStd": 210.3,
+          "decode": 22.3,
+          "decodeStd": 0.4,
+          "msPerTok": 44.82,
+          "generateE2e": 20.3,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-bf16",
+          "label": "Unsloth \u00b7 BF16 (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (BF16)",
+          "precision": "BF16",
+          "prefill": 2130.1,
+          "prefillStd": 231.8,
+          "decode": 21.2,
+          "decodeStd": 0.4,
+          "msPerTok": 47.16,
+          "generateE2e": 20.0,
+          "ours": false
+        }
+      ],
+      "gpuQ8": {
+        "engine": "tedd-vulkan-q8_0",
+        "label": "Tedd.LLM \u00b7 Vulkan Q8_0 (C#)",
+        "device": "Vulkan 1.2 (RTX 4090, 24/24 layers, Q8_0)",
+        "precision": "Q8_0",
+        "prefill": 25485.5,
+        "prefillStd": 2208.6,
+        "decode": 784.1,
+        "decodeStd": 5.1,
+        "msPerTok": 1.28,
+        "parityVsUnslothBf16": "8/64",
+        "ours": true
+      },
+      "cpu": [
+        {
+          "engine": "tedd-cpu",
+          "label": "Tedd.LLM \u00b7 CPU (C#)",
+          "device": "CPU AVX2/FMA (16d/16b threads)",
+          "precision": "Q4_K_M",
+          "prefill": 829.7,
+          "prefillStd": 14.1,
+          "decode": 86.0,
+          "decodeStd": 2.3,
+          "msPerTok": 11.63,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-cpu",
+          "label": "llama.cpp CLI \u00b7 CPU",
+          "device": "llama.cpp CLI CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 592.1,
+          "prefillStd": 3.5,
+          "decode": 84.7,
+          "decodeStd": 1.2,
+          "msPerTok": 11.81,
+          "ours": false
+        },
+        {
+          "engine": "ollama-cpu",
+          "label": "Ollama \u00b7 CPU",
+          "device": "Ollama CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 538.3,
+          "prefillStd": 6.6,
+          "decode": 77.2,
+          "decodeStd": 0.8,
+          "msPerTok": 12.95,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-cpu",
+          "label": "LLamaSharp 0.30 \u00b7 CPU",
+          "device": "llama.cpp CPU (16t, LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 582.3,
+          "prefillStd": 7.5,
+          "decode": 80.0,
+          "decodeStd": 0.6,
+          "msPerTok": 12.5,
+          "ours": false
+        }
       ]
     },
     {
       "id": "qwen3-0.6b",
       "label": "Qwen3-0.6B Q4_K_M",
+      "shortLabel": "Qwen3-0.6B",
       "architecture": "qwen3",
       "layers": 28,
       "sizeMiB": 378.3,
-      "parityNote": "tedd-vulkan matches llamasharp-vulkan identically (24/64 prefix, 25/64 exact vs CPU fp32/fp16 rounding)",
+      "parityNote": "64/64 exact greedy parity between tedd-vulkan and llamasharp-vulkan (tedd-vulkan Q8_0 matches 20/64 vs unsloth-bf16; unsloth-4bit matches 3/64)",
       "gpu": [
-        { "engine": "tedd-vulkan", "label": "Tedd.LLM · Vulkan (C#)", "device": "Vulkan 1.2 (RTX 4090)", "prefill": 17856.1, "prefillStd": 1194.3, "decode": 736.8, "decodeStd": 14.0, "msPerTok": 1.36, "ours": true },
-        { "engine": "llama-bench-gpu", "label": "llama.cpp CLI · CUDA", "device": "llama-bench (CUDA)", "prefill": 17124.5, "prefillStd": 7923.4, "decode": 674.9, "decodeStd": 22.9, "msPerTok": 1.48, "ours": false },
-        { "engine": "ollama-gpu", "label": "Ollama · GPU", "device": "Ollama GPU", "prefill": 3916.5, "prefillStd": 802.8, "decode": 294.3, "decodeStd": 7.3, "msPerTok": 3.40, "ours": false },
-        { "engine": "llamasharp-vulkan", "label": "LLamaSharp 0.30 · Vulkan", "device": "llama.cpp Vulkan", "prefill": 9994.0, "prefillStd": 4822.9, "decode": 292.6, "decodeStd": 9.4, "msPerTok": 3.42, "ours": false }
+        {
+          "engine": "tedd-vulkan",
+          "label": "Tedd.LLM \u00b7 Vulkan (C#)",
+          "device": "Vulkan 1.2 (RTX 4090, 28/28 layers)",
+          "precision": "Q4_K_M",
+          "prefill": 23065.8,
+          "prefillStd": 1435.8,
+          "decode": 797.9,
+          "decodeStd": 18.2,
+          "msPerTok": 1.25,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-gpu",
+          "label": "llama.cpp CLI \u00b7 CUDA",
+          "device": "llama.cpp CLI (CUDA)",
+          "precision": "Q4_K_M",
+          "prefill": 22002.7,
+          "prefillStd": 6538.4,
+          "decode": 730.4,
+          "decodeStd": 29.6,
+          "msPerTok": 1.37,
+          "ours": false
+        },
+        {
+          "engine": "ollama-gpu",
+          "label": "Ollama \u00b7 GPU",
+          "device": "Ollama GPU",
+          "precision": "Q4_K_M",
+          "prefill": 5762.5,
+          "prefillStd": 2656.9,
+          "decode": 463.4,
+          "decodeStd": 67.2,
+          "msPerTok": 2.16,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-vulkan",
+          "label": "LLamaSharp 0.30 \u00b7 Vulkan",
+          "device": "llama.cpp Vulkan (LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 11390.7,
+          "prefillStd": 2077.4,
+          "decode": 377.2,
+          "decodeStd": 14.8,
+          "msPerTok": 2.65,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-4bit",
+          "label": "Unsloth \u00b7 4-bit (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (4-bit NF4)",
+          "precision": "NF4 / BF16",
+          "prefill": 773.9,
+          "prefillStd": 111.1,
+          "decode": 17.3,
+          "decodeStd": 1.2,
+          "msPerTok": 57.7,
+          "generateE2e": 18.4,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-bf16",
+          "label": "Unsloth \u00b7 BF16 (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (BF16)",
+          "precision": "BF16",
+          "prefill": 1059.5,
+          "prefillStd": 97.1,
+          "decode": 14.7,
+          "decodeStd": 0.7,
+          "msPerTok": 67.93,
+          "generateE2e": 17.0,
+          "ours": false
+        }
       ],
+      "gpuQ8": {
+        "engine": "tedd-vulkan-q8_0",
+        "label": "Tedd.LLM \u00b7 Vulkan Q8_0 (C#)",
+        "device": "Vulkan 1.2 (RTX 4090, 28/28 layers, Q8_0)",
+        "precision": "Q8_0",
+        "prefill": 24124.6,
+        "prefillStd": 1311.0,
+        "decode": 683.1,
+        "decodeStd": 6.6,
+        "msPerTok": 1.46,
+        "parityVsUnslothBf16": "20/64",
+        "ours": true
+      },
       "cpu": [
-        { "engine": "tedd-cpu", "label": "Tedd.LLM · CPU (C#)", "device": "CPU AVX2/FMA (16t)", "prefill": 858.1, "prefillStd": 28.7, "decode": 55.1, "decodeStd": 3.1, "msPerTok": 18.15, "ours": true },
-        { "engine": "llama-bench-cpu", "label": "llama.cpp CLI · CPU", "device": "llama-bench CPU (16t)", "prefill": 987.8, "prefillStd": 32.7, "decode": 71.9, "decodeStd": 2.0, "msPerTok": 13.91, "ours": false },
-        { "engine": "llamasharp-cpu", "label": "LLamaSharp 0.30 · CPU", "device": "llama.cpp CPU (16t)", "prefill": 859.4, "prefillStd": 35.8, "decode": 64.5, "decodeStd": 0.5, "msPerTok": 15.51, "ours": false },
-        { "engine": "ollama-cpu", "label": "Ollama · CPU", "device": "Ollama CPU (16t)", "prefill": 923.3, "prefillStd": 25.3, "decode": 61.8, "decodeStd": 1.3, "msPerTok": 16.18, "ours": false }
+        {
+          "engine": "tedd-cpu",
+          "label": "Tedd.LLM \u00b7 CPU (C#)",
+          "device": "CPU AVX2/FMA (16d/16b threads)",
+          "precision": "Q4_K_M",
+          "prefill": 917.3,
+          "prefillStd": 7.9,
+          "decode": 68.7,
+          "decodeStd": 1.3,
+          "msPerTok": 14.55,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-cpu",
+          "label": "llama.cpp CLI \u00b7 CPU",
+          "device": "llama.cpp CLI CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 1025.5,
+          "prefillStd": 16.4,
+          "decode": 76.8,
+          "decodeStd": 2.1,
+          "msPerTok": 13.02,
+          "ours": false
+        },
+        {
+          "engine": "ollama-cpu",
+          "label": "Ollama \u00b7 CPU",
+          "device": "Ollama CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 956.0,
+          "prefillStd": 50.3,
+          "decode": 68.9,
+          "decodeStd": 2.2,
+          "msPerTok": 14.52,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-cpu",
+          "label": "LLamaSharp 0.30 \u00b7 CPU",
+          "device": "llama.cpp CPU (16t, LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 890.4,
+          "prefillStd": 54.5,
+          "decode": 67.9,
+          "decodeStd": 0.6,
+          "msPerTok": 14.74,
+          "ours": false
+        }
+      ]
+    },
+    {
+      "id": "qwen35-0.8b",
+      "label": "Qwen3.5-0.8B Q4_K_M",
+      "shortLabel": "Qwen3.5-0.8B",
+      "architecture": "qwen35",
+      "layers": 24,
+      "sizeMiB": 504.8,
+      "parityNote": "32/32 exact greedy parity vs LLamaSharp Vulkan (cosine > 0.99995) in Tedd.LLM.NativeTests unified-KV hybrid recurrent verification",
+      "gpu": [
+        {
+          "engine": "tedd-vulkan",
+          "label": "Tedd.LLM \u00b7 Vulkan (C#)",
+          "device": "Vulkan 1.2 (RTX 4090, 24/24 layers)",
+          "precision": "Q4_K_M",
+          "prefill": 17823.6,
+          "prefillStd": 1484.3,
+          "decode": 728.1,
+          "decodeStd": 13.2,
+          "msPerTok": 1.37,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-gpu",
+          "label": "llama.cpp CLI \u00b7 CUDA",
+          "device": "llama.cpp CLI (CUDA)",
+          "precision": "Q4_K_M",
+          "prefill": 16168.6,
+          "prefillStd": 5636.8,
+          "decode": 576.1,
+          "decodeStd": 9.0,
+          "msPerTok": 1.74,
+          "ours": false
+        },
+        {
+          "engine": "ollama-gpu",
+          "label": "Ollama \u00b7 GPU",
+          "device": "Ollama GPU",
+          "precision": "Q4_K_M",
+          "prefill": 3490.7,
+          "prefillStd": 624.9,
+          "decode": 387.0,
+          "decodeStd": 10.2,
+          "msPerTok": 2.58,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-vulkan",
+          "label": "LLamaSharp 0.30 \u00b7 Vulkan",
+          "device": "llama.cpp Vulkan (LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 13469.9,
+          "prefillStd": 4837.7,
+          "decode": 282.3,
+          "decodeStd": 16.5,
+          "msPerTok": 3.54,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-4bit",
+          "label": "Unsloth \u00b7 4-bit (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (4-bit NF4)",
+          "precision": "NF4 / BF16",
+          "prefill": 747.7,
+          "prefillStd": 127.6,
+          "decode": 11.7,
+          "decodeStd": 0.9,
+          "msPerTok": 85.49,
+          "generateE2e": 11.6,
+          "ours": false
+        },
+        {
+          "engine": "unsloth-bf16",
+          "label": "Unsloth \u00b7 BF16 (CUDA)",
+          "device": "Unsloth 2026.12.5 \u00b7 PyTorch/Triton (BF16)",
+          "precision": "BF16",
+          "prefill": 1093.9,
+          "prefillStd": 42.7,
+          "decode": 13.8,
+          "decodeStd": 0.6,
+          "msPerTok": 72.68,
+          "generateE2e": 11.8,
+          "ours": false
+        }
+      ],
+      "gpuQ8": {
+        "engine": "tedd-vulkan-q8_0",
+        "label": "Tedd.LLM \u00b7 Vulkan Q8_0 (C#)",
+        "device": "Vulkan 1.2 (RTX 4090, 24/24 layers, Q8_0)",
+        "precision": "Q8_0",
+        "prefill": 16108.7,
+        "prefillStd": 765.9,
+        "decode": 586.2,
+        "decodeStd": 2.3,
+        "msPerTok": 1.71,
+        "parityVsUnslothBf16": "3/64",
+        "ours": true
+      },
+      "cpu": [
+        {
+          "engine": "tedd-cpu",
+          "label": "Tedd.LLM \u00b7 CPU (C#)",
+          "device": "CPU AVX2/FMA (16d/16b threads)",
+          "precision": "Q4_K_M",
+          "prefill": 783.7,
+          "prefillStd": 8.9,
+          "decode": 53.5,
+          "decodeStd": 0.4,
+          "msPerTok": 18.71,
+          "ours": true
+        },
+        {
+          "engine": "llama-bench-cpu",
+          "label": "llama.cpp CLI \u00b7 CPU",
+          "device": "llama.cpp CLI CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 759.9,
+          "prefillStd": 11.2,
+          "decode": 53.7,
+          "decodeStd": 0.8,
+          "msPerTok": 18.61,
+          "ours": false
+        },
+        {
+          "engine": "ollama-cpu",
+          "label": "Ollama \u00b7 CPU",
+          "device": "Ollama CPU (16t)",
+          "precision": "Q4_K_M",
+          "prefill": 718.5,
+          "prefillStd": 6.9,
+          "decode": 54.0,
+          "decodeStd": 1.3,
+          "msPerTok": 18.51,
+          "ours": false
+        },
+        {
+          "engine": "llamasharp-cpu",
+          "label": "LLamaSharp 0.30 \u00b7 CPU",
+          "device": "llama.cpp CPU (16t, LLamaSharp 0.30)",
+          "precision": "Q4_K_M",
+          "prefill": 525.9,
+          "prefillStd": 19.3,
+          "decode": 44.9,
+          "decodeStd": 0.4,
+          "msPerTok": 22.29,
+          "ours": false
+        }
       ]
     }
   ]

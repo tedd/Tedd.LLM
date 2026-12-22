@@ -21,8 +21,8 @@ document.querySelectorAll("[data-copy-target]").forEach((button) => {
 const backendProfiles = {
   vulkan: {
     barLabel: "Vulkan 1.2 · Full GPU Offload",
-    computeTitle: "Vulkan 1.2 SPIR-V 1.5 compute",
-    computeDetail: "47 GLSL shaders · Tensor Cores + split-K/KV · 128 B BDA push constants · CB reuse",
+    computeTitle: "Vulkan 1.2 / 1.3 SPIR-V compute",
+    computeDetail: "55 GLSL shaders · CoopMat Tensor Cores + FlashAttention + fused Gate+Up · CB reuse",
     computeTag: "VRAM · Silk.NET",
     cacheTitle: "GPU sequence slots + FP16 checkpoints",
     cacheDetail: "VRAM KV/conv/SSM slots · device-side copy/rewind · RAM checkpoint serialization",
@@ -71,39 +71,77 @@ if (toggleButtons.length) {
   });
 }
 
-// Interactive llama.cpp & Ollama benchmark comparison charts
+// Interactive llama.cpp, Ollama, and Unsloth benchmark comparison charts
 const benchModelSelect = document.getElementById("bench-model");
 const benchDeviceSelect = document.getElementById("bench-device");
 if (benchModelSelect && benchDeviceSelect) {
   const benchData = {
     "smollm2-360m": {
-      meta: "258.1 MiB · llama arch · 32 layers · pp=128, tg=64 · 64/64 exact token parity",
+      meta: "258.1 MiB · llama arch · 32 layers · pp=128, tg=64 · 64/64 exact parity vs llama.cpp & Unsloth BF16 (Q8_0)",
       gpu: [
-        { label: "Tedd.LLM · Vulkan (C#)", decode: 848.8, prefill: 19231.6, ours: true },
-        { label: "llama.cpp CLI · CUDA", decode: 758.1, prefill: 17284.2, ours: false },
-        { label: "Ollama · GPU", decode: 537.8, prefill: 6536.5, ours: false },
-        { label: "LLamaSharp · Vulkan", decode: 312.9, prefill: 9699.9, ours: false }
+        { label: "Tedd.LLM · Vulkan (C#)", decode: 911.6, prefill: 27692.6, ours: true },
+        { label: "llama.cpp CLI · CUDA", decode: 810.1, prefill: 17114.3, ours: false },
+        { label: "Ollama · GPU", decode: 586.8, prefill: 7904.5, ours: false },
+        { label: "LLamaSharp · Vulkan", decode: 373.1, prefill: 13087.4, ours: false },
+        { label: "Unsloth · 4-bit (CUDA)", decode: 19.1, prefill: 984.3, ours: false, unsloth: true },
+        { label: "Unsloth · BF16 (CUDA)", decode: 12.9, prefill: 1213.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 57.8, prefill: 798.7, ours: true },
-        { label: "Ollama · CPU", decode: 81.0, prefill: 536.4, ours: false },
-        { label: "llama.cpp CLI · CPU", decode: 40.3, prefill: 533.7, ours: false },
-        { label: "LLamaSharp · CPU", decode: 28.9, prefill: 446.7, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 106.6, prefill: 900.3, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 106.8, prefill: 618.5, ours: false },
+        { label: "Ollama · CPU", decode: 101.2, prefill: 567.1, ours: false },
+        { label: "LLamaSharp · CPU", decode: 98.6, prefill: 606.6, ours: false }
+      ]
+    },
+    "qwen25-0.5b": {
+      meta: "379.4 MiB · qwen2 arch · 24 layers · pp=128, tg=64 · 64/64 exact Vulkan parity vs LLamaSharp",
+      gpu: [
+        { label: "Tedd.LLM · Vulkan (C#)", decode: 898.2, prefill: 27441.9, ours: true },
+        { label: "llama.cpp CLI · CUDA", decode: 793.9, prefill: 21173.2, ours: false },
+        { label: "Ollama · GPU", decode: 398.1, prefill: 6688.5, ours: false },
+        { label: "LLamaSharp · Vulkan", decode: 385.3, prefill: 14612.8, ours: false },
+        { label: "Unsloth · 4-bit (CUDA)", decode: 22.3, prefill: 1318.8, ours: false, unsloth: true },
+        { label: "Unsloth · BF16 (CUDA)", decode: 21.2, prefill: 2130.1, ours: false, unsloth: true }
+      ],
+      cpu: [
+        { label: "Tedd.LLM · CPU (C#)", decode: 86.0, prefill: 829.7, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 84.7, prefill: 592.1, ours: false },
+        { label: "LLamaSharp · CPU", decode: 80.0, prefill: 582.3, ours: false },
+        { label: "Ollama · CPU", decode: 77.2, prefill: 538.3, ours: false }
       ]
     },
     "qwen3-0.6b": {
-      meta: "378.3 MiB · qwen3 arch · 28 layers · pp=128, tg=64 · matches LLamaSharp Vulkan parity",
+      meta: "378.3 MiB · qwen3 arch · 28 layers · pp=128, tg=64 · 64/64 exact Vulkan parity vs LLamaSharp",
       gpu: [
-        { label: "Tedd.LLM · Vulkan (C#)", decode: 736.8, prefill: 17856.1, ours: true },
-        { label: "llama.cpp CLI · CUDA", decode: 674.9, prefill: 17124.5, ours: false },
-        { label: "Ollama · GPU", decode: 294.3, prefill: 3916.5, ours: false },
-        { label: "LLamaSharp · Vulkan", decode: 292.6, prefill: 9994.0, ours: false }
+        { label: "Tedd.LLM · Vulkan (C#)", decode: 797.9, prefill: 23065.8, ours: true },
+        { label: "llama.cpp CLI · CUDA", decode: 730.4, prefill: 22002.7, ours: false },
+        { label: "Ollama · GPU", decode: 463.4, prefill: 5762.5, ours: false },
+        { label: "LLamaSharp · Vulkan", decode: 377.2, prefill: 11390.7, ours: false },
+        { label: "Unsloth · 4-bit (CUDA)", decode: 17.3, prefill: 773.9, ours: false, unsloth: true },
+        { label: "Unsloth · BF16 (CUDA)", decode: 14.7, prefill: 1059.5, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 55.1, prefill: 858.1, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 71.9, prefill: 987.8, ours: false },
-        { label: "LLamaSharp · CPU", decode: 64.5, prefill: 859.4, ours: false },
-        { label: "Ollama · CPU", decode: 61.8, prefill: 923.3, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 68.7, prefill: 917.3, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 76.8, prefill: 1025.5, ours: false },
+        { label: "Ollama · CPU", decode: 68.9, prefill: 956.0, ours: false },
+        { label: "LLamaSharp · CPU", decode: 67.9, prefill: 890.4, ours: false }
+      ]
+    },
+    "qwen35-0.8b": {
+      meta: "504.8 MiB · qwen35 Gated DeltaNet · 24 layers · pp=128, tg=64 · 32/32 native Vulkan parity",
+      gpu: [
+        { label: "Tedd.LLM · Vulkan (C#)", decode: 728.1, prefill: 17823.6, ours: true },
+        { label: "llama.cpp CLI · CUDA", decode: 576.1, prefill: 16168.6, ours: false },
+        { label: "Ollama · GPU", decode: 387.0, prefill: 3490.7, ours: false },
+        { label: "LLamaSharp · Vulkan", decode: 282.3, prefill: 13469.9, ours: false },
+        { label: "Unsloth · BF16 (CUDA)", decode: 13.8, prefill: 1093.9, ours: false, unsloth: true },
+        { label: "Unsloth · 4-bit (CUDA)", decode: 11.7, prefill: 747.7, ours: false, unsloth: true }
+      ],
+      cpu: [
+        { label: "Tedd.LLM · CPU (C#)", decode: 53.5, prefill: 783.7, ours: true },
+        { label: "Ollama · CPU", decode: 54.0, prefill: 718.5, ours: false },
+        { label: "llama.cpp CLI · CPU", decode: 53.7, prefill: 759.9, ours: false },
+        { label: "LLamaSharp · CPU", decode: 44.9, prefill: 525.9, ours: false }
       ]
     }
   };
@@ -134,7 +172,7 @@ if (benchModelSelect && benchDeviceSelect) {
       track.className = "bar-track";
       const bar = document.createElement("i");
       bar.className = `bar ${row.ours ? "ours" : "other"}`;
-      bar.style.width = `${(row[key] / peak * 100).toFixed(2)}%`;
+      bar.style.width = `${Math.max(1.2, row[key] / peak * 100).toFixed(2)}%`;
       track.append(bar);
       const val = document.createElement("b");
       val.textContent = formatTok(row[key]);
@@ -148,6 +186,11 @@ if (benchModelSelect && benchDeviceSelect) {
     const competitors = rows.filter((r) => !r.ours).sort((a, b) => b[key] - a[key]);
     const bestOther = competitors[0];
     const ratio = ours[key] / bestOther[key];
+    const bestUnsloth = rows.filter((r) => r.unsloth).sort((a, b) => b[key] - a[key])[0];
+    if (bestUnsloth) {
+      const uRatio = ours[key] / bestUnsloth[key];
+      return `Tedd.LLM achieves <strong>${ratio.toFixed(2)}×</strong> the throughput of <strong>${bestOther.label}</strong> and <strong>${uRatio.toFixed(1)}×</strong> <strong>${bestUnsloth.label}</strong>.`;
+    }
     return `Tedd.LLM achieves <strong>${ratio.toFixed(2)}×</strong> the throughput of the fastest native competitor (<strong>${bestOther.label}</strong>) on this workload.`;
   }
 
@@ -168,4 +211,5 @@ if (benchModelSelect && benchDeviceSelect) {
 
   benchModelSelect.addEventListener("change", updateBenchmarks);
   benchDeviceSelect.addEventListener("change", updateBenchmarks);
+  updateBenchmarks();
 }
