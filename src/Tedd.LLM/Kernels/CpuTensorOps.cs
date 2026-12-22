@@ -684,7 +684,7 @@ public static unsafe class CpuTensorOps
                         Type = type,
                         NextRow = 0
                     };
-                    pool.RunOwned(Math.Min(threads, (m + chunk - 1) / chunk), &MatVecWorker, &task);
+                    pool.RunOwned(Math.Min(threads, (m + chunk - 1) / chunk), &MatVecWorker, &task, workSharing: true);
                 }
                 return;
             }
@@ -887,7 +887,7 @@ public static unsafe class CpuTensorOps
                     OutputBatch = outputBatch, Bias = bias, K = k, M = m, TokenCount = tokenCount,
                     BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, Type = type, NextRow = 0
                 };
-                pool.RunOwned(Math.Min(Math.Max(1, threads), (m + chunk - 1) / chunk), &MatMulWorker, &mt);
+                pool.RunOwned(Math.Min(Math.Max(1, threads), (m + chunk - 1) / chunk), &MatMulWorker, &mt, workSharing: true);
                 return;
             }
 
@@ -1051,7 +1051,7 @@ public static unsafe class CpuTensorOps
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, K = k, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, NextRow = 0
             };
-            pool.RunOwned(Math.Min(Math.Max(1, threads), (totalRows + chunk - 1) / chunk), &FusedQkvWorker, &task);
+            pool.RunOwned(Math.Min(Math.Max(1, threads), (totalRows + chunk - 1) / chunk), &FusedQkvWorker, &task, workSharing: true);
         }
         finally
         {
@@ -1202,7 +1202,7 @@ public static unsafe class CpuTensorOps
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, K = k, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, NextRow = 0
             };
-            pool.RunOwned(Math.Min(Math.Max(1, threads), (totalRows + chunk - 1) / chunk), &FusedMatMul4Worker, &task);
+            pool.RunOwned(Math.Min(Math.Max(1, threads), (totalRows + chunk - 1) / chunk), &FusedMatMul4Worker, &task, workSharing: true);
         }
         finally
         {
@@ -1692,7 +1692,7 @@ public static unsafe class CpuTensorOps
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK,
                 Chunk = chunk, IsGelu = isGelu, NextRow = 0
             };
-            pool.RunOwned(Math.Min(Math.Max(1, threads), (m + chunk - 1) / chunk), &FusedGateUpWorker, &task);
+            pool.RunOwned(Math.Min(Math.Max(1, threads), (m + chunk - 1) / chunk), &FusedGateUpWorker, &task, workSharing: true);
         }
         finally
         {
@@ -2023,21 +2023,25 @@ public static unsafe class CpuTensorOps
         public int NTok;
         public int Dim;
         public float Eps;
+        private fixed long _pad[8];
+        public int NextToken;
     }
 
     private static void RmsNormBatchWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(BatchNormTask*)state;
-        var per = (s.NTok + nThreads - 1) / nThreads;
-        var t0 = tid * per;
-        if (t0 >= s.NTok) return;
-        var t1 = Math.Min(s.NTok, t0 + per);
+        const int Chunk = 4;
         var dim = s.Dim;
-        for (var t = t0; t < t1; t++)
+        while (true)
         {
-            var off = (long)t * dim;
-            if (s.Proj != null) AddInPlace(s.X + off, s.Proj + off, dim);
-            if (s.Dst != null) RmsNorm(s.X + off, s.Weight, s.Dst + off, dim, s.Eps);
+            var t0 = Interlocked.Add(ref s.NextToken, Chunk) - Chunk;
+            if (t0 >= s.NTok) return;
+            for (var t = t0; t < Math.Min(s.NTok, t0 + Chunk); t++)
+            {
+                var off = (long)t * dim;
+                if (s.Proj != null) AddInPlace(s.X + off, s.Proj + off, dim);
+                if (s.Dst != null) RmsNorm(s.X + off, s.Weight, s.Dst + off, dim, s.Eps);
+            }
         }
     }
 
@@ -2052,7 +2056,7 @@ public static unsafe class CpuTensorOps
             return;
         }
         var task = new BatchNormTask { X = src, Proj = null, Weight = weight, Dst = dst, NTok = nTok, Dim = dim, Eps = eps };
-        CpuWorkerPool.Shared.Run(Math.Min(threads, nTok), &RmsNormBatchWorker, &task);
+        CpuWorkerPool.Shared.Run(Math.Min(threads, nTok), &RmsNormBatchWorker, &task, workSharing: true);
     }
 
     /// <summary>Parallel fused residual-add + next RMSNorm: x[t] += proj[t]; dst[t] = RmsNorm(x[t], weight).</summary>
@@ -2070,7 +2074,7 @@ public static unsafe class CpuTensorOps
             return;
         }
         var task = new BatchNormTask { X = x, Proj = proj, Weight = weight, Dst = dst, NTok = nTok, Dim = dim, Eps = eps };
-        CpuWorkerPool.Shared.Run(Math.Min(threads, nTok), &RmsNormBatchWorker, &task);
+        CpuWorkerPool.Shared.Run(Math.Min(threads, nTok), &RmsNormBatchWorker, &task, workSharing: true);
     }
 
     private struct QkNormRopeKvTask
@@ -2711,19 +2715,23 @@ public static unsafe class CpuTensorOps
         public int N;
         public float Cap;
         public float InvCap;
+        private fixed long _pad[8];
+        public int Next;
     }
 
     private static void SoftcapWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(SoftcapTask*)state;
-        var per = (s.N + nThreads - 1) / nThreads;
-        var i0 = tid * per;
-        if (i0 >= s.N) return;
-        var i1 = Math.Min(s.N, i0 + per);
+        const int Chunk = 2048;
         var p = s.Logits;
         var cap = s.Cap;
         var inv = s.InvCap;
-        for (var i = i0; i < i1; i++) p[i] = cap * MathF.Tanh(p[i] * inv);
+        while (true)
+        {
+            var i0 = Interlocked.Add(ref s.Next, Chunk) - Chunk;
+            if (i0 >= s.N) return;
+            for (var i = i0; i < Math.Min(s.N, i0 + Chunk); i++) p[i] = cap * MathF.Tanh(p[i] * inv);
+        }
     }
 
     /// <summary>Gemma 4 final logit softcapping: logits[i] = cap * tanh(logits[i] / cap).</summary>
@@ -2737,7 +2745,7 @@ public static unsafe class CpuTensorOps
             return;
         }
         var task = new SoftcapTask { Logits = logits, N = n, Cap = cap, InvCap = invCap };
-        CpuWorkerPool.Shared.Run(threads, &SoftcapWorker, &task);
+        CpuWorkerPool.Shared.Run(threads, &SoftcapWorker, &task, workSharing: true);
     }
 
     /// <summary>Causal depthwise 1D convolution step for one token (updating sliding history state of length kernelSize-1).</summary>
@@ -2776,6 +2784,8 @@ public static unsafe class CpuTensorOps
         public float* InputBatch, ConvState, ConvWeight, OutputBatch;
         public int Channels, KernelSize, NTok;
         public bool ApplySilu;
+        private fixed long _pad[8];
+        public int NextChannel;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2877,13 +2887,14 @@ public static unsafe class CpuTensorOps
     private static void CausalConv1DBatchWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(Conv1DBatchTask*)state;
-        // Align chunk boundaries to 8 channels so AVX2 runs across every worker!
-        var chunks8 = (s.Channels + 7) >> 3;
-        var per = (chunks8 + nThreads - 1) / nThreads;
-        var c0 = Math.Min(s.Channels, (tid * per) << 3);
-        if (c0 >= s.Channels) return;
-        var c1 = Math.Min(s.Channels, ((tid + 1) * per) << 3);
-        ComputeCausalConv1DRange(ref s, c0, c1);
+        // 64 channels per claim: a multiple of the vector width, and one output line per token.
+        const int Chunk = 64;
+        while (true)
+        {
+            var c0 = Interlocked.Add(ref s.NextChannel, Chunk) - Chunk;
+            if (c0 >= s.Channels) return;
+            ComputeCausalConv1DRange(ref s, c0, Math.Min(s.Channels, c0 + Chunk));
+        }
     }
 
     /// <summary>Parallel AVX2+FMA multi-token causal Conv1D with register-cached history state and FastExp256 SiLU.</summary>
@@ -2900,7 +2911,7 @@ public static unsafe class CpuTensorOps
         if (threads <= 1 || (long)nTok * channels < 8192)
             ComputeCausalConv1DRange(ref task, 0, channels);
         else
-            CpuWorkerPool.Shared.Run(Math.Min(threads, Math.Max(1, channels / 64)), &CausalConv1DBatchWorker, &task);
+            CpuWorkerPool.Shared.Run(Math.Min(threads, Math.Max(1, channels / 64)), &CausalConv1DBatchWorker, &task, workSharing: true);
     }
 
     private struct GdnBatchTask
@@ -2908,6 +2919,24 @@ public static unsafe class CpuTensorOps
         public float* ConvOutBatch, ZBatch, AlphaBatch, BetaBatch, SsmA, DtBias, SsmNormW, SsmState, AttnOutBatch;
         public int NKHeads, NVHeads, HeadDim, NTok;
         public float RmsEps, Scale;
+        private fixed long _pad[8];
+        public long ClaimedHeads;
+    }
+
+    /// <summary>
+    /// Next head for worker <paramref name="tid"/>, or -1. A worker takes its own heads first, because their recurrent state is in its cache from the last pass,
+    /// and then the heads that no worker has started.
+    /// </summary>
+    private static int ClaimHead(ref long claimed, int heads, int tid, int nThreads)
+    {
+        for (var h = tid; h < heads; h += nThreads)
+            if (TryClaim(ref claimed, h)) return h;
+        for (var h = 0; h < heads; h++)
+            if (TryClaim(ref claimed, h)) return h;
+        return -1;
+
+        static bool TryClaim(ref long claimed, int h) =>
+            (Volatile.Read(ref claimed) & (1L << h)) == 0 && (Interlocked.Or(ref claimed, 1L << h) & (1L << h)) == 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3167,6 +3196,12 @@ public static unsafe class CpuTensorOps
     private static void GdnBatchWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(GdnBatchTask*)state;
+        if (s.NVHeads <= 64)
+        {
+            for (int hv; (hv = ClaimHead(ref s.ClaimedHeads, s.NVHeads, tid, nThreads)) >= 0;)
+                ComputeGdnAndNormHeadBatch(ref s, hv);
+            return;
+        }
         for (var hv = tid; hv < s.NVHeads; hv += nThreads)
             ComputeGdnAndNormHeadBatch(ref s, hv);
     }
@@ -3191,7 +3226,7 @@ public static unsafe class CpuTensorOps
         }
         else
         {
-            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, &task);
+            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, &task, workSharing: nVHeads <= 64);
         }
     }
 
@@ -3200,6 +3235,8 @@ public static unsafe class CpuTensorOps
         public float* Q, K, V, G, Beta, SsmState, AttnOut;
         public int NKHeads, NVHeads, HeadDim, StatePerHead;
         public float Scale;
+        private fixed long _pad[8];
+        public long ClaimedHeads;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -3230,6 +3267,12 @@ public static unsafe class CpuTensorOps
     private static void GdnWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(GdnTask*)state;
+        if (s.NVHeads <= 64)
+        {
+            for (int hv; (hv = ClaimHead(ref s.ClaimedHeads, s.NVHeads, tid, nThreads)) >= 0;)
+                ComputeGdnHead(ref s, hv);
+            return;
+        }
         for (var hv = tid; hv < s.NVHeads; hv += nThreads)
             ComputeGdnHead(ref s, hv);
     }
@@ -3262,7 +3305,7 @@ public static unsafe class CpuTensorOps
         }
         else
         {
-            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnWorker, &task);
+            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnWorker, &task, workSharing: nVHeads <= 64);
         }
     }
 }

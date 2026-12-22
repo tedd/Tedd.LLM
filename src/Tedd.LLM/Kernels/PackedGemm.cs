@@ -75,7 +75,7 @@ internal static unsafe class PackedGemm
         private fixed long _pad0[8];
         public int NextToken;
         private fixed long _pad1[8];
-        public int QuantizedWorkers;
+        public int QuantizedTokens;
         private fixed long _pad2[8];
         public int NextGroup;
         private fixed long _pad3[8];
@@ -119,7 +119,7 @@ internal static unsafe class PackedGemm
             var buf = acquired ? pool.GetAlignedScratchA((nuint)(bytesK + bytesB)) : ThreadScratch.Get(1, bytesK + bytesB);
             if (needK) { job.QK = (sbyte*)buf; job.MetaK = buf + job.QStride * tokens; }
             if (needB) { job.QB = (sbyte*)(buf + bytesK); job.MetaB = buf + bytesK + job.QStride * tokens; }
-            if (acquired) pool.RunOwned(Math.Min(Math.Max(1, threads), Math.Max(job.Groups, 1)), &Worker, &job);
+            if (acquired) pool.RunOwned(Math.Min(Math.Max(1, threads), Math.Max(job.Groups, 1)), &Worker, &job, workSharing: true);
             else Worker(0, 1, &job);
         }
         finally
@@ -160,13 +160,14 @@ internal static unsafe class PackedGemm
     {
         ref var j = ref *(Job*)state;
 
-        // Phase 1: quantize the activations. All workers finish this phase before any of them reads the result.
+        // Phase 1: quantize the activations. No worker reads the result before all tokens are complete.
         const int TokenChunk = 2;
+        var quantized = 0;
         while (true)
         {
             var t0 = Interlocked.Add(ref j.NextToken, TokenChunk) - TokenChunk;
             if (t0 >= j.Tokens) break;
-            for (var t = t0; t < Math.Min(j.Tokens, t0 + TokenChunk); t++)
+            for (var t = t0; t < Math.Min(j.Tokens, t0 + TokenChunk); t++, quantized++)
             {
                 var xt = j.X + (long)t * j.K;
                 if (j.QK != null) QuantizeK(xt, j.QK + t * j.QStride, j.MetaK + t * j.MetaKStride, j.K);
@@ -175,9 +176,9 @@ internal static unsafe class PackedGemm
         }
         if (nThreads > 1)
         {
-            Interlocked.Increment(ref j.QuantizedWorkers);
+            if (quantized > 0) Interlocked.Add(ref j.QuantizedTokens, quantized);
             var spins = 0;
-            while (Volatile.Read(ref j.QuantizedWorkers) != nThreads)
+            while (Volatile.Read(ref j.QuantizedTokens) != j.Tokens)
             {
                 if (spins++ < 2_000) X86Base.Pause(); else Thread.Yield();
             }

@@ -1,6 +1,7 @@
 // Purpose: zero-allocation persistent spin-barrier worker pool and 64-byte aligned scratch allocator for CPU tensor ops.
 // Responsibilities: replace Parallel.For ThreadPool wake/sleep and per-call allocation churn with sub-microsecond cache-line-isolated barrier dispatches and clean idle sleeping.
 // Forward passes announce themselves with BeginBurst/EndBurst, so that workers left idle by a narrow or serial step stay awake for the next step.
+// Work-sharing dispatches (functions that claim units until none is left) do not wait for workers that have not started: the caller closes the dispatch for them.
 // Design intent: per-worker 64B-padded completion slots (PAR-01, zero atomic RMW contention), inline X86Base.Pause (no SpinWaitInternal/PInvoke prolog), cold sleep/yield helpers (PAR-04), and static function-pointer dispatch (JIT-07).
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -17,6 +18,7 @@ internal sealed unsafe class CpuWorkerPool
     private const int YieldIterations = 64;
     private const int BurstSpinIterations = 200; // PAUSE count between yields while a burst is active
     private const int WorkerDoneStrideLongs = 8; // 64 bytes per worker -> zero false sharing!
+    private const int EntrySlot = 1; // Second long of a worker line: the last generation that the worker entered or that the caller closed for it.
 
     // Low bits of the generation word hold the active thread count, so a worker decides from one atomic read whether it takes part.
     private const int ActiveBits = 16;
@@ -144,9 +146,13 @@ internal sealed unsafe class CpuWorkerPool
 
     private static long SleepBit(int workerId) => 1L << Math.Min(workerId, 63);
 
-    /// <summary>Execute <paramref name="fn"/>(workerId, threadCount, state) across <paramref name="threads"/> workers with zero heap allocation.</summary>
+    /// <summary>
+    /// Execute <paramref name="fn"/>(workerId, threadCount, state) across <paramref name="threads"/> workers with zero heap allocation.
+    /// With <paramref name="workSharing"/>, <paramref name="fn"/> must claim units until none is left and must not need all workers. The dispatch then ends
+    /// when the claimed units are complete: a worker that the OS has not scheduled yet skips this dispatch and does not delay the caller.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public void RunOwned(int threads, delegate*<int, int, void*, void> fn, void* state)
+    public void RunOwned(int threads, delegate*<int, int, void*, void> fn, void* state, bool workSharing = false)
     {
         var n = Math.Clamp(threads, 1, _maxWorkers);
         if (n <= 1)
@@ -188,8 +194,14 @@ internal sealed unsafe class CpuWorkerPool
         for (var w = 1; w < n; w++)
         {
             var slot = donePtr + w * WorkerDoneStrideLongs;
-            if (Volatile.Read(ref *slot) != nextGen)
-                WaitForWorkerSlow(slot, nextGen);
+            if (Volatile.Read(ref *slot) == nextGen) continue;
+            if (workSharing)
+            {
+                // All units are claimed. If the worker has not entered, close the generation for it; the exchange decides the race.
+                var entered = Volatile.Read(ref slot[EntrySlot]);
+                if (entered != nextGen && Interlocked.CompareExchange(ref slot[EntrySlot], nextGen, entered) == entered) continue;
+            }
+            WaitForWorkerSlow(slot, nextGen);
         }
 
         var workerEx = _workerException;
@@ -199,7 +211,7 @@ internal sealed unsafe class CpuWorkerPool
 
     /// <summary>Convenience dispatch that acquires the shared pool when uncontended and falls back safely under concurrent callers.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public void Run(int threads, delegate*<int, int, void*, void> fn, void* state)
+    public void Run(int threads, delegate*<int, int, void*, void> fn, void* state, bool workSharing = false)
     {
         var n = Math.Clamp(threads, 1, _maxWorkers);
         if (n <= 1)
@@ -212,7 +224,7 @@ internal sealed unsafe class CpuWorkerPool
         {
             try
             {
-                RunOwned(n, fn, state);
+                RunOwned(n, fn, state, workSharing);
             }
             finally
             {
@@ -282,6 +294,14 @@ internal sealed unsafe class CpuWorkerPool
         }
     }
 
+    /// <summary>Enter a generation. False if the caller closed it, also when the caller is already at a later generation.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryEnter(long* entrySlot, long gen)
+    {
+        var last = Volatile.Read(ref *entrySlot);
+        return last < gen && Interlocked.CompareExchange(ref *entrySlot, gen, last) == last;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void WorkerLoop(object arg)
     {
@@ -323,7 +343,7 @@ internal sealed unsafe class CpuWorkerPool
 
             seenGen = gen;
             var active = (int)(gen & ActiveMask);
-            if (workerId < active)
+            if (workerId < active && TryEnter(myDoneSlot + EntrySlot, gen))
             {
                 try
                 {
