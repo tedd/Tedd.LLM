@@ -26,6 +26,33 @@ internal unsafe struct GemmProjection(GgmlType type, byte* w, long rowBytes, int
 
 internal enum GemmActivation { None, SwiGlu, GeGlu }
 
+/// <summary>
+/// Work that prepares the activations of a GEMM: State[t] += Residual[t] (optional), then X[t] = RmsNorm(State[t], Weight).
+/// The GEMM runs it per token in its quantize phase, which removes one dispatch and keeps the token in L1 between the steps.
+/// </summary>
+internal unsafe struct GemmPrologue(float* state, float* residual, float* weight, float eps)
+{
+    public float* State = state;
+    public float* Residual = residual;
+    public float* Weight = weight;
+    public float Eps = eps;
+
+    public readonly void RunToken(int t, float* x, int k)
+    {
+        var off = (long)t * k;
+        if (Residual != null) CpuTensorOps.AddInPlace(State + off, Residual + off, k);
+        CpuTensorOps.RmsNorm(State + off, Weight, x + off, k, Eps);
+    }
+
+    /// <summary>Run the prologue as a separate step, for callers that cannot use the packed GEMM.</summary>
+    public readonly void RunAll(float* x, int k, int tokens, int threads)
+    {
+        if (State == null) return;
+        if (Residual != null) CpuTensorOps.AddAndRmsNormBatch(State, Residual, Weight, x, tokens, k, Eps, threads);
+        else CpuTensorOps.RmsNormBatch(State, Weight, x, tokens, k, Eps, threads);
+    }
+}
+
 [SkipLocalsInit]
 internal static unsafe class PackedGemm
 {
@@ -68,6 +95,7 @@ internal static unsafe class PackedGemm
         public GemmProjection P0, P1, P2, P3;
         public int Count, K, Tokens, Groups;
         public GemmActivation Act;
+        public GemmPrologue Prologue;
         public float* X;
         public sbyte* QK, QB;
         public byte* MetaK, MetaB;
@@ -85,7 +113,7 @@ internal static unsafe class PackedGemm
     /// Run up to 4 projections of the same activations in one dispatch. With an activation function, projection 0 is the gate, projection 1 is the up
     /// projection, and only projection 0 has an output. Returns false when the batch or a weight type is not suitable; the caller then uses its own path.
     /// </summary>
-    internal static bool TryRun(ReadOnlySpan<GemmProjection> projections, float* x, int k, int tokens, int threads, GemmActivation act = GemmActivation.None)
+    internal static bool TryRun(ReadOnlySpan<GemmProjection> projections, float* x, int k, int tokens, int threads, GemmActivation act = GemmActivation.None, GemmPrologue prologue = default)
     {
         if (tokens < MinTokens) return false;
         bool needK = false, needB = false;
@@ -97,7 +125,7 @@ internal static unsafe class PackedGemm
 
         Job job = default;
         job.Count = projections.Length;
-        job.K = k; job.Tokens = tokens; job.Act = act; job.X = x;
+        job.K = k; job.Tokens = tokens; job.Act = act; job.X = x; job.Prologue = prologue;
         var dst = &job.P0;
         for (var i = 0; i < projections.Length; i++)
         {
@@ -160,7 +188,7 @@ internal static unsafe class PackedGemm
     {
         ref var j = ref *(Job*)state;
 
-        // Phase 1: quantize the activations. No worker reads the result before all tokens are complete.
+        // Phase 1: prepare and quantize the activations. No worker reads the result before all tokens are complete.
         const int TokenChunk = 2;
         var quantized = 0;
         while (true)
@@ -170,6 +198,7 @@ internal static unsafe class PackedGemm
             for (var t = t0; t < Math.Min(j.Tokens, t0 + TokenChunk); t++, quantized++)
             {
                 var xt = j.X + (long)t * j.K;
+                if (j.Prologue.State != null) j.Prologue.RunToken(t, j.X, j.K);
                 if (j.QK != null) QuantizeK(xt, j.QK + t * j.QStride, j.MetaK + t * j.MetaKStride, j.K);
                 if (j.QB != null) QuantizeB(xt, j.QB + t * j.QStride, (float*)(j.MetaB + t * j.MetaBStride), j.K);
             }

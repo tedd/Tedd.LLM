@@ -166,6 +166,28 @@ public sealed unsafe class PackedGemmTests
     }
 
     [Fact]
+    public void PrologueGivesTheSameBitsAsSeparateResidualAndNorm()
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        const int k = 512, tokens = 11, rows = 40;
+        var w = RandomRows(GgmlType.Q4_K, rows, k, 5);
+        float[] state1 = RandomActivations(tokens, k, 6), residual = RandomActivations(tokens, k, 7), norm = RandomActivations(2, k, 8)[..k];
+        var state2 = (float[])state1.Clone();
+        float[] x1 = new float[tokens * k], x2 = new float[tokens * k], out1 = new float[tokens * rows], out2 = new float[tokens * rows];
+        fixed (byte* pw = w)
+        fixed (float* s1 = state1, s2 = state2, r = residual, n = norm, px1 = x1, px2 = x2, o1 = out1, o2 = out2)
+        {
+            var rowBytes = GgmlTypeInfo.RowBytes(GgmlType.Q4_K, k);
+            new GemmPrologue(s1, r, n, 1e-5f).RunAll(px1, k, tokens, 4);
+            Assert.True(PackedGemm.TryRun([new(GgmlType.Q4_K, pw, rowBytes, rows, o1)], px1, k, tokens, 4));
+            Assert.True(PackedGemm.TryRun([new(GgmlType.Q4_K, pw, rowBytes, rows, o2)], px2, k, tokens, 4, prologue: new GemmPrologue(s2, r, n, 1e-5f)));
+        }
+        Assert.Equal(state1, state2);
+        Assert.Equal(x1, x2);
+        Assert.Equal(out1, out2);
+    }
+
+    [Fact]
     public void RejectsUnsupportedWork()
     {
         var x = stackalloc float[256 * 8];

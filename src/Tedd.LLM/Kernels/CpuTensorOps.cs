@@ -981,7 +981,15 @@ public static unsafe class CpuTensorOps
         GgufTensorInfo wQ, GgufTensorInfo wK, GgufTensorInfo wV,
         float* xBatch, float* outQ, float* outK, float* outV,
         int tokenCount, int threads,
-        float* biasQ = null, float* biasK = null, float* biasV = null)
+        float* biasQ = null, float* biasK = null, float* biasV = null) =>
+        MatMulQkv(wQ, wK, wV, xBatch, outQ, outK, outV, tokenCount, threads, biasQ, biasK, biasV, default);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void MatMulQkv(
+        GgufTensorInfo wQ, GgufTensorInfo wK, GgufTensorInfo wV,
+        float* xBatch, float* outQ, float* outK, float* outV,
+        int tokenCount, int threads,
+        float* biasQ, float* biasK, float* biasV, GemmPrologue prologue)
     {
         var k = checked((int)wQ.Ne0);
         var mQ = checked((int)wQ.Ne1);
@@ -991,9 +999,10 @@ public static unsafe class CpuTensorOps
         var q = GemmProjection.From(wQ, outQ, biasQ);
         var kp = GemmProjection.From(wK, outK, biasK);
         if (wV != null
-            ? PackedGemm.TryRun([q, kp, GemmProjection.From(wV, outV, biasV)], xBatch, k, tokenCount, threads)
-            : PackedGemm.TryRun([q, kp], xBatch, k, tokenCount, threads))
+            ? PackedGemm.TryRun([q, kp, GemmProjection.From(wV, outV, biasV)], xBatch, k, tokenCount, threads, prologue: prologue)
+            : PackedGemm.TryRun([q, kp], xBatch, k, tokenCount, threads, prologue: prologue))
             return;
+        prologue.RunAll(xBatch, k, tokenCount, threads);
 
         var needsQ8K = NeedsQ8K(wQ.Type, k) || NeedsQ8K(wK.Type, k) || (wV != null && NeedsQ8K(wV.Type, k));
         var needsQ81 = NeedsQ80(wQ.Type, k) || NeedsQ80(wK.Type, k) || (wV != null && NeedsQ80(wV.Type, k));
@@ -1120,7 +1129,7 @@ public static unsafe class CpuTensorOps
     internal static void MatMul4(
         GgufTensorInfo w0, GgufTensorInfo w1, GgufTensorInfo w2, GgufTensorInfo w3,
         float* xBatch, float* out0, float* out1, float* out2, float* out3,
-        int tokenCount, int threads)
+        int tokenCount, int threads, GemmPrologue prologue = default)
     {
         var k = checked((int)w0.Ne0);
         var m0 = checked((int)w0.Ne1);
@@ -1132,15 +1141,16 @@ public static unsafe class CpuTensorOps
         {
             // The two large matrices share one job. The small ones join it when their type permits.
             if (PackedGemm.Supports(w2.Type, k) && PackedGemm.Supports(w3.Type, k)
-                && PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1), GemmProjection.From(w2, out2), GemmProjection.From(w3, out3)], xBatch, k, tokenCount, threads))
+                && PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1), GemmProjection.From(w2, out2), GemmProjection.From(w3, out3)], xBatch, k, tokenCount, threads, prologue: prologue))
                 return;
-            if (PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1)], xBatch, k, tokenCount, threads))
+            if (PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1)], xBatch, k, tokenCount, threads, prologue: prologue))
             {
                 MatMul(w2, xBatch, out2, tokenCount, threads);
                 MatMul(w3, xBatch, out3, tokenCount, threads);
                 return;
             }
         }
+        prologue.RunAll(xBatch, k, tokenCount, threads);
 
         var needsQ8K = NeedsQ8K(w0.Type, k) || NeedsQ8K(w1.Type, k) || NeedsQ8K(w2.Type, k) || NeedsQ8K(w3.Type, k);
         var needsQ81 = NeedsQ80(w0.Type, k) || NeedsQ80(w1.Type, k) || NeedsQ80(w2.Type, k) || NeedsQ80(w3.Type, k);
@@ -1620,12 +1630,20 @@ public static unsafe class CpuTensorOps
     public static void MatMulFusedGateUpAct(
         GgufTensorInfo wGate, GgufTensorInfo wUp,
         float* xBatch, float* outAct,
-        int tokenCount, bool isGelu, int threads)
+        int tokenCount, bool isGelu, int threads) =>
+        MatMulFusedGateUpAct(wGate, wUp, xBatch, outAct, tokenCount, isGelu, threads, default);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void MatMulFusedGateUpAct(
+        GgufTensorInfo wGate, GgufTensorInfo wUp,
+        float* xBatch, float* outAct,
+        int tokenCount, bool isGelu, int threads, GemmPrologue prologue)
     {
         var k = checked((int)wGate.Ne0);
         var m = checked((int)wGate.Ne1);
-        if (PackedGemm.TryRun([GemmProjection.From(wGate, outAct), GemmProjection.From(wUp, null)], xBatch, k, tokenCount, threads, isGelu ? GemmActivation.GeGlu : GemmActivation.SwiGlu))
+        if (PackedGemm.TryRun([GemmProjection.From(wGate, outAct), GemmProjection.From(wUp, null)], xBatch, k, tokenCount, threads, isGelu ? GemmActivation.GeGlu : GemmActivation.SwiGlu, prologue))
             return;
+        prologue.RunAll(xBatch, k, tokenCount, threads);
         var needsQ8K = NeedsQ8K(wGate.Type, k) || NeedsQ8K(wUp.Type, k);
         var needsQ81 = NeedsQ80(wGate.Type, k) || NeedsQ80(wUp.Type, k);
         var blocksPerTokK = k / 256;
