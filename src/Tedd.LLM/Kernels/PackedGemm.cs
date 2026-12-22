@@ -141,9 +141,10 @@ internal static unsafe class PackedGemm
             var s = t_instance ??= new ThreadScratch();
             if (s._capacity[slot] < bytes)
             {
+                // Allocate first: if this throws, the old buffer stays valid.
+                var grown = (nint)NativeMemory.AlignedAlloc((nuint)bytes, 4096);
                 NativeMemory.AlignedFree((void*)s._ptr[slot]);
-                s._capacity[slot] = 0;
-                s._ptr[slot] = (nint)NativeMemory.AlignedAlloc((nuint)bytes, 4096);
+                s._ptr[slot] = grown;
                 s._capacity[slot] = bytes;
             }
             return (byte*)s._ptr[slot];
@@ -206,29 +207,32 @@ internal static unsafe class PackedGemm
             for (int n; g >= (n = (p->M + Rows - 1) / Rows); p++) g -= n;
             var r0 = g * Rows;
             var rows = Math.Min(Rows, p->M - r0);
-            if (rows == Rows)
-            {
-                RunGroup(ref j, p, r0, p->Out + r0, p->M, scratch);
-                if (p->Bias != null) AddBias(p->Out + r0, p->M, p->Bias + r0, j.Tokens);
-            }
-            else
-            {
-                RunGroup(ref j, p, r0, tmp0, Rows, scratch);
-                for (var t = 0; t < j.Tokens; t++)
-                    for (var r = 0; r < rows; r++)
-                        p->Out[(long)t * p->M + r0 + r] = tmp0[t * Rows + r] + (p->Bias != null ? p->Bias[r0 + r] : 0f);
-            }
+            RunGroup(ref j, p, r0, tmp0, Rows, scratch);
+            CopyGroup(tmp0, p->Out + r0, p->M, p->Bias == null ? null : p->Bias + r0, rows, j.Tokens);
         }
     }
 
-    private static void AddBias(float* dst, long stride, float* bias, int tokens)
+    /// <summary>Copy a finished group into the output matrix. Each output line is written once: managed output arrays are not 64-byte aligned, so neighbouring groups share lines.</summary>
+    private static void CopyGroup(float* src, float* dst, long stride, float* bias, int rows, int tokens)
     {
-        var b0 = Avx.LoadVector256(bias);
-        var b1 = Avx.LoadVector256(bias + 8);
-        for (var t = 0; t < tokens; t++, dst += stride)
+        for (var t = 0; t < tokens; t++, src += Rows, dst += stride)
         {
-            Avx.Store(dst, Avx.Add(Avx.LoadVector256(dst), b0));
-            Avx.Store(dst + 8, Avx.Add(Avx.LoadVector256(dst + 8), b1));
+            if (rows == Rows)
+            {
+                var v0 = Avx.LoadVector256(src);
+                var v1 = Avx.LoadVector256(src + 8);
+                if (bias != null)
+                {
+                    v0 = Avx.Add(v0, Avx.LoadVector256(bias));
+                    v1 = Avx.Add(v1, Avx.LoadVector256(bias + 8));
+                }
+                Avx.Store(dst, v0);
+                Avx.Store(dst + 8, v1);
+            }
+            else
+            {
+                for (var r = 0; r < rows; r++) dst[r] = src[r] + (bias != null ? bias[r] : 0f);
+            }
         }
     }
 
