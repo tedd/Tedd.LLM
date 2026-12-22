@@ -32,6 +32,7 @@ public sealed unsafe class LlmEngine : IDisposable
     private readonly int _decodeThreads;
     private readonly int _batchThreads;
     private readonly int _maxContextTokens;
+    private readonly KvCacheType _kvCacheType;
     private bool _disposed;
 
     // Reusable CPU activation scratch buffers (grown lazily to max batch size).
@@ -69,9 +70,13 @@ public sealed unsafe class LlmEngine : IDisposable
     public LlmWeights Weights => _weights;
     public int MaxContextTokens => _maxContextTokens;
     public bool IsGpuActive => _gpu != null && _gpu.SupportsSequenceOffload;
+
+    /// <summary>KV cache element type of new sequences. The Vulkan backend always uses <see cref="Model.KvCacheType.F32"/>.</summary>
+    public KvCacheType KvCacheType => IsGpuActive ? Model.KvCacheType.F32 : _kvCacheType;
+
     public string PlacementDescription => _gpu != null
         ? $"Vulkan ({_gpu.DeviceName}); GPU layers {_gpu.OffloadedLayerCount}/{_hp.BlockCount}"
-        : $"CPU ({_decodeThreads}d/{_batchThreads}b threads)";
+        : $"CPU ({_decodeThreads}d/{_batchThreads}b threads{(_kvCacheType == Model.KvCacheType.F16 ? ", F16 KV" : "")})";
 
     /// <param name="weights">The model. The caller keeps ownership.</param>
     /// <param name="maxContextTokens">Context limit of each sequence.</param>
@@ -89,6 +94,13 @@ public sealed unsafe class LlmEngine : IDisposable
         _gpu = gpuBackend;
         if (repackWeights && !IsGpuActive)
             weights.InterleaveForDecode(_decodeThreads);
+    }
+
+    /// <summary>Create an engine from <paramref name="options"/>, including the KV cache type and the compatibility preset.</summary>
+    public LlmEngine(LlmWeights weights, LlmEngineOptions options)
+        : this(weights, (options ?? throw new ArgumentNullException(nameof(options))).MaxContextTokens, options.DecodeThreads, options.BatchThreads, options.GpuBackend)
+    {
+        _kvCacheType = options.EffectiveKvCacheType;
     }
 
     /// <summary>Create a new empty sequence state (attached to a GPU slot if Vulkan full offload is active).</summary>

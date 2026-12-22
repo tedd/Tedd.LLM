@@ -1,0 +1,60 @@
+// Purpose: engine construction options, including the KV cache element type and compatibility presets for other runtimes.
+// Responsibilities: resolve the effective KV cache type from an explicit choice or a compatibility preset.
+// Design intent: Tedd.LLM keeps K/V in FP32 by default; llama.cpp and Ollama round K/V to FP16. Callers that must reproduce that rounding can select it.
+namespace Tedd.LLM.Model;
+
+/// <summary>Element type of the CPU key/value cache.</summary>
+public enum KvCacheType
+{
+    /// <summary>32-bit float. No rounding of K/V. This is the default.</summary>
+    F32 = 0,
+
+    /// <summary>IEEE half precision, rounded to nearest even. Half the memory of <see cref="F32"/>. This is the default of llama.cpp and Ollama.</summary>
+    F16 = 1
+}
+
+/// <summary>Preset that selects the defaults of another runtime where they change numerical results.</summary>
+public enum LlmCompatibility
+{
+    /// <summary>Tedd.LLM defaults (<see cref="KvCacheType.F32"/>).</summary>
+    None = 0,
+
+    /// <summary>llama.cpp defaults (<see cref="KvCacheType.F16"/>).</summary>
+    LlamaCpp = 1,
+
+    /// <summary>Ollama defaults (<see cref="KvCacheType.F16"/>).</summary>
+    Ollama = 2
+}
+
+/// <summary>Options for <see cref="LlmEngine"/>.</summary>
+public sealed class LlmEngineOptions
+{
+    /// <summary>Maximum number of tokens in one sequence.</summary>
+    public int MaxContextTokens { get; init; } = 4096;
+
+    /// <summary>CPU threads for single-token decode.</summary>
+    public int DecodeThreads { get; init; } = Math.Max(1, Environment.ProcessorCount / 2);
+
+    /// <summary>CPU threads for prompt prefill and multi-sequence decode.</summary>
+    public int BatchThreads { get; init; } = Math.Max(1, Environment.ProcessorCount / 2);
+
+    /// <summary>Optional GPU backend. The Vulkan backend always keeps K/V in FP32.</summary>
+    public ILlmGpuBackend GpuBackend { get; init; }
+
+    /// <summary>Compatibility preset. It supplies defaults only; an explicit option such as <see cref="KvCacheType"/> has priority.</summary>
+    public LlmCompatibility Compatibility { get; init; }
+
+    /// <summary>KV cache element type for CPU inference, or null to use the default of <see cref="Compatibility"/>.</summary>
+    public KvCacheType? KvCacheType { get; init; }
+
+    /// <summary>KV cache element type after <see cref="Compatibility"/> is applied.</summary>
+    public KvCacheType EffectiveKvCacheType => KvCacheType ?? GetDefaultKvCacheType(Compatibility);
+
+    /// <summary>Default KV cache element type of <paramref name="compatibility"/>.</summary>
+    public static KvCacheType GetDefaultKvCacheType(LlmCompatibility compatibility) => compatibility switch
+    {
+        LlmCompatibility.None => Model.KvCacheType.F32,
+        LlmCompatibility.LlamaCpp or LlmCompatibility.Ollama => Model.KvCacheType.F16,
+        _ => throw new ArgumentOutOfRangeException(nameof(compatibility))
+    };
+}
