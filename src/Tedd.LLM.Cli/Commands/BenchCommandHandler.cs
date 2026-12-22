@@ -11,12 +11,16 @@ namespace Tedd.LLM.Cli.Commands;
 
 public static class BenchCommandHandler
 {
-    public static int Execute(string[] args)
+    public static int Execute(string[] args) => Execute(args, Console.Out);
+
+    /// <summary>Run the benchmark and write the result table to <paramref name="output"/>.</summary>
+    internal static int Execute(string[] args, TextWriter output)
     {
         string modelRef = null;
         int nPrompt = 512, nGen = 128, runs = 3, warmup = 1;
         int? ctxSize = null, threads = null, gpuLayers = null;
         string outputFormat = "md";
+        var kvArgs = new KvCacheArguments();
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -26,6 +30,8 @@ public static class BenchCommandHandler
             {
                 case "-h": case "--help":
                     Console.WriteLine("Usage: tedd-llm bench -m <model.gguf> [-p 512] [-n 128] [-r 3] [-c 4096] [-t <n>] [-ngl 99|0] [-o md|json]");
+                    Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
+                    OllamaCommandHandler.PrintKvCacheHelp();
                     return 0;
                 case "-m": case "--model": modelRef = Next(); break;
                 case "-p": case "--n-prompt": nPrompt = int.Parse(Next(), CultureInfo.InvariantCulture); break;
@@ -45,6 +51,7 @@ public static class BenchCommandHandler
                     break;
                 case "-o": case "--output": outputFormat = Next().Trim().ToLowerInvariant(); break;
                 case "-nopo": _ = Next(); break; // llama-bench flag compatibility
+                default: kvArgs.TryConsume(a, Next); break;
             }
         }
 
@@ -54,6 +61,7 @@ public static class BenchCommandHandler
             return 1;
         }
 
+        var kvCache = KvCacheSettings.ResolveFromEnvironment(kvArgs);
         var store = new ModelStore();
         var entry = store.Resolve(modelRef);
         if (entry == null)
@@ -63,7 +71,7 @@ public static class BenchCommandHandler
         }
 
         var minCtx = Math.Max(nPrompt + nGen + 32, ctxSize ?? 4096);
-        using var loaded = LoadedModel.Load(entry, minCtx, gpuLayers, threads, threads, TimeSpan.FromMilliseconds(-1));
+        using var loaded = LoadedModel.Load(entry, minCtx, gpuLayers, threads, threads, TimeSpan.FromMilliseconds(-1), kvCache);
 
         var vocab = loaded.Weights.Params.VocabSize;
         var promptTokens = new int[Math.Max(1, nPrompt)];
@@ -105,6 +113,7 @@ public static class BenchCommandHandler
         var (ppMean, ppStd) = MeanStd(ppRates);
         var (tgMean, tgStd) = MeanStd(tgRates);
         var backend = loaded.Engine.IsGpuActive ? $"Vulkan ({loaded.Engine.PlacementDescription})" : "CPU";
+        var kvType = KvCacheSettings.Format(loaded.Engine.KvCacheType);
 
         if (outputFormat == "json")
         {
@@ -117,6 +126,8 @@ public static class BenchCommandHandler
                     model_type = entry.Family,
                     model_size = entry.Size,
                     n_threads = loaded.DecodeThreads,
+                    type_k = kvType,
+                    type_v = kvType,
                     n_gpu_layers = loaded.Engine.IsGpuActive ? loaded.Weights.Params.BlockCount : 0,
                     backends = backend,
                     n_prompt = nPrompt,
@@ -133,6 +144,8 @@ public static class BenchCommandHandler
                     model_type = entry.Family,
                     model_size = entry.Size,
                     n_threads = loaded.DecodeThreads,
+                    type_k = kvType,
+                    type_v = kvType,
                     n_gpu_layers = loaded.Engine.IsGpuActive ? loaded.Weights.Params.BlockCount : 0,
                     backends = backend,
                     n_prompt = 0,
@@ -141,17 +154,18 @@ public static class BenchCommandHandler
                     stddev_ts = tgStd
                 });
             }
-            Console.WriteLine(JsonSerializer.Serialize(rows, new JsonSerializerOptions { WriteIndented = true }));
+            output.WriteLine(JsonSerializer.Serialize(rows, new JsonSerializerOptions { WriteIndented = true }));
         }
         else
         {
-            Console.WriteLine("| model | size | backend | threads | test | t/s |");
-            Console.WriteLine("| :--- | ---: | :--- | ---: | :--- | ---: |");
+            // PlacementDescription names the KV cache type when it is not the default (f32).
+            output.WriteLine("| model | size | backend | threads | test | t/s |");
+            output.WriteLine("| :--- | ---: | :--- | ---: | :--- | ---: |");
             if (nPrompt > 0)
-                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"| {entry.Name} | {OllamaCommandHandler.FormatSize(entry.Size)} | {loaded.Engine.PlacementDescription} | {loaded.BatchThreads} | pp{nPrompt} | {ppMean:F2} ± {ppStd:F2} |"));
             if (nGen > 0)
-                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"| {entry.Name} | {OllamaCommandHandler.FormatSize(entry.Size)} | {loaded.Engine.PlacementDescription} | {loaded.DecodeThreads} | tg{nGen} | {tgMean:F2} ± {tgStd:F2} |"));
         }
 

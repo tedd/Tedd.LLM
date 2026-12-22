@@ -41,6 +41,11 @@ public sealed class LlmEngineOptions
     /// <summary>Optional GPU backend. The Vulkan backend always keeps K/V in FP32.</summary>
     public ILlmGpuBackend GpuBackend { get; init; }
 
+    /// <summary>
+    /// Copy the CPU projection matrices into the layout of the decode kernels. This makes decode faster and needs private memory of about the size of the model file.
+    /// </summary>
+    public bool RepackWeights { get; init; } = true;
+
     /// <summary>Compatibility preset. It supplies defaults only; an explicit option such as <see cref="KvCacheType"/> has priority.</summary>
     public LlmCompatibility Compatibility { get; init; }
 

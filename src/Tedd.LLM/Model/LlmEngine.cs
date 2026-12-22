@@ -98,7 +98,7 @@ public sealed unsafe class LlmEngine : IDisposable
 
     /// <summary>Create an engine from <paramref name="options"/>, including the KV cache type and the compatibility preset.</summary>
     public LlmEngine(LlmWeights weights, LlmEngineOptions options)
-        : this(weights, (options ?? throw new ArgumentNullException(nameof(options))).MaxContextTokens, options.DecodeThreads, options.BatchThreads, options.GpuBackend)
+        : this(weights, (options ?? throw new ArgumentNullException(nameof(options))).MaxContextTokens, options.DecodeThreads, options.BatchThreads, options.GpuBackend, options.RepackWeights)
     {
         _kvCacheType = options.EffectiveKvCacheType;
     }

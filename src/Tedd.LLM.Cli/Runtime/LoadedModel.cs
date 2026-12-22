@@ -60,6 +60,7 @@ public sealed class LoadedModel : IDisposable
         int? decodeThreads = null,
         int? batchThreads = null,
         TimeSpan? keepAlive = null,
+        KvCacheSettings kvCache = null,
         bool? repackWeights = null)
     {
         var sw = Stopwatch.StartNew();
@@ -95,9 +96,22 @@ public sealed class LoadedModel : IDisposable
                 gpuDiag = "CPU-only mode requested.";
             }
 
-            var engine = new LlmEngine(weights, ctx, dThreads, bThreads, gpu, repackWeights ?? GetDefaultRepack());
+            var engine = new LlmEngine(weights, new LlmEngineOptions
+            {
+                MaxContextTokens = ctx,
+                DecodeThreads = dThreads,
+                BatchThreads = bThreads,
+                GpuBackend = gpu,
+                Compatibility = kvCache?.Compatibility ?? LlmCompatibility.None,
+                KvCacheType = kvCache?.Type,
+                RepackWeights = repackWeights ?? GetDefaultRepack()
+            });
             sw.Stop();
             var loadNs = (long)(sw.Elapsed.TotalSeconds * 1_000_000_000.0);
+
+            var kvNote = kvCache?.TakeVulkanNote(engine.IsGpuActive);
+            if (kvNote != null)
+                Console.Error.WriteLine(kvNote);
 
             var expiry = ComputeExpiry(keepAlive ?? GetDefaultKeepAlive());
             return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, expiry);

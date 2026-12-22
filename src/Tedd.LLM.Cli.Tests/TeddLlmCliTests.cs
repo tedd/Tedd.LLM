@@ -557,14 +557,14 @@ public sealed class TeddLlmCliTests
         return state.CanTerminate;
     }
 
-    private static string CreateTempDir()
+    internal static string CreateTempDir()
     {
         var dir = Path.Combine(AppContext.BaseDirectory, $"cli-test-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         return dir;
     }
 
-    private static void CleanupTempDir(string dir)
+    internal static void CleanupTempDir(string dir)
     {
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }

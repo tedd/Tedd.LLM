@@ -44,9 +44,10 @@ public static class OllamaCommandHandler
         var defaultPort = llamaServerMode ? 8080 : 11434;
         var (host, port) = LlamaCliOptions.ResolveListenAddress(opts.Host, opts.Port, defaultPort);
 
+        var kvCache = KvCacheSettings.ResolveFromEnvironment(opts.KvCache, opts.Quiet);
         var store = new ModelStore();
         store.EnsureDirectories();
-        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch);
+        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache);
 
         // Preload model if specified (-m or -hf, common for llama-server drop-in usage).
         var preloadRef = opts.Model;
@@ -99,7 +100,9 @@ public static class OllamaCommandHandler
         {
             Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
             Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup,");
-            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, -n <n>, --seed <n>, --system <msg>");
+            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, -n <n>, --seed <n>, --system <msg>,");
+            Console.WriteLine("         -ctk/--cache-type-k <f32|f16>, -ctv/--cache-type-v <f32|f16>, --compat <none|ollama|llama.cpp>");
+            PrintKvCacheHelp();
             return args.Length == 0 ? 1 : 0;
         }
 
@@ -108,6 +111,7 @@ public static class OllamaCommandHandler
         var sampling = new SamplingParams();
         int? ctxSize = null, threads = null, gpuLayers = null;
         string systemPrompt = null;
+        var kvArgs = new KvCacheArguments();
         bool verbose = false, insecure = false, raw = false, hideThinking = false, lookup = true;
         bool? think = null;
 
@@ -154,6 +158,7 @@ public static class OllamaCommandHandler
                 case "--grammar-file": sampling.GrammarText = await File.ReadAllTextAsync(Next(), ct); break;
                 case "-j": case "--json-schema": sampling.JsonSchemaText = Next(); break;
                 default:
+                    if (kvArgs.TryConsume(a, Next)) break;
                     if (a.StartsWith('-'))
                         throw new ArgumentException($"Unknown option '{a}' for 'run'.");
                     if (modelRef == null) modelRef = a;
@@ -168,6 +173,7 @@ public static class OllamaCommandHandler
             return 1;
         }
 
+        var kvCache = KvCacheSettings.ResolveFromEnvironment(kvArgs);
         var store = new ModelStore();
         var entry = store.Resolve(modelRef);
         if (entry == null)
@@ -212,7 +218,7 @@ public static class OllamaCommandHandler
         threads ??= mfTh;
         systemPrompt ??= entry.SystemPrompt;
 
-        using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1));
+        using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache);
         if (verbose)
             Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
 
@@ -301,7 +307,7 @@ public static class OllamaCommandHandler
                             Console.Error.WriteLine($"Error: model '{newName}' not found.");
                             continue;
                         }
-                        var nextLoaded = LoadedModel.Load(newEntry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1));
+                        var nextLoaded = LoadedModel.Load(newEntry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache);
                         if (!ReferenceEquals(activeModel, loaded)) activeModel.Dispose();
                         activeModel = nextLoaded;
                         history.Clear();
@@ -862,7 +868,16 @@ public static class OllamaCommandHandler
         Console.WriteLine(llamaServerMode
             ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [--no-lookup] [--api-key <key>]"
             : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [--no-lookup]");
-        Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_CONTEXT_LENGTH, OLLAMA_ORIGINS");
+        Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
+        PrintKvCacheHelp();
+        Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE, OLLAMA_ORIGINS");
+    }
+
+    /// <summary>Explain the KV cache options in the short help of run, serve/server and bench.</summary>
+    internal static void PrintKvCacheHelp()
+    {
+        Console.WriteLine("KV cache: f32 is the default. K and V share one type, so one of -ctk/-ctv is enough. --compat ollama and --compat llama.cpp select f16.");
+        Console.WriteLine("          Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat. The Vulkan backend always uses f32.");
     }
 
     internal static void PrintCliPullProgress(PullProgress p)

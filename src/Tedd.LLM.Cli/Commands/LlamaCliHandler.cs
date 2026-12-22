@@ -1,5 +1,5 @@
 // Purpose: llama.cpp (llama-cli / main) compatible CLI command handler supporting completion, chat/conversation, GBNF/JSON schema, and interactive REPL.
-// Responsibilities: accept standard llama-cli flags (-m, -hf, -p, -f, -sys, -n, -c, -t, -ngl, -cnv, --temp, --top-k, --top-p, --min-p, --grammar, -j, -r, -s).
+// Responsibilities: accept standard llama-cli flags (-m, -hf, -p, -f, -sys, -n, -c, -t, -ngl, -ctk, -ctv, -cnv, --temp, --top-k, --top-p, --min-p, --grammar, -j, -r, -s).
 using System.Globalization;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
@@ -39,6 +39,7 @@ public static class LlamaCliHandler
             return 1;
         }
 
+        var kvCache = KvCacheSettings.ResolveFromEnvironment(opts.KvCache, opts.Quiet);
         var entry = store.Resolve(modelRef);
         if (entry == null)
         {
@@ -75,7 +76,7 @@ public static class LlamaCliHandler
         if (opts.Prompt == null && Console.IsInputRedirected)
             opts.Prompt = await Console.In.ReadToEndAsync(ct);
 
-        using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1), opts.Repack);
+        using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1), kvCache, opts.Repack);
         if (!opts.Quiet)
         {
             Console.Error.WriteLine(
@@ -253,6 +254,10 @@ public static class LlamaCliHandler
                    --lookup / --no-lookup     Decode repeated text several tokens at a time (same output, CPU only, default: on)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)
                    --device <cpu|none|vulkan> Select execution device
+              -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f32; K and V share one type)
+              -ctv,--cache-type-v <f32|f16>   Same as -ctk; if both are given, they must be equal
+                   --compat <preset>          Use defaults of: none, ollama, llama.cpp (the last two: f16 KV cache)
+                                              Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat
 
             Prompt & Conversation:
               -p,  --prompt <text>            Prompt text

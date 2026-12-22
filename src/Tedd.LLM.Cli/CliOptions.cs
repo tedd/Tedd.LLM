@@ -1,6 +1,7 @@
 // Purpose: unified CLI argument parsers for llama.cpp (llama-cli / llama-server / llama-bench) and Ollama host configuration.
 // Responsibilities: parse every standard llama.cpp and Ollama flag cleanly so scripts and tools work as drop-in replacements.
 using System.Globalization;
+using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
 
 namespace Tedd.LLM.Cli;
@@ -40,6 +41,7 @@ public sealed class LlamaCliOptions
     public int? Port { get; set; }
     public string ApiKey { get; set; }
     public SamplingParams Sampling { get; } = new();
+    public KvCacheArguments KvCache { get; } = new();
 
     public static LlamaCliOptions Parse(string[] args, int startIndex = 0)
     {
@@ -197,6 +199,7 @@ public sealed class LlamaCliOptions
                 case "-np": case "--parallel": _ = Next(); break;
 
                 default:
+                    if (opt.KvCache.TryConsume(arg, Next)) break;
                     if (arg.StartsWith('-'))
                         throw new ArgumentException($"Unknown option '{arg}'. Run with --help to see supported options.");
                     if (string.IsNullOrEmpty(opt.Model) && File.Exists(arg))
@@ -206,6 +209,7 @@ public sealed class LlamaCliOptions
                     break;
             }
         }
+        _ = opt.KvCache.GetExplicitType(); // reject different K and V types
         return opt;
     }
 

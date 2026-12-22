@@ -12,6 +12,7 @@ public sealed class ModelManager : IDisposable
     private readonly int? _defaultGpuLayers;
     private readonly int? _defaultThreads;
     private readonly int? _defaultBatchThreads;
+    private readonly KvCacheSettings _kvCache;
     private readonly object _gate = new();
     private readonly Dictionary<string, LoadedModel> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
@@ -25,13 +26,15 @@ public sealed class ModelManager : IDisposable
         int? defaultCtx = null,
         int? defaultGpuLayers = null,
         int? defaultThreads = null,
-        int? defaultBatchThreads = null)
+        int? defaultBatchThreads = null,
+        KvCacheSettings kvCache = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _defaultCtx = defaultCtx;
         _defaultGpuLayers = defaultGpuLayers;
         _defaultThreads = defaultThreads;
         _defaultBatchThreads = defaultBatchThreads;
+        _kvCache = kvCache;
 
         var envMax = Environment.GetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS");
         _maxLoaded = int.TryParse(envMax, out var parsed) && parsed > 0 ? parsed : 1;
@@ -100,7 +103,7 @@ public sealed class ModelManager : IDisposable
         if (evicted != null)
             foreach (var v in evicted) DisposeWhenIdle(v);
 
-        var loaded = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive);
+        var loaded = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive, _kvCache);
 
         lock (_gate)
         {
