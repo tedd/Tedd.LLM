@@ -66,6 +66,7 @@ public sealed unsafe class VulkanContext : IDisposable
     public CommandBuffer CommandBuffer { get; }
     public CommandBuffer DecodeCommandBuffer { get; }
     public CommandBuffer PrefillCommandBuffer { get; }
+    public CommandBuffer BatchCommandBuffer { get; }
     public Fence Fence { get; }
     public string DeviceName { get; }
     public ulong DeviceLocalMemoryBytes { get; }
@@ -88,6 +89,7 @@ public sealed unsafe class VulkanContext : IDisposable
         CommandBuffer commandBuffer,
         CommandBuffer decodeCommandBuffer,
         CommandBuffer prefillCommandBuffer,
+        CommandBuffer batchCommandBuffer,
         Fence fence,
         string deviceName,
         ulong deviceLocalMemoryBytes,
@@ -106,6 +108,7 @@ public sealed unsafe class VulkanContext : IDisposable
         CommandBuffer = commandBuffer;
         DecodeCommandBuffer = decodeCommandBuffer;
         PrefillCommandBuffer = prefillCommandBuffer;
+        BatchCommandBuffer = batchCommandBuffer;
         Fence = fence;
         DeviceName = deviceName;
         DeviceLocalMemoryBytes = deviceLocalMemoryBytes;
@@ -339,16 +342,16 @@ public sealed unsafe class VulkanContext : IDisposable
                 SType = StructureType.CommandBufferAllocateInfo,
                 CommandPool = pool,
                 Level = CommandBufferLevel.Primary,
-                CommandBufferCount = 3
+                CommandBufferCount = 4
             };
-            var cmds = stackalloc CommandBuffer[3];
+            var cmds = stackalloc CommandBuffer[4];
             Check(vk.AllocateCommandBuffers(device, &allocInfo, cmds), "vkAllocateCommandBuffers");
 
             var fenceInfo = new FenceCreateInfo { SType = StructureType.FenceCreateInfo };
             Check(vk.CreateFence(device, &fenceInfo, null, &fence), "vkCreateFence");
 
             vk.GetPhysicalDeviceMemoryProperties(chosen, out var memProps);
-            return new VulkanContext(vk, instance, chosen, device, queue, chosenQueueFamily, pool, cmds[0], cmds[1], cmds[2], fence, chosenName, chosenVram, chosenSubgroup, chosenSubgroupShuffle, chosenCoopMat, memProps);
+            return new VulkanContext(vk, instance, chosen, device, queue, chosenQueueFamily, pool, cmds[0], cmds[1], cmds[2], cmds[3], fence, chosenName, chosenVram, chosenSubgroup, chosenSubgroupShuffle, chosenCoopMat, memProps);
         }
         catch (Exception ex)
         {

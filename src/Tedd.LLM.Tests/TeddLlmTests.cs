@@ -363,7 +363,7 @@ public sealed unsafe class TeddLlmTests
     public void AllVulkanComputeShadersCompileToValidSpirv15()
     {
         var all = VulkanComputeShaders.GetAll();
-        Assert.Equal(41, all.Count);
+        Assert.Equal(43, all.Count);
         var spirvs = VulkanShaderLibrary.CompileAllToSpirv(all);
         Assert.Equal(all.Count, spirvs.Length);
         for (var i = 0; i < spirvs.Length; i++)
@@ -374,7 +374,7 @@ public sealed unsafe class TeddLlmTests
         }
 
         var coop = VulkanComputeShaders.GetCooperativeMatrixShaders();
-        Assert.Equal(7, coop.Count);
+        Assert.Equal(12, coop.Count);
         var coopSpirvs = VulkanShaderLibrary.CompileAllToSpirv(coop);
         Assert.Equal(coop.Count, coopSpirvs.Length);
         for (var i = 0; i < coopSpirvs.Length; i++)

@@ -189,6 +189,8 @@ public static class VulkanComputeShaders
         ("kv_store", BuildKvStore()),
         ("gqa_attn", BuildGqaAttn()),
         ("gqa_attn_decode", BuildGqaAttnDecode()),
+        ("gqa_attn_prefill", BuildGqaAttnPrefill()),
+        ("embed_lookup", BuildEmbedLookup()),
         ("lfm2_shortconv", BuildLfm2ShortConv()),
         ("qwen35_conv1d", BuildQwen35Conv1D()),
         ("qwen35_gdn", BuildQwen35Gdn()),
@@ -207,6 +209,11 @@ public static class VulkanComputeShaders
         ("matmul_coop32_q4_0", BuildMatMulCoop32Q4_0()),
         ("matmul_coop16_q4_k", BuildMatMulCoop16Q4K()),
         ("matmul_coop16_q5_0", BuildMatMulCoop16Q5_0()),
+        ("matmul_coop16x32_q4_k", BuildMatMulCoop16x32Q4K()),
+        ("matmul_coop16x32_q6_k", BuildMatMulCoop16x32Q6K()),
+        ("matmul_coop16x32_q5_0", BuildMatMulCoop16x32Q5_0()),
+        ("matmul_coop32_gate_up_q4_k", BuildMatMulCoop32GateUpQ4K()),
+        ("matmul_coop32_gate_up_q5_0", BuildMatMulCoop32GateUpQ5_0()),
     ];
 
     private static string BuildMatMulQ4K() => Header + "\n" + MatMulPc + """
@@ -1263,57 +1270,75 @@ public static class VulkanComputeShaders
             uint N;
             uint rowBytes;
         } pc;
-        shared float16_t sA[32 * 40];
-        shared float16_t sB[32 * 40];
-        shared float sC[32 * 32];
+        shared float16_t sA[32 * 72];
+        shared float16_t sB[32 * 72];
+        shared float sC[32 * 36];
         """;
 
     private const string Coop32LoadBAndMma = """
-                uint k4 = (kBase >> 2u) + off4 * 2u;
-                vec4 x0 = (tGlob < pc.N) ? XV.d[tGlob * k4Stride + k4]      : vec4(0.0);
-                vec4 x1 = (tGlob < pc.N) ? XV.d[tGlob * k4Stride + k4 + 1u] : vec4(0.0);
-                uint bOff = (off4 * 8u) * 40u + mLoc;
-                sB[bOff + 0u * 40u] = float16_t(x0.x); sB[bOff + 1u * 40u] = float16_t(x0.y);
-                sB[bOff + 2u * 40u] = float16_t(x0.z); sB[bOff + 3u * 40u] = float16_t(x0.w);
-                sB[bOff + 4u * 40u] = float16_t(x1.x); sB[bOff + 5u * 40u] = float16_t(x1.y);
-                sB[bOff + 6u * 40u] = float16_t(x1.z); sB[bOff + 7u * 40u] = float16_t(x1.w);
+                // 16 consecutive lanes read 16 consecutive vec4s (256B coalesced) and store conflict-free row-major [N, K]!
+                for (uint rt = 0u; rt < 4u; rt++) {
+                    uint nLoc = bTok + rt * 8u;
+                    uint tGlob = t0 + nLoc;
+                    vec4 xv = (tGlob < pc.N) ? XV.d[tGlob * k4Stride + (kBase >> 2u) + bK4] : vec4(0.0);
+                    uint bOff = nLoc * 72u + bK4 * 4u;
+                    sB[bOff + 0u] = float16_t(xv.x);
+                    sB[bOff + 1u] = float16_t(xv.y);
+                    sB[bOff + 2u] = float16_t(xv.z);
+                    sB[bOff + 3u] = float16_t(xv.w);
+                }
 
                 barrier();
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
-                coopMatLoad(matA, sA, wy * 16u * 40u,       40u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(matB, sB, wx * 16u,             40u, gl_CooperativeMatrixLayoutRowMajor);
+                uint aOffMma = wy * 16u * 72u;
+                uint bOffMma = wx * 16u * 72u;
+                coopMatLoad(matA, sA, aOffMma,       72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma,       72u, gl_CooperativeMatrixLayoutColumnMajor);
                 matC = coopMatMulAdd(matA, matB, matC);
-                coopMatLoad(matA, sA, wy * 16u * 40u + 16u, 40u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(matB, sB, 16u * 40u + wx * 16u, 40u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matA, sA, aOffMma + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 16u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matC = coopMatMulAdd(matA, matB, matC);
+                coopMatLoad(matA, sA, aOffMma + 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 32u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matC = coopMatMulAdd(matA, matB, matC);
+                coopMatLoad(matA, sA, aOffMma + 48u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 48u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
                 matC = coopMatMulAdd(matA, matB, matC);
                 barrier();
         """;
 
+    // Coalesced 128-byte writeback: 32 lanes of each warp write 32 consecutive output rows!
     private const string Coop32WriteOut = """
-            coopMatStore(matC, sC, wy * 16u * 32u + wx * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(matC, sC, wy * 16u * 36u + wx * 16u, 36u, gl_CooperativeMatrixLayoutRowMajor);
             barrier();
             FloatBuf Y = FloatBuf(pc.yAddr);
-            float bias = (pc.biasAddr != 0ul && row < pc.M) ? FloatBuf(pc.biasAddr).d[row] : 0.0;
-            if (row < pc.M) {
-                for (uint c = off4 * 8u; c < off4 * 8u + 8u; c++) {
+            uint wRow = tid & 31u;
+            uint wCol = tid >> 5u;
+            uint outRow = m0 + wRow;
+            if (outRow < pc.M) {
+                float bias = (pc.biasAddr != 0ul) ? FloatBuf(pc.biasAddr).d[outRow] : 0.0;
+                for (uint c = wCol; c < 32u; c += 4u) {
                     uint tOut = t0 + c;
-                    if (tOut < pc.N) Y.d[tOut * pc.M + row] = sC[mLoc * 32u + c] + bias;
+                    if (tOut < pc.N) Y.d[tOut * pc.M + outRow] = sC[wRow * 36u + c] + bias;
                 }
             }
         """;
 
+    // K=64 single-load Q4_K Tensor Core GEMM: loads each uint32 of Qs ONCE (unpacks both low+high 32-element halves) with 8-lane coalesced loads & 128B coalesced writeback!
     private static string BuildMatMulCoop32Q4K() => Coop32Header + """
 
         void main() {
             uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            uint mLoc = tid >> 2u, off4 = tid & 3u;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
             uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
             uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
-            uint row = m0 + mLoc, tGlob = t0 + mLoc;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
             uint k4Stride = pc.K >> 2u;
             Vec4Buf XV = Vec4Buf(pc.xAddr);
-            UIntBuf WU = UIntBuf(pc.wAddr + uint64_t(min(row, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            UIntBuf WU0 = UIntBuf(pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            UIntBuf WU1 = UIntBuf(pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes));
 
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -1321,209 +1346,1036 @@ public static class VulkanComputeShaders
             uint nb = pc.K >> 8u;
             for (uint bi = 0u; bi < nb; bi++) {
                 uint boU = bi * 36u;
-                float d = 0.0, dmin = 0.0;
-                uint sc0 = 0u, sc1 = 0u, sc2 = 0u;
-                if (row < pc.M) {
-                    uint hd0 = WU.d[boU];
-                    d = fp16(hd0 & 0xFFFFu); dmin = fp16(hd0 >> 16u);
-                    sc0 = WU.d[boU + 1u]; sc1 = WU.d[boU + 2u]; sc2 = WU.d[boU + 3u];
+                float d0 = 0.0, dm0 = 0.0, d1 = 0.0, dm1 = 0.0;
+                uint sc0_0 = 0u, sc1_0 = 0u, sc2_0 = 0u;
+                uint sc0_1 = 0u, sc1_1 = 0u, sc2_1 = 0u;
+                if (row0 < pc.M) {
+                    uint hd = WU0.d[boU];
+                    d0 = fp16(hd & 0xFFFFu); dm0 = fp16(hd >> 16u);
+                    sc0_0 = WU0.d[boU + 1u]; sc1_0 = WU0.d[boU + 2u]; sc2_0 = WU0.d[boU + 3u];
                 }
-                for (uint sub = 0u; sub < 8u; sub++) {
-                    uint kBase = (bi << 8u) + (sub << 5u);
-                    uint aBase = mLoc * 40u + off4 * 8u;
-                    if (row < pc.M) {
-                        uint j = sub >> 1u, shN = (sub & 1u) * 4u;
-                        float sc, mn;
-                        if (sub < 4u) {
-                            uint sh = sub * 8u;
-                            sc = float((sc0 >> sh) & 63u); mn = float((sc1 >> sh) & 63u);
+                if (row1 < pc.M) {
+                    uint hd = WU1.d[boU];
+                    d1 = fp16(hd & 0xFFFFu); dm1 = fp16(hd >> 16u);
+                    sc0_1 = WU1.d[boU + 1u]; sc1_1 = WU1.d[boU + 2u]; sc2_1 = WU1.d[boU + 3u];
+                }
+                for (uint j = 0u; j < 4u; j++) {
+                    uint kBase = (bi << 8u) + (j << 6u);
+                    uint aBase0 = aRow0 * 72u + aOff * 4u;
+                    if (row0 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((sc0_0 >> sh0) & 63u); mLo = float((sc1_0 >> sh0) & 63u);
+                            sHi = float((sc0_0 >> sh1) & 63u); mHi = float((sc1_0 >> sh1) & 63u);
                         } else {
-                            uint sh = (sub - 4u) * 8u;
-                            uint b0 = (sc2 >> sh) & 255u, b1 = (sc0 >> sh) & 255u, b2 = (sc1 >> sh) & 255u;
-                            sc = float((b0 & 15u) | ((b1 >> 6u) << 4u));
-                            mn = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (sc2_0 >> sh0) & 255u, b1 = (sc0_0 >> sh0) & 255u, b2 = (sc1_0 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (sc2_0 >> sh1) & 255u, c1 = (sc0_0 >> sh1) & 255u, c2 = (sc1_0 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
                         }
-                        float ds = d * sc, dm = dmin * mn;
-                        uint qA = WU.d[boU + 4u + j * 8u + off4 * 2u];
-                        uint qB = WU.d[boU + 4u + j * 8u + off4 * 2u + 1u];
-                        sA[aBase + 0u] = float16_t(ds * float((qA >> shN) & 15u) - dm);
-                        sA[aBase + 1u] = float16_t(ds * float((qA >> (shN + 8u)) & 15u) - dm);
-                        sA[aBase + 2u] = float16_t(ds * float((qA >> (shN + 16u)) & 15u) - dm);
-                        sA[aBase + 3u] = float16_t(ds * float((qA >> (shN + 24u)) & 15u) - dm);
-                        sA[aBase + 4u] = float16_t(ds * float((qB >> shN) & 15u) - dm);
-                        sA[aBase + 5u] = float16_t(ds * float((qB >> (shN + 8u)) & 15u) - dm);
-                        sA[aBase + 6u] = float16_t(ds * float((qB >> (shN + 16u)) & 15u) - dm);
-                        sA[aBase + 7u] = float16_t(ds * float((qB >> (shN + 24u)) & 15u) - dm);
+                        float dsLo = d0 * sLo, dnLo = dm0 * mLo, dsHi = d0 * sHi, dnHi = dm0 * mHi;
+                        uint q = WU0.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase0 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase0 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase0 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase0 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase0 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase0 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase0 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase0 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
                     } else {
-                        for (uint z = 0u; z < 8u; z++) sA[aBase + z] = float16_t(0.0);
+                        sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                        sA[aBase0 + 32u] = float16_t(0.0); sA[aBase0 + 33u] = float16_t(0.0); sA[aBase0 + 34u] = float16_t(0.0); sA[aBase0 + 35u] = float16_t(0.0);
+                    }
+                    uint aBase1 = (aRow0 + 16u) * 72u + aOff * 4u;
+                    if (row1 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((sc0_1 >> sh0) & 63u); mLo = float((sc1_1 >> sh0) & 63u);
+                            sHi = float((sc0_1 >> sh1) & 63u); mHi = float((sc1_1 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (sc2_1 >> sh0) & 255u, b1 = (sc0_1 >> sh0) & 255u, b2 = (sc1_1 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (sc2_1 >> sh1) & 255u, c1 = (sc0_1 >> sh1) & 255u, c2 = (sc1_1 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = d1 * sLo, dnLo = dm1 * mLo, dsHi = d1 * sHi, dnHi = dm1 * mHi;
+                        uint q = WU1.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase1 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase1 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase1 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase1 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase1 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase1 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase1 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase1 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                        sA[aBase1 + 32u] = float16_t(0.0); sA[aBase1 + 33u] = float16_t(0.0); sA[aBase1 + 34u] = float16_t(0.0); sA[aBase1 + 35u] = float16_t(0.0);
                     }
         """ + Coop32LoadBAndMma + """
                 }
             }
         """ + Coop32WriteOut + "\n}";
 
+    // K=64 coalesced Q6_K Tensor Core GEMM: shares each qh load across 2 quarters (2x fewer qh loads & 2x fewer barriers) + coalesced 128B writeback!
     private static string BuildMatMulCoop32Q6K() => Coop32Header + """
 
         void main() {
             uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            uint mLoc = tid >> 2u, off4 = tid & 3u;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
             uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
             uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
-            uint row = m0 + mLoc, tGlob = t0 + mLoc;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
             uint k4Stride = pc.K >> 2u;
             Vec4Buf XV = Vec4Buf(pc.xAddr);
-            uint64_t rowBase = pc.wAddr + uint64_t(min(row, pc.M - 1u)) * uint64_t(pc.rowBytes);
-            U16Buf WU16 = U16Buf(rowBase);
-            SByteBuf WS = SByteBuf(rowBase);
+            uint64_t rb0 = pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            uint64_t rb1 = pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            U16Buf WU0 = U16Buf(rb0); SByteBuf WS0 = SByteBuf(rb0);
+            U16Buf WU1 = U16Buf(rb1); SByteBuf WS1 = SByteBuf(rb1);
 
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
             uint nb = pc.K >> 8u;
-            uint isHalf = off4 >> 1u;
+            uint isHalf = aOff >> 2u;
+            uint l0 = aOff * 2u;
             for (uint bi = 0u; bi < nb; bi++) {
                 uint bo16 = bi * 105u;
-                float d = (row < pc.M) ? fp16(uint(WU16.d[bo16 + 104u])) : 0.0;
-                for (uint sub = 0u; sub < 8u; sub++) {
-                    uint kBase = (bi << 8u) + (sub << 5u);
-                    uint aBase = mLoc * 40u + off4 * 8u;
-                    if (row < pc.M) {
-                        uint n = sub >> 2u, q = sub & 3u;
-                        uint qlBase = bo16 + n * 32u + (q & 1u) * 16u;
-                        uint qhBase = bo16 + 64u + n * 16u;
-                        uint shQl = (q >> 1u) * 4u, shQh = q * 2u;
-                        float ds = d * float(WS.d[bi * 210u + 192u + n * 8u + q * 2u + isHalf]);
-                        for (uint k = 0u; k < 4u; k++) {
-                            uint l = off4 * 4u + k;
-                            uint ql = uint(WU16.d[qlBase + l]);
-                            uint qh = uint(WU16.d[qhBase + l]);
-                            sA[aBase + k * 2u + 0u] = float16_t(ds * float(int(((ql >> shQl) & 15u) | (((qh >> shQh) & 3u) << 4u)) - 32));
-                            sA[aBase + k * 2u + 1u] = float16_t(ds * float(int(((ql >> (shQl + 8u)) & 15u) | (((qh >> (shQh + 8u)) & 3u) << 4u)) - 32));
-                        }
+                float d0 = (row0 < pc.M) ? fp16(uint(WU0.d[bo16 + 104u])) : 0.0;
+                float d1 = (row1 < pc.M) ? fp16(uint(WU1.d[bo16 + 104u])) : 0.0;
+                for (uint h64 = 0u; h64 < 4u; h64++) {
+                    uint kBase = (bi << 8u) + (h64 << 6u);
+                    uint n = h64 >> 1u, half64 = h64 & 1u;
+                    uint qlBase = bo16 + n * 32u + l0;
+                    uint qhBase = bo16 + 64u + n * 16u + l0;
+                    uint shQl = half64 * 4u;
+                    uint shQh0 = half64 * 4u, shQh1 = shQh0 + 2u;
+                    uint scBase0 = bi * 210u + 192u + n * 8u + half64 * 4u + isHalf;
+                    uint scBase1 = scBase0 + 2u;
+
+                    uint aBase0 = aRow0 * 72u + aOff * 4u;
+                    if (row0 < pc.M) {
+                        float ds0 = d0 * float(WS0.d[scBase0]);
+                        float ds1 = d0 * float(WS0.d[scBase1]);
+                        uint ql0A = uint(WU0.d[qlBase]),      ql0B = uint(WU0.d[qlBase + 1u]);
+                        uint ql1A = uint(WU0.d[qlBase + 16u]), ql1B = uint(WU0.d[qlBase + 17u]);
+                        uint qhA  = uint(WU0.d[qhBase]),      qhB  = uint(WU0.d[qhBase + 1u]);
+                        sA[aBase0 + 0u]  = float16_t(ds0 * float(int(((ql0A >> shQl) & 15u)        | (((qhA >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 1u]  = float16_t(ds0 * float(int(((ql0A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 2u]  = float16_t(ds0 * float(int(((ql0B >> shQl) & 15u)        | (((qhB >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 3u]  = float16_t(ds0 * float(int(((ql0B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 32u] = float16_t(ds1 * float(int(((ql1A >> shQl) & 15u)        | (((qhA >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 33u] = float16_t(ds1 * float(int(((ql1A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 34u] = float16_t(ds1 * float(int(((ql1B >> shQl) & 15u)        | (((qhB >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 35u] = float16_t(ds1 * float(int(((ql1B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
                     } else {
-                        for (uint z = 0u; z < 8u; z++) sA[aBase + z] = float16_t(0.0);
+                        sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                        sA[aBase0 + 32u] = float16_t(0.0); sA[aBase0 + 33u] = float16_t(0.0); sA[aBase0 + 34u] = float16_t(0.0); sA[aBase0 + 35u] = float16_t(0.0);
+                    }
+
+                    uint aBase1 = (aRow0 + 16u) * 72u + aOff * 4u;
+                    if (row1 < pc.M) {
+                        float ds0 = d1 * float(WS1.d[scBase0]);
+                        float ds1 = d1 * float(WS1.d[scBase1]);
+                        uint ql0A = uint(WU1.d[qlBase]),      ql0B = uint(WU1.d[qlBase + 1u]);
+                        uint ql1A = uint(WU1.d[qlBase + 16u]), ql1B = uint(WU1.d[qlBase + 17u]);
+                        uint qhA  = uint(WU1.d[qhBase]),      qhB  = uint(WU1.d[qhBase + 1u]);
+                        sA[aBase1 + 0u]  = float16_t(ds0 * float(int(((ql0A >> shQl) & 15u)        | (((qhA >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 1u]  = float16_t(ds0 * float(int(((ql0A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 2u]  = float16_t(ds0 * float(int(((ql0B >> shQl) & 15u)        | (((qhB >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 3u]  = float16_t(ds0 * float(int(((ql0B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 32u] = float16_t(ds1 * float(int(((ql1A >> shQl) & 15u)        | (((qhA >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 33u] = float16_t(ds1 * float(int(((ql1A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 34u] = float16_t(ds1 * float(int(((ql1B >> shQl) & 15u)        | (((qhB >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 35u] = float16_t(ds1 * float(int(((ql1B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                    } else {
+                        sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                        sA[aBase1 + 32u] = float16_t(0.0); sA[aBase1 + 33u] = float16_t(0.0); sA[aBase1 + 34u] = float16_t(0.0); sA[aBase1 + 35u] = float16_t(0.0);
                     }
         """ + Coop32LoadBAndMma + """
                 }
             }
         """ + Coop32WriteOut + "\n}";
 
+    // K=64 coalesced Q5_0 Tensor Core GEMM.
     private static string BuildMatMulCoop32Q5_0() => Coop32Header + """
 
         void main() {
             uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            uint mLoc = tid >> 2u, off4 = tid & 3u;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint blk = aOff >> 2u, o4 = aOff & 3u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
             uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
             uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
-            uint row = m0 + mLoc, tGlob = t0 + mLoc;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
             uint k4Stride = pc.K >> 2u;
             Vec4Buf XV = Vec4Buf(pc.xAddr);
-            U16Buf WU16 = U16Buf(pc.wAddr + uint64_t(min(row, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU0 = U16Buf(pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU1 = U16Buf(pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes));
 
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-            for (uint kBase = 0u; kBase < pc.K; kBase += 32u) {
-                uint aBase = mLoc * 40u + off4 * 4u;
-                if (row < pc.M) {
-                    uint bo16 = (kBase >> 5u) * 11u;
-                    float d = fp16(uint(WU16.d[bo16]));
-                    uint qhLo = uint(WU16.d[bo16 + 1u]) >> (off4 * 4u);
-                    uint qhHi = uint(WU16.d[bo16 + 2u]) >> (off4 * 4u);
-                    uint q01  = uint(WU16.d[bo16 + 3u + off4 * 2u]);
-                    uint q23  = uint(WU16.d[bo16 + 4u + off4 * 2u]);
-                    sA[aBase + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
-                    sA[aBase + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
-                    sA[aBase + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
-                    sA[aBase + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
-                    sA[aBase + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
-                    sA[aBase + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
-                    sA[aBase + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
-                    sA[aBase + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+            for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+                uint bo16 = ((kBase >> 5u) + blk) * 11u;
+                uint aBase0 = aRow0 * 72u + blk * 32u + o4 * 4u;
+                if (row0 < pc.M) {
+                    float d = fp16(uint(WU0.d[bo16]));
+                    uint qhLo = uint(WU0.d[bo16 + 1u]) >> (o4 * 4u);
+                    uint qhHi = uint(WU0.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01  = uint(WU0.d[bo16 + 3u + o4 * 2u]);
+                    uint q23  = uint(WU0.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase0 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase0 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase0 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
                 } else {
-                    sA[aBase + 0u] = float16_t(0.0); sA[aBase + 1u] = float16_t(0.0); sA[aBase + 2u] = float16_t(0.0); sA[aBase + 3u] = float16_t(0.0);
-                    sA[aBase + 16u] = float16_t(0.0); sA[aBase + 17u] = float16_t(0.0); sA[aBase + 18u] = float16_t(0.0); sA[aBase + 19u] = float16_t(0.0);
+                    sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                    sA[aBase0 + 16u] = float16_t(0.0); sA[aBase0 + 17u] = float16_t(0.0); sA[aBase0 + 18u] = float16_t(0.0); sA[aBase0 + 19u] = float16_t(0.0);
+                }
+                uint aBase1 = (aRow0 + 16u) * 72u + blk * 32u + o4 * 4u;
+                if (row1 < pc.M) {
+                    float d = fp16(uint(WU1.d[bo16]));
+                    uint qhLo = uint(WU1.d[bo16 + 1u]) >> (o4 * 4u);
+                    uint qhHi = uint(WU1.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01  = uint(WU1.d[bo16 + 3u + o4 * 2u]);
+                    uint q23  = uint(WU1.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase1 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase1 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase1 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                    sA[aBase1 + 16u] = float16_t(0.0); sA[aBase1 + 17u] = float16_t(0.0); sA[aBase1 + 18u] = float16_t(0.0); sA[aBase1 + 19u] = float16_t(0.0);
                 }
         """ + Coop32LoadBAndMma + """
             }
         """ + Coop32WriteOut + "\n}";
 
+    // K=64 coalesced Q8_0 Tensor Core GEMM.
     private static string BuildMatMulCoop32Q8_0() => Coop32Header + """
 
         void main() {
             uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            uint mLoc = tid >> 2u, off4 = tid & 3u;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint blk = aOff >> 2u, o4 = aOff & 3u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
             uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
             uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
-            uint row = m0 + mLoc, tGlob = t0 + mLoc;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
             uint k4Stride = pc.K >> 2u;
             Vec4Buf XV = Vec4Buf(pc.xAddr);
-            U16Buf WU16 = U16Buf(pc.wAddr + uint64_t(min(row, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU0 = U16Buf(pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU1 = U16Buf(pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes));
 
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-            for (uint kBase = 0u; kBase < pc.K; kBase += 32u) {
-                uint aBase = mLoc * 40u + off4 * 8u;
-                if (row < pc.M) {
-                    uint bo16 = (kBase >> 5u) * 17u;
-                    float d = fp16(uint(WU16.d[bo16]));
-                    uint p0 = uint(WU16.d[bo16 + 1u + off4 * 4u + 0u]);
-                    uint p1 = uint(WU16.d[bo16 + 1u + off4 * 4u + 1u]);
-                    uint p2 = uint(WU16.d[bo16 + 1u + off4 * 4u + 2u]);
-                    uint p3 = uint(WU16.d[bo16 + 1u + off4 * 4u + 3u]);
-                    sA[aBase + 0u] = float16_t(d * float(bitfieldExtract(int(p0), 0, 8)));
-                    sA[aBase + 1u] = float16_t(d * float(bitfieldExtract(int(p0), 8, 8)));
-                    sA[aBase + 2u] = float16_t(d * float(bitfieldExtract(int(p1), 0, 8)));
-                    sA[aBase + 3u] = float16_t(d * float(bitfieldExtract(int(p1), 8, 8)));
-                    sA[aBase + 4u] = float16_t(d * float(bitfieldExtract(int(p2), 0, 8)));
-                    sA[aBase + 5u] = float16_t(d * float(bitfieldExtract(int(p2), 8, 8)));
-                    sA[aBase + 6u] = float16_t(d * float(bitfieldExtract(int(p3), 0, 8)));
-                    sA[aBase + 7u] = float16_t(d * float(bitfieldExtract(int(p3), 8, 8)));
+            for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+                uint bo16 = ((kBase >> 5u) + blk) * 17u;
+                uint aBase0 = aRow0 * 72u + blk * 32u + o4 * 8u;
+                if (row0 < pc.M) {
+                    float d = fp16(uint(WU0.d[bo16]));
+                    uint p0 = uint(WU0.d[bo16 + 1u + o4 * 4u + 0u]);
+                    uint p1 = uint(WU0.d[bo16 + 1u + o4 * 4u + 1u]);
+                    uint p2 = uint(WU0.d[bo16 + 1u + o4 * 4u + 2u]);
+                    uint p3 = uint(WU0.d[bo16 + 1u + o4 * 4u + 3u]);
+                    sA[aBase0 + 0u] = float16_t(d * float(bitfieldExtract(int(p0), 0, 8)));
+                    sA[aBase0 + 1u] = float16_t(d * float(bitfieldExtract(int(p0), 8, 8)));
+                    sA[aBase0 + 2u] = float16_t(d * float(bitfieldExtract(int(p1), 0, 8)));
+                    sA[aBase0 + 3u] = float16_t(d * float(bitfieldExtract(int(p1), 8, 8)));
+                    sA[aBase0 + 4u] = float16_t(d * float(bitfieldExtract(int(p2), 0, 8)));
+                    sA[aBase0 + 5u] = float16_t(d * float(bitfieldExtract(int(p2), 8, 8)));
+                    sA[aBase0 + 6u] = float16_t(d * float(bitfieldExtract(int(p3), 0, 8)));
+                    sA[aBase0 + 7u] = float16_t(d * float(bitfieldExtract(int(p3), 8, 8)));
                 } else {
-                    for (uint z = 0u; z < 8u; z++) sA[aBase + z] = float16_t(0.0);
+                    for (uint z = 0u; z < 8u; z++) sA[aBase0 + z] = float16_t(0.0);
+                }
+                uint aBase1 = (aRow0 + 16u) * 72u + blk * 32u + o4 * 8u;
+                if (row1 < pc.M) {
+                    float d = fp16(uint(WU1.d[bo16]));
+                    uint p0 = uint(WU1.d[bo16 + 1u + o4 * 4u + 0u]);
+                    uint p1 = uint(WU1.d[bo16 + 1u + o4 * 4u + 1u]);
+                    uint p2 = uint(WU1.d[bo16 + 1u + o4 * 4u + 2u]);
+                    uint p3 = uint(WU1.d[bo16 + 1u + o4 * 4u + 3u]);
+                    sA[aBase1 + 0u] = float16_t(d * float(bitfieldExtract(int(p0), 0, 8)));
+                    sA[aBase1 + 1u] = float16_t(d * float(bitfieldExtract(int(p0), 8, 8)));
+                    sA[aBase1 + 2u] = float16_t(d * float(bitfieldExtract(int(p1), 0, 8)));
+                    sA[aBase1 + 3u] = float16_t(d * float(bitfieldExtract(int(p1), 8, 8)));
+                    sA[aBase1 + 4u] = float16_t(d * float(bitfieldExtract(int(p2), 0, 8)));
+                    sA[aBase1 + 5u] = float16_t(d * float(bitfieldExtract(int(p2), 8, 8)));
+                    sA[aBase1 + 6u] = float16_t(d * float(bitfieldExtract(int(p3), 0, 8)));
+                    sA[aBase1 + 7u] = float16_t(d * float(bitfieldExtract(int(p3), 8, 8)));
+                } else {
+                    for (uint z = 0u; z < 8u; z++) sA[aBase1 + z] = float16_t(0.0);
                 }
         """ + Coop32LoadBAndMma + """
             }
         """ + Coop32WriteOut + "\n}";
 
+    // K=64 coalesced Q4_0 Tensor Core GEMM.
     private static string BuildMatMulCoop32Q4_0() => Coop32Header + """
 
         void main() {
             uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            uint mLoc = tid >> 2u, off4 = tid & 3u;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint blk = aOff >> 2u, o4 = aOff & 3u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
             uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
             uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
-            uint row = m0 + mLoc, tGlob = t0 + mLoc;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
             uint k4Stride = pc.K >> 2u;
             Vec4Buf XV = Vec4Buf(pc.xAddr);
-            U16Buf WU16 = U16Buf(pc.wAddr + uint64_t(min(row, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU0 = U16Buf(pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU1 = U16Buf(pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes));
 
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-            for (uint kBase = 0u; kBase < pc.K; kBase += 32u) {
-                uint aBase = mLoc * 40u + off4 * 4u;
-                if (row < pc.M) {
-                    uint bo16 = (kBase >> 5u) * 9u;
-                    float d = fp16(uint(WU16.d[bo16]));
-                    uint q01 = uint(WU16.d[bo16 + 1u + off4 * 2u]);
-                    uint q23 = uint(WU16.d[bo16 + 2u + off4 * 2u]);
-                    sA[aBase + 0u]  = float16_t(d * float(int(q01 & 15u) - 8));
-                    sA[aBase + 1u]  = float16_t(d * float(int((q01 >> 8u) & 15u) - 8));
-                    sA[aBase + 2u]  = float16_t(d * float(int(q23 & 15u) - 8));
-                    sA[aBase + 3u]  = float16_t(d * float(int((q23 >> 8u) & 15u) - 8));
-                    sA[aBase + 16u] = float16_t(d * float(int((q01 >> 4u) & 15u) - 8));
-                    sA[aBase + 17u] = float16_t(d * float(int((q01 >> 12u) & 15u) - 8));
-                    sA[aBase + 18u] = float16_t(d * float(int((q23 >> 4u) & 15u) - 8));
-                    sA[aBase + 19u] = float16_t(d * float(int((q23 >> 12u) & 15u) - 8));
+            for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+                uint bo16 = ((kBase >> 5u) + blk) * 9u;
+                uint aBase0 = aRow0 * 72u + blk * 32u + o4 * 4u;
+                if (row0 < pc.M) {
+                    float d = fp16(uint(WU0.d[bo16]));
+                    uint q01 = uint(WU0.d[bo16 + 1u + o4 * 2u]);
+                    uint q23 = uint(WU0.d[bo16 + 2u + o4 * 2u]);
+                    sA[aBase0 + 0u]  = float16_t(d * float(int(q01 & 15u) - 8));
+                    sA[aBase0 + 1u]  = float16_t(d * float(int((q01 >> 8u) & 15u) - 8));
+                    sA[aBase0 + 2u]  = float16_t(d * float(int(q23 & 15u) - 8));
+                    sA[aBase0 + 3u]  = float16_t(d * float(int((q23 >> 8u) & 15u) - 8));
+                    sA[aBase0 + 16u] = float16_t(d * float(int((q01 >> 4u) & 15u) - 8));
+                    sA[aBase0 + 17u] = float16_t(d * float(int((q01 >> 12u) & 15u) - 8));
+                    sA[aBase0 + 18u] = float16_t(d * float(int((q23 >> 4u) & 15u) - 8));
+                    sA[aBase0 + 19u] = float16_t(d * float(int((q23 >> 12u) & 15u) - 8));
                 } else {
-                    sA[aBase + 0u] = float16_t(0.0); sA[aBase + 1u] = float16_t(0.0); sA[aBase + 2u] = float16_t(0.0); sA[aBase + 3u] = float16_t(0.0);
-                    sA[aBase + 16u] = float16_t(0.0); sA[aBase + 17u] = float16_t(0.0); sA[aBase + 18u] = float16_t(0.0); sA[aBase + 19u] = float16_t(0.0);
+                    sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                    sA[aBase0 + 16u] = float16_t(0.0); sA[aBase0 + 17u] = float16_t(0.0); sA[aBase0 + 18u] = float16_t(0.0); sA[aBase0 + 19u] = float16_t(0.0);
+                }
+                uint aBase1 = (aRow0 + 16u) * 72u + blk * 32u + o4 * 4u;
+                if (row1 < pc.M) {
+                    float d = fp16(uint(WU1.d[bo16]));
+                    uint q01 = uint(WU1.d[bo16 + 1u + o4 * 2u]);
+                    uint q23 = uint(WU1.d[bo16 + 2u + o4 * 2u]);
+                    sA[aBase1 + 0u]  = float16_t(d * float(int(q01 & 15u) - 8));
+                    sA[aBase1 + 1u]  = float16_t(d * float(int((q01 >> 8u) & 15u) - 8));
+                    sA[aBase1 + 2u]  = float16_t(d * float(int(q23 & 15u) - 8));
+                    sA[aBase1 + 3u]  = float16_t(d * float(int((q23 >> 8u) & 15u) - 8));
+                    sA[aBase1 + 16u] = float16_t(d * float(int((q01 >> 4u) & 15u) - 8));
+                    sA[aBase1 + 17u] = float16_t(d * float(int((q01 >> 12u) & 15u) - 8));
+                    sA[aBase1 + 18u] = float16_t(d * float(int((q23 >> 4u) & 15u) - 8));
+                    sA[aBase1 + 19u] = float16_t(d * float(int((q23 >> 12u) & 15u) - 8));
+                } else {
+                    sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                    sA[aBase1 + 16u] = float16_t(0.0); sA[aBase1 + 17u] = float16_t(0.0); sA[aBase1 + 18u] = float16_t(0.0); sA[aBase1 + 19u] = float16_t(0.0);
                 }
         """ + Coop32LoadBAndMma + """
             }
         """ + Coop32WriteOut + "\n}";
+
+    // High-occupancy 2-warp (64-thread) 16x32x64 Tensor Core GEMM for M <= 1024 (256 WGs on M=1024, N=128 -> 2 WGs/SM on RTX 4090!).
+    private const string Coop16x32Header = """
+        #version 450
+        #extension GL_EXT_buffer_reference : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+        #extension GL_KHR_memory_scope_semantics : require
+        #extension GL_KHR_cooperative_matrix : require
+
+        layout(buffer_reference, std430, buffer_reference_align = 4) buffer FloatBuf { float d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 4) buffer UIntBuf { uint d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer SByteBuf { int8_t d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
+        float fp16(uint h) { return unpackHalf2x16(h).x; }
+
+        layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+        layout(push_constant) uniform PC { uint64_t wAddr, xAddr, yAddr, biasAddr; uint K, M, N, rowBytes; } pc;
+        shared float16_t sA[16 * 72];
+        shared float16_t sB[32 * 72];
+        shared float sC[16 * 36];
+        """;
+
+    private const string Coop16x32LoadBAndMma = """
+                for (uint rt = 0u; rt < 8u; rt++) {
+                    uint nLoc = bTok + rt * 4u;
+                    uint tGlob = t0 + nLoc;
+                    vec4 xv = (tGlob < pc.N) ? XV.d[tGlob * k4Stride + (kBase >> 2u) + bK4] : vec4(0.0);
+                    uint bOff = nLoc * 72u + bK4 * 4u;
+                    sB[bOff + 0u] = float16_t(xv.x);
+                    sB[bOff + 1u] = float16_t(xv.y);
+                    sB[bOff + 2u] = float16_t(xv.z);
+                    sB[bOff + 3u] = float16_t(xv.w);
+                }
+                barrier();
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                uint bOffMma = wx * 16u * 72u;
+                coopMatLoad(matA, sA, 0u,  72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma,       72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matC = coopMatMulAdd(matA, matB, matC);
+                coopMatLoad(matA, sA, 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 16u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matC = coopMatMulAdd(matA, matB, matC);
+                coopMatLoad(matA, sA, 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 32u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matC = coopMatMulAdd(matA, matB, matC);
+                coopMatLoad(matA, sA, 48u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 48u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matC = coopMatMulAdd(matA, matB, matC);
+                barrier();
+        """;
+
+    private const string Coop16x32WriteOut = """
+            coopMatStore(matC, sC, wx * 16u, 36u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            FloatBuf Y = FloatBuf(pc.yAddr);
+            uint wRow = tid & 15u;
+            uint wCol = tid >> 4u;
+            uint outRow = m0 + wRow;
+            if (outRow < pc.M) {
+                float bias = (pc.biasAddr != 0ul) ? FloatBuf(pc.biasAddr).d[outRow] : 0.0;
+                for (uint c = wCol; c < 32u; c += 4u) {
+                    uint tOut = t0 + c;
+                    if (tOut < pc.N) Y.d[tOut * pc.M + outRow] = sC[wRow * 36u + c] + bias;
+                }
+            }
+        """;
+
+    private static string BuildMatMulCoop16x32Q4K() => Coop16x32Header + """
+
+        void main() {
+            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
+            uint wx = gl_LocalInvocationID.y;
+            uint m0 = gl_WorkGroupID.x * 16u, t0 = gl_WorkGroupID.y * 32u;
+            uint row0 = m0 + aRow0, row1 = row0 + 8u;
+            uint k4Stride = pc.K >> 2u;
+            Vec4Buf XV = Vec4Buf(pc.xAddr);
+            UIntBuf WU0 = UIntBuf(pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            UIntBuf WU1 = UIntBuf(pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes));
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+            uint nb = pc.K >> 8u;
+            for (uint bi = 0u; bi < nb; bi++) {
+                uint boU = bi * 36u;
+                float d0 = 0.0, dm0 = 0.0, d1 = 0.0, dm1 = 0.0;
+                uint sc0_0 = 0u, sc1_0 = 0u, sc2_0 = 0u, sc0_1 = 0u, sc1_1 = 0u, sc2_1 = 0u;
+                if (row0 < pc.M) {
+                    uint hd = WU0.d[boU]; d0 = fp16(hd & 0xFFFFu); dm0 = fp16(hd >> 16u);
+                    sc0_0 = WU0.d[boU + 1u]; sc1_0 = WU0.d[boU + 2u]; sc2_0 = WU0.d[boU + 3u];
+                }
+                if (row1 < pc.M) {
+                    uint hd = WU1.d[boU]; d1 = fp16(hd & 0xFFFFu); dm1 = fp16(hd >> 16u);
+                    sc0_1 = WU1.d[boU + 1u]; sc1_1 = WU1.d[boU + 2u]; sc2_1 = WU1.d[boU + 3u];
+                }
+                for (uint j = 0u; j < 4u; j++) {
+                    uint kBase = (bi << 8u) + (j << 6u);
+                    uint aBase0 = aRow0 * 72u + aOff * 4u;
+                    if (row0 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((sc0_0 >> sh0) & 63u); mLo = float((sc1_0 >> sh0) & 63u);
+                            sHi = float((sc0_0 >> sh1) & 63u); mHi = float((sc1_0 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (sc2_0 >> sh0) & 255u, b1 = (sc0_0 >> sh0) & 255u, b2 = (sc1_0 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (sc2_0 >> sh1) & 255u, c1 = (sc0_0 >> sh1) & 255u, c2 = (sc1_0 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = d0 * sLo, dnLo = dm0 * mLo, dsHi = d0 * sHi, dnHi = dm0 * mHi;
+                        uint q = WU0.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase0 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase0 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase0 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase0 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase0 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase0 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase0 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase0 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                        sA[aBase0 + 32u] = float16_t(0.0); sA[aBase0 + 33u] = float16_t(0.0); sA[aBase0 + 34u] = float16_t(0.0); sA[aBase0 + 35u] = float16_t(0.0);
+                    }
+                    uint aBase1 = (aRow0 + 8u) * 72u + aOff * 4u;
+                    if (row1 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((sc0_1 >> sh0) & 63u); mLo = float((sc1_1 >> sh0) & 63u);
+                            sHi = float((sc0_1 >> sh1) & 63u); mHi = float((sc1_1 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (sc2_1 >> sh0) & 255u, b1 = (sc0_1 >> sh0) & 255u, b2 = (sc1_1 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (sc2_1 >> sh1) & 255u, c1 = (sc0_1 >> sh1) & 255u, c2 = (sc1_1 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = d1 * sLo, dnLo = dm1 * mLo, dsHi = d1 * sHi, dnHi = dm1 * mHi;
+                        uint q = WU1.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase1 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase1 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase1 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase1 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase1 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase1 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase1 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase1 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                        sA[aBase1 + 32u] = float16_t(0.0); sA[aBase1 + 33u] = float16_t(0.0); sA[aBase1 + 34u] = float16_t(0.0); sA[aBase1 + 35u] = float16_t(0.0);
+                    }
+        """ + Coop16x32LoadBAndMma + """
+                }
+            }
+        """ + Coop16x32WriteOut + "\n}";
+
+    private static string BuildMatMulCoop16x32Q6K() => Coop16x32Header + """
+
+        void main() {
+            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
+            uint wx = gl_LocalInvocationID.y;
+            uint m0 = gl_WorkGroupID.x * 16u, t0 = gl_WorkGroupID.y * 32u;
+            uint row0 = m0 + aRow0, row1 = row0 + 8u;
+            uint k4Stride = pc.K >> 2u;
+            Vec4Buf XV = Vec4Buf(pc.xAddr);
+            uint64_t rb0 = pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            uint64_t rb1 = pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            U16Buf WU0 = U16Buf(rb0); SByteBuf WS0 = SByteBuf(rb0);
+            U16Buf WU1 = U16Buf(rb1); SByteBuf WS1 = SByteBuf(rb1);
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+            uint nb = pc.K >> 8u;
+            uint isHalf = aOff >> 2u;
+            uint l0 = aOff * 2u;
+            for (uint bi = 0u; bi < nb; bi++) {
+                uint bo16 = bi * 105u;
+                float d0 = (row0 < pc.M) ? fp16(uint(WU0.d[bo16 + 104u])) : 0.0;
+                float d1 = (row1 < pc.M) ? fp16(uint(WU1.d[bo16 + 104u])) : 0.0;
+                for (uint h64 = 0u; h64 < 4u; h64++) {
+                    uint kBase = (bi << 8u) + (h64 << 6u);
+                    uint n = h64 >> 1u, half64 = h64 & 1u;
+                    uint qlBase = bo16 + n * 32u + l0;
+                    uint qhBase = bo16 + 64u + n * 16u + l0;
+                    uint shQl = half64 * 4u, shQh0 = half64 * 4u, shQh1 = shQh0 + 2u;
+                    uint scBase0 = bi * 210u + 192u + n * 8u + half64 * 4u + isHalf;
+                    uint scBase1 = scBase0 + 2u;
+
+                    uint aBase0 = aRow0 * 72u + aOff * 4u;
+                    if (row0 < pc.M) {
+                        float ds0 = d0 * float(WS0.d[scBase0]), ds1 = d0 * float(WS0.d[scBase1]);
+                        uint ql0A = uint(WU0.d[qlBase]),      ql0B = uint(WU0.d[qlBase + 1u]);
+                        uint ql1A = uint(WU0.d[qlBase + 16u]), ql1B = uint(WU0.d[qlBase + 17u]);
+                        uint qhA  = uint(WU0.d[qhBase]),      qhB  = uint(WU0.d[qhBase + 1u]);
+                        sA[aBase0 + 0u]  = float16_t(ds0 * float(int(((ql0A >> shQl) & 15u)        | (((qhA >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 1u]  = float16_t(ds0 * float(int(((ql0A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 2u]  = float16_t(ds0 * float(int(((ql0B >> shQl) & 15u)        | (((qhB >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 3u]  = float16_t(ds0 * float(int(((ql0B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 32u] = float16_t(ds1 * float(int(((ql1A >> shQl) & 15u)        | (((qhA >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 33u] = float16_t(ds1 * float(int(((ql1A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 34u] = float16_t(ds1 * float(int(((ql1B >> shQl) & 15u)        | (((qhB >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase0 + 35u] = float16_t(ds1 * float(int(((ql1B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                    } else {
+                        sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                        sA[aBase0 + 32u] = float16_t(0.0); sA[aBase0 + 33u] = float16_t(0.0); sA[aBase0 + 34u] = float16_t(0.0); sA[aBase0 + 35u] = float16_t(0.0);
+                    }
+                    uint aBase1 = (aRow0 + 8u) * 72u + aOff * 4u;
+                    if (row1 < pc.M) {
+                        float ds0 = d1 * float(WS1.d[scBase0]), ds1 = d1 * float(WS1.d[scBase1]);
+                        uint ql0A = uint(WU1.d[qlBase]),      ql0B = uint(WU1.d[qlBase + 1u]);
+                        uint ql1A = uint(WU1.d[qlBase + 16u]), ql1B = uint(WU1.d[qlBase + 17u]);
+                        uint qhA  = uint(WU1.d[qhBase]),      qhB  = uint(WU1.d[qhBase + 1u]);
+                        sA[aBase1 + 0u]  = float16_t(ds0 * float(int(((ql0A >> shQl) & 15u)        | (((qhA >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 1u]  = float16_t(ds0 * float(int(((ql0A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 2u]  = float16_t(ds0 * float(int(((ql0B >> shQl) & 15u)        | (((qhB >> shQh0) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 3u]  = float16_t(ds0 * float(int(((ql0B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh0 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 32u] = float16_t(ds1 * float(int(((ql1A >> shQl) & 15u)        | (((qhA >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 33u] = float16_t(ds1 * float(int(((ql1A >> (shQl + 8u)) & 15u) | (((qhA >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 34u] = float16_t(ds1 * float(int(((ql1B >> shQl) & 15u)        | (((qhB >> shQh1) & 3u) << 4u)) - 32));
+                        sA[aBase1 + 35u] = float16_t(ds1 * float(int(((ql1B >> (shQl + 8u)) & 15u) | (((qhB >> (shQh1 + 8u)) & 3u) << 4u)) - 32));
+                    } else {
+                        sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                        sA[aBase1 + 32u] = float16_t(0.0); sA[aBase1 + 33u] = float16_t(0.0); sA[aBase1 + 34u] = float16_t(0.0); sA[aBase1 + 35u] = float16_t(0.0);
+                    }
+        """ + Coop16x32LoadBAndMma + """
+                }
+            }
+        """ + Coop16x32WriteOut + "\n}";
+
+    private static string BuildMatMulCoop16x32Q5_0() => Coop16x32Header + """
+
+        void main() {
+            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint blk = aOff >> 2u, o4 = aOff & 3u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
+            uint wx = gl_LocalInvocationID.y;
+            uint m0 = gl_WorkGroupID.x * 16u, t0 = gl_WorkGroupID.y * 32u;
+            uint row0 = m0 + aRow0, row1 = row0 + 8u;
+            uint k4Stride = pc.K >> 2u;
+            Vec4Buf XV = Vec4Buf(pc.xAddr);
+            U16Buf WU0 = U16Buf(pc.wAddr + uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes));
+            U16Buf WU1 = U16Buf(pc.wAddr + uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes));
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+            for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+                uint bo16 = ((kBase >> 5u) + blk) * 11u;
+                uint aBase0 = aRow0 * 72u + blk * 32u + o4 * 4u;
+                if (row0 < pc.M) {
+                    float d = fp16(uint(WU0.d[bo16]));
+                    uint qhLo = uint(WU0.d[bo16 + 1u]) >> (o4 * 4u);
+                    uint qhHi = uint(WU0.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01  = uint(WU0.d[bo16 + 3u + o4 * 2u]);
+                    uint q23  = uint(WU0.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase0 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase0 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase0 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                    sA[aBase0 + 16u] = float16_t(0.0); sA[aBase0 + 17u] = float16_t(0.0); sA[aBase0 + 18u] = float16_t(0.0); sA[aBase0 + 19u] = float16_t(0.0);
+                }
+                uint aBase1 = (aRow0 + 8u) * 72u + blk * 32u + o4 * 4u;
+                if (row1 < pc.M) {
+                    float d = fp16(uint(WU1.d[bo16]));
+                    uint qhLo = uint(WU1.d[bo16 + 1u]) >> (o4 * 4u);
+                    uint qhHi = uint(WU1.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01  = uint(WU1.d[bo16 + 3u + o4 * 2u]);
+                    uint q23  = uint(WU1.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase1 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase1 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase1 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                    sA[aBase1 + 16u] = float16_t(0.0); sA[aBase1 + 17u] = float16_t(0.0); sA[aBase1 + 18u] = float16_t(0.0); sA[aBase1 + 19u] = float16_t(0.0);
+                }
+        """ + Coop16x32LoadBAndMma + """
+            }
+        """ + Coop16x32WriteOut + "\n}";
+
+    // Fused Prefill Gate + Up + Activation (SwiGLU / GeGLU) 32x32x64 Tensor Core shaders:
+    // loads X ONCE into sB, eliminates intermediate Gate/Up VRAM traffic, elem_op dispatch, and 1 barrier per layer!
+    private const string Coop32GateUpHeader = """
+        #version 450
+        #extension GL_EXT_buffer_reference : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+        #extension GL_KHR_memory_scope_semantics : require
+        #extension GL_KHR_cooperative_matrix : require
+
+        layout(buffer_reference, std430, buffer_reference_align = 4) buffer FloatBuf { float d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 4) buffer UIntBuf { uint d[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
+        float fp16(uint h) { return unpackHalf2x16(h).x; }
+        float silu(float x) { return x / (1.0 + exp(-x)); }
+        float gelu_tanh(float x) { return 0.5 * x * (1.0 + tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x))); }
+
+        layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+        layout(push_constant) uniform PC { uint64_t wGateAddr, wUpAddr, xAddr, yAddr; uint K, M, N, rowBytes, actMode; } pc;
+        shared float16_t sA[32 * 72];
+        shared float16_t sB[32 * 72];
+        shared float sG[32 * 36];
+        shared float sU[32 * 36];
+        """;
+
+    private const string Coop32GateUpWriteOut = """
+            coopMatStore(matG, sG, wy * 16u * 36u + wx * 16u, 36u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(matU, sU, wy * 16u * 36u + wx * 16u, 36u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            FloatBuf Y = FloatBuf(pc.yAddr);
+            uint wRow = tid & 31u;
+            uint wCol = tid >> 5u;
+            uint outRow = m0 + wRow;
+            if (outRow < pc.M) {
+                for (uint c = wCol; c < 32u; c += 4u) {
+                    uint tOut = t0 + c;
+                    if (tOut < pc.N) {
+                        float g = sG[wRow * 36u + c];
+                        float u = sU[wRow * 36u + c];
+                        Y.d[tOut * pc.M + outRow] = ((pc.actMode == 0u) ? silu(g) : gelu_tanh(g)) * u;
+                    }
+                }
+            }
+        """;
+
+    private static string BuildMatMulCoop32GateUpQ4K() => Coop32GateUpHeader + """
+
+        void main() {
+            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
+            uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
+            uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
+            uint k4Stride = pc.K >> 2u;
+            Vec4Buf XV = Vec4Buf(pc.xAddr);
+            uint64_t rOff0 = uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            uint64_t rOff1 = uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            UIntBuf WG0 = UIntBuf(pc.wGateAddr + rOff0), WG1 = UIntBuf(pc.wGateAddr + rOff1);
+            UIntBuf WU0 = UIntBuf(pc.wUpAddr   + rOff0), WU1 = UIntBuf(pc.wUpAddr   + rOff1);
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matG =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matU =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            uint aOffMma = wy * 16u * 72u;
+            uint bOffMma = wx * 16u * 72u;
+
+            uint nb = pc.K >> 8u;
+            for (uint bi = 0u; bi < nb; bi++) {
+                uint boU = bi * 36u;
+                float gd0 = 0.0, gdm0 = 0.0, gd1 = 0.0, gdm1 = 0.0;
+                uint gsc0_0 = 0u, gsc1_0 = 0u, gsc2_0 = 0u, gsc0_1 = 0u, gsc1_1 = 0u, gsc2_1 = 0u;
+                float ud0 = 0.0, udm0 = 0.0, ud1 = 0.0, udm1 = 0.0;
+                uint usc0_0 = 0u, usc1_0 = 0u, usc2_0 = 0u, usc0_1 = 0u, usc1_1 = 0u, usc2_1 = 0u;
+                if (row0 < pc.M) {
+                    uint hd = WG0.d[boU]; gd0 = fp16(hd & 0xFFFFu); gdm0 = fp16(hd >> 16u);
+                    gsc0_0 = WG0.d[boU + 1u]; gsc1_0 = WG0.d[boU + 2u]; gsc2_0 = WG0.d[boU + 3u];
+                    hd = WU0.d[boU]; ud0 = fp16(hd & 0xFFFFu); udm0 = fp16(hd >> 16u);
+                    usc0_0 = WU0.d[boU + 1u]; usc1_0 = WU0.d[boU + 2u]; usc2_0 = WU0.d[boU + 3u];
+                }
+                if (row1 < pc.M) {
+                    uint hd = WG1.d[boU]; gd1 = fp16(hd & 0xFFFFu); gdm1 = fp16(hd >> 16u);
+                    gsc0_1 = WG1.d[boU + 1u]; gsc1_1 = WG1.d[boU + 2u]; gsc2_1 = WG1.d[boU + 3u];
+                    hd = WU1.d[boU]; ud1 = fp16(hd & 0xFFFFu); udm1 = fp16(hd >> 16u);
+                    usc0_1 = WU1.d[boU + 1u]; usc1_1 = WU1.d[boU + 2u]; usc2_1 = WU1.d[boU + 3u];
+                }
+                for (uint j = 0u; j < 4u; j++) {
+                    uint kBase = (bi << 8u) + (j << 6u);
+                    // Load X into sB ONCE conflict-free [N, K] for both Gate and Up!
+                    for (uint rt = 0u; rt < 4u; rt++) {
+                        uint nLoc = bTok + rt * 8u;
+                        uint tGlob = t0 + nLoc;
+                        vec4 xv = (tGlob < pc.N) ? XV.d[tGlob * k4Stride + (kBase >> 2u) + bK4] : vec4(0.0);
+                        uint bOff = nLoc * 72u + bK4 * 4u;
+                        sB[bOff + 0u] = float16_t(xv.x);
+                        sB[bOff + 1u] = float16_t(xv.y);
+                        sB[bOff + 2u] = float16_t(xv.z);
+                        sB[bOff + 3u] = float16_t(xv.w);
+                    }
+
+                    // 1. Dequantize Gate weights into sA -> matG
+                    uint aBase0 = aRow0 * 72u + aOff * 4u;
+                    if (row0 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((gsc0_0 >> sh0) & 63u); mLo = float((gsc1_0 >> sh0) & 63u);
+                            sHi = float((gsc0_0 >> sh1) & 63u); mHi = float((gsc1_0 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (gsc2_0 >> sh0) & 255u, b1 = (gsc0_0 >> sh0) & 255u, b2 = (gsc1_0 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (gsc2_0 >> sh1) & 255u, c1 = (gsc0_0 >> sh1) & 255u, c2 = (gsc1_0 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = gd0 * sLo, dnLo = gdm0 * mLo, dsHi = gd0 * sHi, dnHi = gdm0 * mHi;
+                        uint q = WG0.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase0 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase0 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase0 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase0 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase0 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase0 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase0 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase0 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                        sA[aBase0 + 32u] = float16_t(0.0); sA[aBase0 + 33u] = float16_t(0.0); sA[aBase0 + 34u] = float16_t(0.0); sA[aBase0 + 35u] = float16_t(0.0);
+                    }
+                    uint aBase1 = (aRow0 + 16u) * 72u + aOff * 4u;
+                    if (row1 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((gsc0_1 >> sh0) & 63u); mLo = float((gsc1_1 >> sh0) & 63u);
+                            sHi = float((gsc0_1 >> sh1) & 63u); mHi = float((gsc1_1 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (gsc2_1 >> sh0) & 255u, b1 = (gsc0_1 >> sh0) & 255u, b2 = (gsc1_1 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (gsc2_1 >> sh1) & 255u, c1 = (gsc0_1 >> sh1) & 255u, c2 = (gsc1_1 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = gd1 * sLo, dnLo = gdm1 * mLo, dsHi = gd1 * sHi, dnHi = gdm1 * mHi;
+                        uint q = WG1.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase1 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase1 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase1 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase1 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase1 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase1 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase1 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase1 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                        sA[aBase1 + 32u] = float16_t(0.0); sA[aBase1 + 33u] = float16_t(0.0); sA[aBase1 + 34u] = float16_t(0.0); sA[aBase1 + 35u] = float16_t(0.0);
+                    }
+                    barrier();
+                    coopMatLoad(matA, sA, aOffMma,       72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma,       72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matG = coopMatMulAdd(matA, matB, matG);
+                    coopMatLoad(matA, sA, aOffMma + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma + 16u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matG = coopMatMulAdd(matA, matB, matG);
+                    coopMatLoad(matA, sA, aOffMma + 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma + 32u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matG = coopMatMulAdd(matA, matB, matG);
+                    coopMatLoad(matA, sA, aOffMma + 48u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma + 48u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matG = coopMatMulAdd(matA, matB, matG);
+                    barrier();
+
+                    // 2. Dequantize Up weights into sA -> matU (reusing sB in SMEM!)
+                    if (row0 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((usc0_0 >> sh0) & 63u); mLo = float((usc1_0 >> sh0) & 63u);
+                            sHi = float((usc0_0 >> sh1) & 63u); mHi = float((usc1_0 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (usc2_0 >> sh0) & 255u, b1 = (usc0_0 >> sh0) & 255u, b2 = (usc1_0 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (usc2_0 >> sh1) & 255u, c1 = (usc0_0 >> sh1) & 255u, c2 = (usc1_0 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = ud0 * sLo, dnLo = udm0 * mLo, dsHi = ud0 * sHi, dnHi = udm0 * mHi;
+                        uint q = WU0.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase0 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase0 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase0 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase0 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase0 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase0 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase0 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase0 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                        sA[aBase0 + 32u] = float16_t(0.0); sA[aBase0 + 33u] = float16_t(0.0); sA[aBase0 + 34u] = float16_t(0.0); sA[aBase0 + 35u] = float16_t(0.0);
+                    }
+                    if (row1 < pc.M) {
+                        float sLo, mLo, sHi, mHi;
+                        if (j < 2u) {
+                            uint sh0 = j * 16u, sh1 = sh0 + 8u;
+                            sLo = float((usc0_1 >> sh0) & 63u); mLo = float((usc1_1 >> sh0) & 63u);
+                            sHi = float((usc0_1 >> sh1) & 63u); mHi = float((usc1_1 >> sh1) & 63u);
+                        } else {
+                            uint sh0 = (j - 2u) * 16u, sh1 = sh0 + 8u;
+                            uint b0 = (usc2_1 >> sh0) & 255u, b1 = (usc0_1 >> sh0) & 255u, b2 = (usc1_1 >> sh0) & 255u;
+                            sLo = float((b0 & 15u) | ((b1 >> 6u) << 4u)); mLo = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                            uint c0 = (usc2_1 >> sh1) & 255u, c1 = (usc0_1 >> sh1) & 255u, c2 = (usc1_1 >> sh1) & 255u;
+                            sHi = float((c0 & 15u) | ((c1 >> 6u) << 4u)); mHi = float((c0 >> 4u) | ((c2 >> 6u) << 4u));
+                        }
+                        float dsLo = ud1 * sLo, dnLo = udm1 * mLo, dsHi = ud1 * sHi, dnHi = udm1 * mHi;
+                        uint q = WU1.d[boU + 4u + j * 8u + aOff];
+                        sA[aBase1 + 0u]  = float16_t(dsLo * float(q & 15u) - dnLo);
+                        sA[aBase1 + 1u]  = float16_t(dsLo * float((q >> 8u) & 15u) - dnLo);
+                        sA[aBase1 + 2u]  = float16_t(dsLo * float((q >> 16u) & 15u) - dnLo);
+                        sA[aBase1 + 3u]  = float16_t(dsLo * float((q >> 24u) & 15u) - dnLo);
+                        sA[aBase1 + 32u] = float16_t(dsHi * float((q >> 4u) & 15u) - dnHi);
+                        sA[aBase1 + 33u] = float16_t(dsHi * float((q >> 12u) & 15u) - dnHi);
+                        sA[aBase1 + 34u] = float16_t(dsHi * float((q >> 20u) & 15u) - dnHi);
+                        sA[aBase1 + 35u] = float16_t(dsHi * float((q >> 28u) & 15u) - dnHi);
+                    } else {
+                        sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                        sA[aBase1 + 32u] = float16_t(0.0); sA[aBase1 + 33u] = float16_t(0.0); sA[aBase1 + 34u] = float16_t(0.0); sA[aBase1 + 35u] = float16_t(0.0);
+                    }
+                    barrier();
+                    coopMatLoad(matA, sA, aOffMma,       72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma,       72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matU = coopMatMulAdd(matA, matB, matU);
+                    coopMatLoad(matA, sA, aOffMma + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma + 16u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matU = coopMatMulAdd(matA, matB, matU);
+                    coopMatLoad(matA, sA, aOffMma + 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma + 32u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matU = coopMatMulAdd(matA, matB, matU);
+                    coopMatLoad(matA, sA, aOffMma + 48u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, bOffMma + 48u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                    matU = coopMatMulAdd(matA, matB, matU);
+                    barrier();
+                }
+            }
+        """ + Coop32GateUpWriteOut + "\n}";
+
+    private static string BuildMatMulCoop32GateUpQ5_0() => Coop32GateUpHeader + """
+
+        void main() {
+            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+            uint aRow0 = tid >> 3u, aOff = tid & 7u;
+            uint blk = aOff >> 2u, o4 = aOff & 3u;
+            uint bTok = tid >> 4u, bK4 = tid & 15u;
+            uint wy = gl_LocalInvocationID.y >> 1u, wx = gl_LocalInvocationID.y & 1u;
+            uint m0 = gl_WorkGroupID.x * 32u, t0 = gl_WorkGroupID.y * 32u;
+            uint row0 = m0 + aRow0, row1 = row0 + 16u;
+            uint k4Stride = pc.K >> 2u;
+            Vec4Buf XV = Vec4Buf(pc.xAddr);
+            uint64_t rOff0 = uint64_t(min(row0, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            uint64_t rOff1 = uint64_t(min(row1, pc.M - 1u)) * uint64_t(pc.rowBytes);
+            U16Buf WG0 = U16Buf(pc.wGateAddr + rOff0), WG1 = U16Buf(pc.wGateAddr + rOff1);
+            U16Buf WU0 = U16Buf(pc.wUpAddr   + rOff0), WU1 = U16Buf(pc.wUpAddr   + rOff1);
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matG =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matU =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            uint aOffMma = wy * 16u * 72u;
+            uint bOffMma = wx * 16u * 72u;
+
+            for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+                for (uint rt = 0u; rt < 4u; rt++) {
+                    uint nLoc = bTok + rt * 8u;
+                    uint tGlob = t0 + nLoc;
+                    vec4 xv = (tGlob < pc.N) ? XV.d[tGlob * k4Stride + (kBase >> 2u) + bK4] : vec4(0.0);
+                    uint bOff = nLoc * 72u + bK4 * 4u;
+                    sB[bOff + 0u] = float16_t(xv.x);
+                    sB[bOff + 1u] = float16_t(xv.y);
+                    sB[bOff + 2u] = float16_t(xv.z);
+                    sB[bOff + 3u] = float16_t(xv.w);
+                }
+
+                uint bo16 = ((kBase >> 5u) + blk) * 11u;
+                uint aBase0 = aRow0 * 72u + blk * 32u + o4 * 4u;
+                uint aBase1 = (aRow0 + 16u) * 72u + blk * 32u + o4 * 4u;
+
+                if (row0 < pc.M) {
+                    float d = fp16(uint(WG0.d[bo16]));
+                    uint qhLo = uint(WG0.d[bo16 + 1u]) >> (o4 * 4u), qhHi = uint(WG0.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01 = uint(WG0.d[bo16 + 3u + o4 * 2u]), q23 = uint(WG0.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase0 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase0 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase0 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                    sA[aBase0 + 16u] = float16_t(0.0); sA[aBase0 + 17u] = float16_t(0.0); sA[aBase0 + 18u] = float16_t(0.0); sA[aBase0 + 19u] = float16_t(0.0);
+                }
+                if (row1 < pc.M) {
+                    float d = fp16(uint(WG1.d[bo16]));
+                    uint qhLo = uint(WG1.d[bo16 + 1u]) >> (o4 * 4u), qhHi = uint(WG1.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01 = uint(WG1.d[bo16 + 3u + o4 * 2u]), q23 = uint(WG1.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase1 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase1 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase1 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                    sA[aBase1 + 16u] = float16_t(0.0); sA[aBase1 + 17u] = float16_t(0.0); sA[aBase1 + 18u] = float16_t(0.0); sA[aBase1 + 19u] = float16_t(0.0);
+                }
+                barrier();
+                coopMatLoad(matA, sA, aOffMma,       72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma,       72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matG = coopMatMulAdd(matA, matB, matG);
+                coopMatLoad(matA, sA, aOffMma + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 16u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matG = coopMatMulAdd(matA, matB, matG);
+                coopMatLoad(matA, sA, aOffMma + 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 32u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matG = coopMatMulAdd(matA, matB, matG);
+                coopMatLoad(matA, sA, aOffMma + 48u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 48u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matG = coopMatMulAdd(matA, matB, matG);
+                barrier();
+
+                if (row0 < pc.M) {
+                    float d = fp16(uint(WU0.d[bo16]));
+                    uint qhLo = uint(WU0.d[bo16 + 1u]) >> (o4 * 4u), qhHi = uint(WU0.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01 = uint(WU0.d[bo16 + 3u + o4 * 2u]), q23 = uint(WU0.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase0 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase0 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase0 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase0 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase0 + 0u] = float16_t(0.0); sA[aBase0 + 1u] = float16_t(0.0); sA[aBase0 + 2u] = float16_t(0.0); sA[aBase0 + 3u] = float16_t(0.0);
+                    sA[aBase0 + 16u] = float16_t(0.0); sA[aBase0 + 17u] = float16_t(0.0); sA[aBase0 + 18u] = float16_t(0.0); sA[aBase0 + 19u] = float16_t(0.0);
+                }
+                if (row1 < pc.M) {
+                    float d = fp16(uint(WU1.d[bo16]));
+                    uint qhLo = uint(WU1.d[bo16 + 1u]) >> (o4 * 4u), qhHi = uint(WU1.d[bo16 + 2u]) >> (o4 * 4u);
+                    uint q01 = uint(WU1.d[bo16 + 3u + o4 * 2u]), q23 = uint(WU1.d[bo16 + 4u + o4 * 2u]);
+                    sA[aBase1 + 0u]  = float16_t(d * float(int((q01 & 15u) | ((qhLo & 1u) << 4u)) - 16));
+                    sA[aBase1 + 1u]  = float16_t(d * float(int(((q01 >> 8u) & 15u) | (((qhLo >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 2u]  = float16_t(d * float(int((q23 & 15u) | (((qhLo >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 3u]  = float16_t(d * float(int(((q23 >> 8u) & 15u) | (((qhLo >> 3u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 16u] = float16_t(d * float(int(((q01 >> 4u) & 15u) | ((qhHi & 1u) << 4u)) - 16));
+                    sA[aBase1 + 17u] = float16_t(d * float(int(((q01 >> 12u) & 15u) | (((qhHi >> 1u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 18u] = float16_t(d * float(int(((q23 >> 4u) & 15u) | (((qhHi >> 2u) & 1u) << 4u)) - 16));
+                    sA[aBase1 + 19u] = float16_t(d * float(int(((q23 >> 12u) & 15u) | (((qhHi >> 3u) & 1u) << 4u)) - 16));
+                } else {
+                    sA[aBase1 + 0u] = float16_t(0.0); sA[aBase1 + 1u] = float16_t(0.0); sA[aBase1 + 2u] = float16_t(0.0); sA[aBase1 + 3u] = float16_t(0.0);
+                    sA[aBase1 + 16u] = float16_t(0.0); sA[aBase1 + 17u] = float16_t(0.0); sA[aBase1 + 18u] = float16_t(0.0); sA[aBase1 + 19u] = float16_t(0.0);
+                }
+                barrier();
+                coopMatLoad(matA, sA, aOffMma,       72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma,       72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matU = coopMatMulAdd(matA, matB, matU);
+                coopMatLoad(matA, sA, aOffMma + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 16u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matU = coopMatMulAdd(matA, matB, matU);
+                coopMatLoad(matA, sA, aOffMma + 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 32u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matU = coopMatMulAdd(matA, matB, matU);
+                coopMatLoad(matA, sA, aOffMma + 48u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB, sB, bOffMma + 48u, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+                matU = coopMatMulAdd(matA, matB, matU);
+                barrier();
+            }
+        """ + Coop32GateUpWriteOut + "\n}";
 
     // =========================================================================
     // Multi-Warp Split-K Decode Shaders (1 row/WG -> 2x-4x SM occupancy & 2x-4x shorter K loop on M <= 4096)
@@ -1932,11 +2784,13 @@ public static class VulkanComputeShaders
             coopMatStore(matC, sC, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
             FloatBuf Y = FloatBuf(pc.yAddr);
-            float bias = (pc.biasAddr != 0ul && row < pc.M) ? FloatBuf(pc.biasAddr).d[row] : 0.0;
-            if (row < pc.M) {
-                for (uint c = h2 * 8u; c < h2 * 8u + 8u; c++) {
+            uint wRow = lane & 15u, wCol = lane >> 4u;
+            uint outRow = m0 + wRow;
+            if (outRow < pc.M) {
+                float bias = (pc.biasAddr != 0ul) ? FloatBuf(pc.biasAddr).d[outRow] : 0.0;
+                for (uint c = wCol; c < 16u; c += 2u) {
                     uint tOut = t0 + c;
-                    if (tOut < pc.N) Y.d[tOut * pc.M + row] = sC[mLoc * 16u + c] + bias;
+                    if (tOut < pc.N) Y.d[tOut * pc.M + outRow] = sC[wRow * 16u + c] + bias;
                 }
             }
         }
@@ -2000,11 +2854,13 @@ public static class VulkanComputeShaders
             coopMatStore(matC, sC, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
             FloatBuf Y = FloatBuf(pc.yAddr);
-            float bias = (pc.biasAddr != 0ul && row < pc.M) ? FloatBuf(pc.biasAddr).d[row] : 0.0;
-            if (row < pc.M) {
-                for (uint c = h2 * 8u; c < h2 * 8u + 8u; c++) {
+            uint wRow = lane & 15u, wCol = lane >> 4u;
+            uint outRow = m0 + wRow;
+            if (outRow < pc.M) {
+                float bias = (pc.biasAddr != 0ul) ? FloatBuf(pc.biasAddr).d[outRow] : 0.0;
+                for (uint c = wCol; c < 16u; c += 2u) {
                     uint tOut = t0 + c;
-                    if (tOut < pc.N) Y.d[tOut * pc.M + row] = sC[mLoc * 16u + c] + bias;
+                    if (tOut < pc.N) Y.d[tOut * pc.M + outRow] = sC[wRow * 16u + c] + bias;
                 }
             }
         }
@@ -2902,6 +3758,202 @@ public static class VulkanComputeShaders
         }
         """;
 
+    // Shared-memory tiled FlashAttention prefill kernel: 8 warps = 8 consecutive query tokens sharing 16-token SMEM K/V tiles!
+    // Cuts global K/V reads 8x and eliminates split-KV merge barrier on headDim == 64 or 128 when tableMode == 0.
+    private static string BuildGqaAttnPrefill() => Header + """
+
+        layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+        layout(push_constant) uniform PC {
+            uint64_t qAddr, kCacheAddr, vCacheAddr, outAddr, posAddr;
+            uint nHeads, nKvHeads, headDim, nTok, swaWindow, tableMode;
+            float scale;
+        } pc;
+        shared vec4 sK[16][32];
+        shared vec4 sV[16][32];
+
+        void main() {
+            uint h = gl_WorkGroupID.x;
+            uint t0 = gl_WorkGroupID.y * 8u;
+            if (h >= pc.nHeads || t0 >= pc.nTok) return;
+
+            uint lane = gl_LocalInvocationID.x;
+            uint wid  = gl_LocalInvocationID.y;
+            uint t = t0 + wid;
+            bool validTok = t < pc.nTok;
+
+            IntBuf Pos = IntBuf(pc.posAddr);
+            uint pos0 = uint(Pos.d[t0]);
+            uint lastT = min(t0 + 7u, pc.nTok - 1u);
+            uint posLast = uint(Pos.d[lastT]);
+            uint minStart = (pc.swaWindow > 0u && pos0 + 1u > pc.swaWindow) ? (pos0 + 1u - pc.swaWindow) : 0u;
+            uint maxEnd = posLast + 1u;
+
+            uint myPos = validTok ? uint(Pos.d[t]) : pos0;
+            uint myStart = (pc.swaWindow > 0u && myPos + 1u > pc.swaWindow) ? (myPos + 1u - pc.swaWindow) : 0u;
+            uint myEnd = myPos + 1u;
+
+            uint kvh = h / (pc.nHeads / pc.nKvHeads);
+            uint kvStride = pc.nKvHeads * pc.headDim;
+            uint kvHeadOff = kvh * pc.headDim;
+
+            if (pc.headDim == 64u) {
+                Vec2Buf Q2 = Vec2Buf(pc.qAddr), O2 = Vec2Buf(pc.outAddr), K2 = Vec2Buf(pc.kCacheAddr), V2 = Vec2Buf(pc.vCacheAddr);
+                uint kv2Stride = kvStride >> 1u, kv2Off = kvHeadOff >> 1u;
+                uint q2Base = validTok ? (((t * pc.nHeads + h) * 64u) >> 1u) : 0u;
+                vec2 qv = validTok ? Q2.d[q2Base + lane] : vec2(0.0);
+                vec2 ov = vec2(0.0);
+                float maxScore = -3.402823466e+38, sumExp = 0.0;
+
+                for (uint kb = minStart; kb < maxEnd; kb += 16u) {
+                    for (uint r = 0u; r < 2u; r++) {
+                        uint ki = r * 8u + wid;
+                        uint kp = kb + ki;
+                        if (kp < maxEnd) {
+                            uint kv2 = kp * kv2Stride + kv2Off + lane;
+                            sK[ki][lane].xy = K2.d[kv2];
+                            sV[ki][lane].xy = V2.d[kv2];
+                        }
+                    }
+                    barrier();
+                    if (validTok) {
+                        uint tileLen = min(16u, maxEnd - kb);
+                        uint lo = (myStart > kb) ? (myStart - kb) : 0u;
+                        uint hi = (myEnd > kb) ? min(tileLen, myEnd - kb) : 0u;
+                        for (uint ki = lo; ki < hi; ki++) {
+                            float score = subgroupAdd(dot(qv, sK[ki][lane].xy)) * pc.scale;
+                            float w;
+                            if (score > maxScore) {
+                                float rescale = (maxScore < -1e30) ? 0.0 : exp(maxScore - score);
+                                ov *= rescale; sumExp = sumExp * rescale + 1.0; maxScore = score; w = 1.0;
+                            } else { w = exp(score - maxScore); sumExp += w; }
+                            ov += w * sV[ki][lane].xy;
+                        }
+                    }
+                    barrier();
+                }
+                if (validTok) O2.d[q2Base + lane] = ov * ((sumExp > 0.0) ? (1.0 / sumExp) : 0.0);
+                return;
+            }
+
+            // headDim == 128
+            Vec4Buf Q4 = Vec4Buf(pc.qAddr), O4 = Vec4Buf(pc.outAddr), K4 = Vec4Buf(pc.kCacheAddr), V4 = Vec4Buf(pc.vCacheAddr);
+            uint kv4Stride = kvStride >> 2u, kv4Off = kvHeadOff >> 2u;
+            uint q4Base = validTok ? (((t * pc.nHeads + h) * 128u) >> 2u) : 0u;
+            vec4 qv = validTok ? Q4.d[q4Base + lane] : vec4(0.0);
+            vec4 ov = vec4(0.0);
+            float maxScore = -3.402823466e+38, sumExp = 0.0;
+
+            for (uint kb = minStart; kb < maxEnd; kb += 16u) {
+                for (uint r = 0u; r < 2u; r++) {
+                    uint ki = r * 8u + wid;
+                    uint kp = kb + ki;
+                    if (kp < maxEnd) {
+                        uint kv4 = kp * kv4Stride + kv4Off + lane;
+                        sK[ki][lane] = K4.d[kv4];
+                        sV[ki][lane] = V4.d[kv4];
+                    }
+                }
+                barrier();
+                if (validTok) {
+                    uint tileLen = min(16u, maxEnd - kb);
+                    uint lo = (myStart > kb) ? (myStart - kb) : 0u;
+                    uint hi = (myEnd > kb) ? min(tileLen, myEnd - kb) : 0u;
+                    for (uint ki = lo; ki < hi; ki++) {
+                        float score = subgroupAdd(dot(qv, sK[ki][lane])) * pc.scale;
+                        float w;
+                        if (score > maxScore) {
+                            float rescale = (maxScore < -1e30) ? 0.0 : exp(maxScore - score);
+                            ov *= rescale; sumExp = sumExp * rescale + 1.0; maxScore = score; w = 1.0;
+                        } else { w = exp(score - maxScore); sumExp += w; }
+                        ov += w * sV[ki][lane];
+                    }
+                }
+                barrier();
+            }
+            if (validTok) O4.d[q4Base + lane] = ov * ((sumExp > 0.0) ? (1.0 / sumExp) : 0.0);
+        }
+        """;
+
+    // GPU-side quantized token embedding lookup shader: eliminates CPU dequant + Staging upload + TransferBarrier for VRAM-resident TokenEmbd!
+    private static string BuildEmbedLookup() => Header + """
+
+        layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+        layout(push_constant) uniform PC {
+            uint64_t wAddr;
+            uint64_t tokAddr;
+            uint64_t outAddr;
+            uint embd;
+            uint nTok;
+            uint rowBytes;
+            uint typeCode; // 0=F32, 1=F16, 2=BF16, 3=Q8_0, 4=Q6_K, 5=Q4_K, 6=Q5_0, 7=Q4_0
+            float scale;
+        } pc;
+
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            uint t = gl_WorkGroupID.y;
+            if (i >= pc.embd || t >= pc.nTok) return;
+            uint tokId = uint(IntBuf(pc.tokAddr).d[t]);
+            uint64_t rowBase = pc.wAddr + uint64_t(tokId) * uint64_t(pc.rowBytes);
+            float val = 0.0;
+
+            if (pc.typeCode == 0u) {
+                val = FloatBuf(rowBase).d[i];
+            } else if (pc.typeCode == 1u) {
+                val = fp16(uint(U16Buf(rowBase).d[i]));
+            } else if (pc.typeCode == 2u) {
+                val = bf16(uint(U16Buf(rowBase).d[i]));
+            } else if (pc.typeCode == 3u) { // Q8_0
+                uint bi = i >> 5u, l = i & 31u;
+                float d = fp16(uint(U16Buf(rowBase).d[bi * 17u]));
+                val = d * float(SByteBuf(rowBase).d[bi * 34u + 2u + l]);
+            } else if (pc.typeCode == 4u) { // Q6_K
+                uint bi = i >> 8u, rem = i & 255u;
+                uint n = rem >> 7u, r128 = rem & 127u;
+                uint q = r128 >> 5u, l = r128 & 31u, isHalf = l >> 4u;
+                float d = fp16(uint(U16Buf(rowBase).d[bi * 105u + 104u]));
+                float sc = float(SByteBuf(rowBase).d[bi * 210u + 192u + n * 8u + q * 2u + isHalf]);
+                uint qlB = uint(ByteBuf(rowBase).d[bi * 210u + n * 64u + (q & 1u) * 32u + l]);
+                uint qhB = uint(ByteBuf(rowBase).d[bi * 210u + 128u + n * 32u + l]);
+                int qv = int(((qlB >> ((q >> 1u) * 4u)) & 15u) | (((qhB >> (q * 2u)) & 3u) << 4u)) - 32;
+                val = d * sc * float(qv);
+            } else if (pc.typeCode == 5u) { // Q4_K
+                uint bi = i >> 8u, rem = i & 255u;
+                uint sub = rem >> 5u, j = sub >> 1u, shN = (sub & 1u) * 4u, l = rem & 31u;
+                UIntBuf WU = UIntBuf(rowBase);
+                uint boU = bi * 36u;
+                uint hd = WU.d[boU];
+                float d = fp16(hd & 0xFFFFu), dmin = fp16(hd >> 16u);
+                uint sc0 = WU.d[boU + 1u], sc1 = WU.d[boU + 2u], sc2 = WU.d[boU + 3u];
+                float sc, mn;
+                if (sub < 4u) {
+                    uint sh = sub * 8u;
+                    sc = float((sc0 >> sh) & 63u); mn = float((sc1 >> sh) & 63u);
+                } else {
+                    uint sh = (sub - 4u) * 8u;
+                    uint b0 = (sc2 >> sh) & 255u, b1 = (sc0 >> sh) & 255u, b2 = (sc1 >> sh) & 255u;
+                    sc = float((b0 & 15u) | ((b1 >> 6u) << 4u));
+                    mn = float((b0 >> 4u) | ((b2 >> 6u) << 4u));
+                }
+                uint qb = uint(ByteBuf(rowBase).d[bi * 144u + 16u + j * 32u + l]);
+                val = d * sc * float((qb >> shN) & 15u) - dmin * mn;
+            } else if (pc.typeCode == 6u) { // Q5_0
+                uint bi = i >> 5u, l = i & 31u, hi = l >> 4u, l16 = l & 15u;
+                uint bo16 = bi * 11u;
+                float d = fp16(uint(U16Buf(rowBase).d[bo16]));
+                uint qh = (uint(U16Buf(rowBase).d[bo16 + 1u + hi]) >> l16) & 1u;
+                uint qb = uint(ByteBuf(rowBase).d[bi * 22u + 6u + l16]);
+                val = d * float(int(((qb >> (hi * 4u)) & 15u) | (qh << 4u)) - 16);
+            } else if (pc.typeCode == 7u) { // Q4_0
+                uint bi = i >> 5u, l = i & 31u, hi = l >> 4u, l16 = l & 15u;
+                float d = fp16(uint(U16Buf(rowBase).d[bi * 9u]));
+                uint qb = uint(ByteBuf(rowBase).d[bi * 18u + 2u + l16]);
+                val = d * float(int((qb >> (hi * 4u)) & 15u) - 8);
+            }
+            FloatBuf(pc.outAddr).d[t * pc.embd + i] = val * pc.scale;
+        }
+        """;
+
     private static string BuildLfm2ShortConv() => Header + """
 
         layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -2965,7 +4017,7 @@ public static class VulkanComputeShaders
 
     private static string BuildQwen35Conv1D() => Header + """
 
-        layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+        layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
         layout(push_constant) uniform PC {
             uint64_t qkvAddr;
             uint64_t convStateAddr;

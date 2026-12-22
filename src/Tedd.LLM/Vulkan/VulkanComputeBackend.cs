@@ -75,23 +75,34 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private VulkanBuffer _ssmQkvBuf, _ssmConvOutBuf, _ssmZBuf, _ssmAlphaBuf, _ssmBetaBuf;
     private VulkanBuffer _bcxBuf, _convOutBuf;
     private VulkanBuffer _pleAllBuf, _pleTokBuf, _pleGateBuf, _pleProjOutBuf;
-    // Small host-visible metadata buffers for per-token positions and batch slot table addresses
+    // Small host-visible metadata buffers for per-token positions, token IDs, and batch slot table addresses
     private VulkanBuffer _posHostBuf;
+    private VulkanBuffer _tokHostBuf;
     private VulkanBuffer _tableAHostBuf;
     private VulkanBuffer _tableBHostBuf;
+    private readonly bool _hasGpuTokenEmbd;
+    private readonly uint _tokenEmbdTypeCode;
     private float[] _hostEmbedScratch = [];
     private float[] _hostPleTokScratch = [];
-    // Reusable single-token decode & multi-token prefill command buffer caches (keyed by GpuSlot reference so pooled slots hit!).
+    private GpuSlot[] _batchSlotsScratch = [];
+    // Reusable single-token decode, prefill, and multi-sequence batch command buffer caches!
     private CommandBuffer _activeCmd;
     private Pipeline _lastBoundPipeline;
     private int _scratchGen;
+    private int _tableGen;
     private GpuSlot _cachedDecodeSlot;
     private bool _cachedDecodeComputeLogits;
+    private bool _cachedDecodeGpuEmbed;
     private int _cachedDecodeScratchGen = -1;
     private GpuSlot _cachedPrefillSlot;
     private int _cachedPrefillNTok;
     private bool _cachedPrefillComputeLogits;
+    private bool _cachedPrefillGpuEmbed;
     private int _cachedPrefillScratchGen = -1;
+    private int _cachedBatchCount;
+    private bool _cachedBatchGpuEmbed;
+    private int _cachedBatchScratchGen = -1;
+    private int _cachedBatchTableGen = -1;
     private bool _disposed;
 
     public int OffloadedLayerCount => _hp.BlockCount;
@@ -122,9 +133,26 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         _perLayerProjNorm = perLayerProjNorm;
         _ropeFreqs = ropeFreqs;
         _posHostBuf = _ctx.AllocateBuffer(4096 * sizeof(int), deviceLocal: false, mapHost: true);
+        _tokHostBuf = _ctx.AllocateBuffer(4096 * sizeof(int), deviceLocal: false, mapHost: true);
         _tableAHostBuf = _ctx.AllocateBuffer(64 * sizeof(ulong), deviceLocal: false, mapHost: true);
         _tableBHostBuf = _ctx.AllocateBuffer(64 * sizeof(ulong), deviceLocal: false, mapHost: true);
+        var embCode = GetEmbedTypeCode(outputWeight.Type);
+        _hasGpuTokenEmbd = ReferenceEquals(weights.TokenEmbd, weights.OutputWeight) && embCode >= 0;
+        _tokenEmbdTypeCode = embCode >= 0 ? (uint)embCode : 0u;
     }
+
+    private static int GetEmbedTypeCode(GgmlType type) => type switch
+    {
+        GgmlType.F32 => 0,
+        GgmlType.F16 => 1,
+        GgmlType.BF16 => 2,
+        GgmlType.Q8_0 => 3,
+        GgmlType.Q6_K => 4,
+        GgmlType.Q4_K => 5,
+        GgmlType.Q5_0 => 6,
+        GgmlType.Q4_0 => 7,
+        _ => -1
+    };
 
     /// <summary>Attempt to initialize a full-GPU Vulkan compute backend for <paramref name="weights"/>.</summary>
     public static VulkanComputeBackend TryCreate(LlmWeights weights, int requestedGpuLayers, out string diagnostic)
@@ -416,15 +444,14 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), il);
             pos += 4;
             fixed (float* pTmp = tmp)
+            fixed (byte* pBuf = buffer)
             {
                 _ctx.DownloadFromDevice(slot.K[il], (byte*)pTmp, (ulong)floats * sizeof(float));
-                var dstU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
-                for (var i = 0; i < floats; i++) dstU16[i] = GgmlQuant.Fp32ToFp16(pTmp[i]);
+                GgmlQuant.Fp32ToFp16Bulk(pTmp, (ushort*)(pBuf + pos), floats);
                 pos += floats * 2;
 
                 _ctx.DownloadFromDevice(slot.V[il], (byte*)pTmp, (ulong)floats * sizeof(float));
-                dstU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
-                for (var i = 0; i < floats; i++) dstU16[i] = GgmlQuant.Fp32ToFp16(pTmp[i]);
+                GgmlQuant.Fp32ToFp16Bulk(pTmp, (ushort*)(pBuf + pos), floats);
                 pos += floats * 2;
             }
         }
@@ -446,14 +473,13 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             var floats = prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il);
             if (tmp.Length < floats) tmp = new float[floats];
             fixed (float* pTmp = tmp)
+            fixed (byte* pSnap = snapshot)
             {
-                var srcU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
-                for (var i = 0; i < floats; i++) pTmp[i] = GgmlQuant.Fp16ToFp32(srcU16[i]);
+                GgmlQuant.Fp16ToFp32Bulk((ushort*)(pSnap + pos), pTmp, floats);
                 _ctx.UploadToDevice(slot.K[il], (byte*)pTmp, (ulong)floats * sizeof(float));
                 pos += floats * 2;
 
-                srcU16 = MemoryMarshal.Cast<byte, ushort>(span.Slice(pos, floats * 2));
-                for (var i = 0; i < floats; i++) pTmp[i] = GgmlQuant.Fp16ToFp32(srcU16[i]);
+                GgmlQuant.Fp16ToFp32Bulk((ushort*)(pSnap + pos), pTmp, floats);
                 _ctx.UploadToDevice(slot.V[il], (byte*)pTmp, (ulong)floats * sizeof(float));
                 pos += floats * 2;
             }
@@ -492,40 +518,55 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
 
         var xBytes = (ulong)nTok * (ulong)_hp.EmbeddingLength * sizeof(float);
         var isGemma4Ple = _hp.Architecture == LlmArchitectureKind.Gemma4 && _weights.PerLayerTokenEmbd != null;
+        var useGpuEmbed = _hasGpuTokenEmbd && !isGemma4Ple;
         var pleOff = (xBytes + 15UL) & ~15UL;
         var pleBytes = isGemma4Ple ? (ulong)nTok * (ulong)(_hp.BlockCount * _hp.EmbeddingLengthPerLayer) * sizeof(float) : 0UL;
         var logitsBytes = computeLogits ? (ulong)_hp.VocabSize * sizeof(float) : 0UL;
 
-        // Why: fusing embedding upload, forward graph, and logits download into one command-buffer submission
+        // Why: fusing embedding lookup/upload, forward graph, and logits download into one command-buffer submission
         // eliminates 2-3 WDDM vkQueueSubmit + vkWaitForFences round-trips per decoded token.
-        var fusedUpload = (pleOff + pleBytes) <= VulkanContext.StagingSizeBytes;
+        var fusedUpload = !useGpuEmbed && (pleOff + pleBytes) <= VulkanContext.StagingSizeBytes;
         var fusedDownload = computeLogits && logitsBytes <= VulkanContext.StagingSizeBytes;
 
-        if (fusedUpload)
+        if (useGpuEmbed)
+        {
+            var tokPtr = (int*)_tokHostBuf.MappedPtr;
+            for (var t = 0; t < nTok; t++) tokPtr[t] = tokens[t];
+        }
+        else if (fusedUpload)
             WriteEmbeddingsToBuffer(tokens, (float*)_ctx.Staging.MappedPtr, isGemma4Ple ? (float*)((byte*)_ctx.Staging.MappedPtr + pleOff) : null);
         else
             UploadEmbeddings(tokens);
 
         // Fast path 1: pre-recorded reusable command buffer for single-token decode!
         // Why: every BDA address and push constant is invariant across consecutive decode tokens on the same GpuSlot;
-        // only Staging (embedding) and _posHostBuf (startPos) change, eliminating ~1.2 ms/tok of CPU command recording.
-        if (nTok == 1 && fusedUpload && (!computeLogits || fusedDownload))
+        // only _tokHostBuf/_posHostBuf (or Staging) change, eliminating ~1.2 ms/tok of CPU command recording.
+        if (nTok == 1 && (useGpuEmbed || fusedUpload) && (!computeLogits || fusedDownload))
         {
-            if (!ReferenceEquals(_cachedDecodeSlot, slot) || _cachedDecodeComputeLogits != computeLogits || _cachedDecodeScratchGen != _scratchGen)
+            if (!ReferenceEquals(_cachedDecodeSlot, slot) || _cachedDecodeComputeLogits != computeLogits || _cachedDecodeGpuEmbed != useGpuEmbed || _cachedDecodeScratchGen != _scratchGen)
             {
                 _activeCmd = _ctx.DecodeCommandBuffer;
                 _lastBoundPipeline = default;
                 _ctx.BeginCommandBuffer(_activeCmd, oneTime: false);
-                var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
-                _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
-                if (isGemma4Ple)
+                if (useGpuEmbed)
                 {
-                    var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
-                    _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                    var embdScale = _hp.Architecture == LlmArchitectureKind.Gemma4 ? MathF.Sqrt(_hp.EmbeddingLength) : 1f;
+                    DispatchEmbedLookup(_outputWeight, _tokHostBuf.DeviceAddress, _xBuf.DeviceAddress, 1u, embdScale);
+                    ComputeBarrier();
                 }
-                _ctx.TransferBarrier(_activeCmd);
+                else
+                {
+                    var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
+                    _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
+                    if (isGemma4Ple)
+                    {
+                        var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
+                        _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                    }
+                    _ctx.TransferBarrier(_activeCmd);
+                }
 
-                RecordForwardGraph(slot, batchSlots: null, nTok: 1, computeLogits: computeLogits, logitsOnlyLast: true);
+                RecordForwardGraph(slot, isBatch: false, nTok: 1, computeLogits: computeLogits, logitsOnlyLast: true);
 
                 if (fusedDownload)
                 {
@@ -536,28 +577,38 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 _ctx.EndCommandBuffer(_activeCmd);
                 _cachedDecodeSlot = slot;
                 _cachedDecodeComputeLogits = computeLogits;
+                _cachedDecodeGpuEmbed = useGpuEmbed;
                 _cachedDecodeScratchGen = _scratchGen;
             }
             _ctx.SubmitAndWait(_ctx.DecodeCommandBuffer);
         }
         // Fast path 2: pre-recorded reusable command buffer for repeated multi-token prefill shapes!
-        else if (nTok > 1 && fusedUpload && (!computeLogits || fusedDownload))
+        else if (nTok > 1 && (useGpuEmbed || fusedUpload) && (!computeLogits || fusedDownload))
         {
-            if (!ReferenceEquals(_cachedPrefillSlot, slot) || _cachedPrefillNTok != nTok || _cachedPrefillComputeLogits != computeLogits || _cachedPrefillScratchGen != _scratchGen)
+            if (!ReferenceEquals(_cachedPrefillSlot, slot) || _cachedPrefillNTok != nTok || _cachedPrefillComputeLogits != computeLogits || _cachedPrefillGpuEmbed != useGpuEmbed || _cachedPrefillScratchGen != _scratchGen)
             {
                 _activeCmd = _ctx.PrefillCommandBuffer;
                 _lastBoundPipeline = default;
                 _ctx.BeginCommandBuffer(_activeCmd, oneTime: false);
-                var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
-                _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
-                if (isGemma4Ple)
+                if (useGpuEmbed)
                 {
-                    var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
-                    _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                    var embdScale = _hp.Architecture == LlmArchitectureKind.Gemma4 ? MathF.Sqrt(_hp.EmbeddingLength) : 1f;
+                    DispatchEmbedLookup(_outputWeight, _tokHostBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok, embdScale);
+                    ComputeBarrier();
                 }
-                _ctx.TransferBarrier(_activeCmd);
+                else
+                {
+                    var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
+                    _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
+                    if (isGemma4Ple)
+                    {
+                        var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
+                        _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                    }
+                    _ctx.TransferBarrier(_activeCmd);
+                }
 
-                RecordForwardGraph(slot, batchSlots: null, nTok: nTok, computeLogits: computeLogits, logitsOnlyLast: true);
+                RecordForwardGraph(slot, isBatch: false, nTok: nTok, computeLogits: computeLogits, logitsOnlyLast: true);
 
                 if (fusedDownload)
                 {
@@ -569,6 +620,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 _cachedPrefillSlot = slot;
                 _cachedPrefillNTok = nTok;
                 _cachedPrefillComputeLogits = computeLogits;
+                _cachedPrefillGpuEmbed = useGpuEmbed;
                 _cachedPrefillScratchGen = _scratchGen;
             }
             _ctx.SubmitAndWait(_ctx.PrefillCommandBuffer);
@@ -578,7 +630,13 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             _activeCmd = _ctx.CommandBuffer;
             _lastBoundPipeline = default;
             _ctx.BeginCommandBuffer(_activeCmd, oneTime: true);
-            if (fusedUpload)
+            if (useGpuEmbed)
+            {
+                var embdScale = _hp.Architecture == LlmArchitectureKind.Gemma4 ? MathF.Sqrt(_hp.EmbeddingLength) : 1f;
+                DispatchEmbedLookup(_outputWeight, _tokHostBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)nTok, embdScale);
+                ComputeBarrier();
+            }
+            else if (fusedUpload)
             {
                 var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
                 _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
@@ -590,7 +648,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 _ctx.TransferBarrier(_activeCmd);
             }
 
-            RecordForwardGraph(slot, batchSlots: null, nTok: nTok, computeLogits: computeLogits, logitsOnlyLast: true);
+            RecordForwardGraph(slot, isBatch: false, nTok: nTok, computeLogits: computeLogits, logitsOnlyLast: true);
 
             if (fusedDownload)
             {
@@ -618,57 +676,136 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     {
         var bCount = slotIds.Length;
         EnsureScratch(bCount, minLogitRows: bCount);
+        EnsureBatchTables(bCount);
 
+        if (_batchSlotsScratch.Length < bCount) _batchSlotsScratch = new GpuSlot[bCount];
         var posPtr = (int*)_posHostBuf.MappedPtr;
-        var batchSlots = new GpuSlot[bCount];
         for (var b = 0; b < bCount; b++)
         {
             posPtr[b] = positions[b];
-            batchSlots[b] = _slots[slotIds[b]];
+            _batchSlotsScratch[b] = _slots[slotIds[b]];
         }
 
-        EnsureBatchTables(bCount);
+        // Update host-visible per-layer slot BDA address tables BEFORE submitting the cached BatchCommandBuffer!
+        var tableAPtr = (ulong*)_tableAHostBuf.MappedPtr;
+        var tableBPtr = (ulong*)_tableBHostBuf.MappedPtr;
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            var rowOff = il * bCount;
+            if (_hp.IsRecurrentLayer[il])
+            {
+                for (var b = 0; b < bCount; b++)
+                {
+                    tableAPtr[rowOff + b] = _batchSlotsScratch[b].Conv[il]?.DeviceAddress ?? 0UL;
+                    tableBPtr[rowOff + b] = _batchSlotsScratch[b].Ssm[il]?.DeviceAddress ?? 0UL;
+                }
+            }
+            else
+            {
+                var eff = _hp.EffectiveKvLayer(il);
+                for (var b = 0; b < bCount; b++)
+                {
+                    tableAPtr[rowOff + b] = _batchSlotsScratch[b].K[eff].DeviceAddress;
+                    tableBPtr[rowOff + b] = _batchSlotsScratch[b].V[eff].DeviceAddress;
+                }
+            }
+        }
 
         var xBytes = (ulong)bCount * (ulong)_hp.EmbeddingLength * sizeof(float);
         var isGemma4Ple = _hp.Architecture == LlmArchitectureKind.Gemma4 && _weights.PerLayerTokenEmbd != null;
+        var useGpuEmbed = _hasGpuTokenEmbd && !isGemma4Ple;
         var pleOff = (xBytes + 15UL) & ~15UL;
         var pleBytes = isGemma4Ple ? (ulong)bCount * (ulong)(_hp.BlockCount * _hp.EmbeddingLengthPerLayer) * sizeof(float) : 0UL;
         var totalFloats = (ulong)bCount * (ulong)_hp.VocabSize;
         var logitsBytes = totalFloats * sizeof(float);
 
-        var fusedUpload = (pleOff + pleBytes) <= VulkanContext.StagingSizeBytes;
+        var fusedUpload = !useGpuEmbed && (pleOff + pleBytes) <= VulkanContext.StagingSizeBytes;
         var fusedDownload = logitsBytes <= VulkanContext.StagingSizeBytes;
 
-        if (fusedUpload)
+        if (useGpuEmbed)
+        {
+            var tokPtr = (int*)_tokHostBuf.MappedPtr;
+            for (var b = 0; b < bCount; b++) tokPtr[b] = tokens[b];
+        }
+        else if (fusedUpload)
             WriteEmbeddingsToBuffer(tokens, (float*)_ctx.Staging.MappedPtr, isGemma4Ple ? (float*)((byte*)_ctx.Staging.MappedPtr + pleOff) : null);
         else
             UploadEmbeddings(tokens);
 
-        _activeCmd = _ctx.CommandBuffer;
-        _lastBoundPipeline = default;
-        _ctx.BeginCommandBuffer(_activeCmd, oneTime: true);
-        if (fusedUpload)
+        // Fast path: reusable pre-recorded BatchCommandBuffer (invariant across ANY slots of the same bCount!).
+        if ((useGpuEmbed || fusedUpload) && fusedDownload)
         {
-            var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
-            _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
-            if (isGemma4Ple)
+            if (_cachedBatchCount != bCount || _cachedBatchGpuEmbed != useGpuEmbed || _cachedBatchScratchGen != _scratchGen || _cachedBatchTableGen != _tableGen)
             {
-                var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
-                _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                _activeCmd = _ctx.BatchCommandBuffer;
+                _lastBoundPipeline = default;
+                _ctx.BeginCommandBuffer(_activeCmd, oneTime: false);
+                if (useGpuEmbed)
+                {
+                    var embdScale = _hp.Architecture == LlmArchitectureKind.Gemma4 ? MathF.Sqrt(_hp.EmbeddingLength) : 1f;
+                    DispatchEmbedLookup(_outputWeight, _tokHostBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)bCount, embdScale);
+                    ComputeBarrier();
+                }
+                else
+                {
+                    var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
+                    _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
+                    if (isGemma4Ple)
+                    {
+                        var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
+                        _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                    }
+                    _ctx.TransferBarrier(_activeCmd);
+                }
+
+                RecordForwardGraph(singleSlot: null, isBatch: true, nTok: bCount, computeLogits: true, logitsOnlyLast: false);
+
+                _ctx.TransferBarrier(_activeCmd);
+                var rl = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = logitsBytes };
+                _ctx.Vk.CmdCopyBuffer(_activeCmd, _logitsBuf.Handle, _ctx.Staging.Handle, 1, &rl);
+                _ctx.EndCommandBuffer(_activeCmd);
+
+                _cachedBatchCount = bCount;
+                _cachedBatchGpuEmbed = useGpuEmbed;
+                _cachedBatchScratchGen = _scratchGen;
+                _cachedBatchTableGen = _tableGen;
             }
-            _ctx.TransferBarrier(_activeCmd);
+            _ctx.SubmitAndWait(_ctx.BatchCommandBuffer);
         }
-
-        RecordForwardGraph(singleSlot: null, batchSlots: batchSlots, nTok: bCount, computeLogits: true, logitsOnlyLast: false);
-
-        if (fusedDownload)
+        else
         {
-            _ctx.TransferBarrier(_activeCmd);
-            var rl = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = logitsBytes };
-            _ctx.Vk.CmdCopyBuffer(_activeCmd, _logitsBuf.Handle, _ctx.Staging.Handle, 1, &rl);
+            _activeCmd = _ctx.CommandBuffer;
+            _lastBoundPipeline = default;
+            _ctx.BeginCommandBuffer(_activeCmd, oneTime: true);
+            if (useGpuEmbed)
+            {
+                var embdScale = _hp.Architecture == LlmArchitectureKind.Gemma4 ? MathF.Sqrt(_hp.EmbeddingLength) : 1f;
+                DispatchEmbedLookup(_outputWeight, _tokHostBuf.DeviceAddress, _xBuf.DeviceAddress, (uint)bCount, embdScale);
+                ComputeBarrier();
+            }
+            else if (fusedUpload)
+            {
+                var rx = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = xBytes };
+                _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _xBuf.Handle, 1, &rx);
+                if (isGemma4Ple)
+                {
+                    var rp = new BufferCopy { SrcOffset = pleOff, DstOffset = 0, Size = pleBytes };
+                    _ctx.Vk.CmdCopyBuffer(_activeCmd, _ctx.Staging.Handle, _pleTokBuf.Handle, 1, &rp);
+                }
+                _ctx.TransferBarrier(_activeCmd);
+            }
+
+            RecordForwardGraph(singleSlot: null, isBatch: true, nTok: bCount, computeLogits: true, logitsOnlyLast: false);
+
+            if (fusedDownload)
+            {
+                _ctx.TransferBarrier(_activeCmd);
+                var rl = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = logitsBytes };
+                _ctx.Vk.CmdCopyBuffer(_activeCmd, _logitsBuf.Handle, _ctx.Staging.Handle, 1, &rl);
+            }
+            _ctx.EndCommandBuffer(_activeCmd);
+            _ctx.SubmitAndWait(_activeCmd);
         }
-        _ctx.EndCommandBuffer(_activeCmd);
-        _ctx.SubmitAndWait(_activeCmd);
 
         if (fusedDownload)
         {
@@ -745,44 +882,16 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             _tableBHostBuf.Dispose();
             _tableAHostBuf = _ctx.AllocateBuffer(needed, deviceLocal: false, mapHost: true);
             _tableBHostBuf = _ctx.AllocateBuffer(needed, deviceLocal: false, mapHost: true);
+            _tableGen++;
         }
     }
 
-    private void RecordForwardGraph(GpuSlot singleSlot, GpuSlot[] batchSlots, int nTok, bool computeLogits, bool logitsOnlyLast)
+    private void RecordForwardGraph(GpuSlot singleSlot, bool isBatch, int nTok, bool computeLogits, bool logitsOnlyLast)
     {
-        var isBatch = batchSlots != null;
         var embd = (uint)_hp.EmbeddingLength;
         var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
         var isQwen35 = _hp.Architecture == LlmArchitectureKind.Qwen35;
         var isLfm2 = _hp.Architecture == LlmArchitectureKind.Lfm2;
-
-        // Pre-populate per-layer slot address tables if in multi-sequence batch mode.
-        var tableAPtr = (ulong*)_tableAHostBuf.MappedPtr;
-        var tableBPtr = (ulong*)_tableBHostBuf.MappedPtr;
-        if (isBatch)
-        {
-            for (var il = 0; il < _hp.BlockCount; il++)
-            {
-                var rowOff = il * nTok;
-                if (_hp.IsRecurrentLayer[il])
-                {
-                    for (var b = 0; b < nTok; b++)
-                    {
-                        tableAPtr[rowOff + b] = batchSlots[b].Conv[il]?.DeviceAddress ?? 0UL;
-                        tableBPtr[rowOff + b] = batchSlots[b].Ssm[il]?.DeviceAddress ?? 0UL;
-                    }
-                }
-                else
-                {
-                    var eff = _hp.EffectiveKvLayer(il);
-                    for (var b = 0; b < nTok; b++)
-                    {
-                        tableAPtr[rowOff + b] = batchSlots[b].K[eff].DeviceAddress;
-                        tableBPtr[rowOff + b] = batchSlots[b].V[eff].DeviceAddress;
-                    }
-                }
-            }
-        }
 
         // Gemma 4 PLE projection up front from initial scaled embeddings.
         if (isGemma4 && _perLayerModelProj.Buffer != null)
@@ -875,17 +984,11 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 var attnScale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
                 var swaWindow = (uint)(isSwa ? _hp.SlidingWindow : 0);
 
-                // Q projection (+ Qwen3.5 QG split)
+                // Q, K, V projections run concurrently in the same wave before a single barrier!
                 if (isQwen35)
-                {
                     DispatchMatMul(layer.AttnQ, _normBuf.DeviceAddress, _ssmQkvBuf.DeviceAddress, 0UL, (uint)nTok);
-                    ComputeBarrier();
-                    DispatchQwen35SplitQg(_ssmQkvBuf.DeviceAddress, _qBuf.DeviceAddress, _gateBuf.DeviceAddress, nHeads, headDim, (uint)nTok);
-                }
                 else
-                {
                     DispatchMatMul(layer.AttnQ, _normBuf.DeviceAddress, _qBuf.DeviceAddress, layer.AttnQBias.Addr, (uint)nTok);
-                }
 
                 if (hasOwnKv)
                 {
@@ -902,6 +1005,12 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                     }
                 }
                 _ctx.ComputeBarrier(_activeCmd);
+
+                if (isQwen35)
+                {
+                    DispatchQwen35SplitQg(_ssmQkvBuf.DeviceAddress, _qBuf.DeviceAddress, _gateBuf.DeviceAddress, nHeads, headDim, (uint)nTok);
+                    ComputeBarrier();
+                }
 
                 var kCacheAddr = isBatch ? _tableAHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.K[effKv].DeviceAddress;
                 var vCacheAddr = isBatch ? _tableBHostBuf.DeviceAddress + (ulong)(il * nTok) * sizeof(ulong) : singleSlot.V[effKv].DeviceAddress;
@@ -974,10 +1083,15 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             DispatchAddRmsNorm(_xBuf.DeviceAddress, _projBuf.DeviceAddress, layer.FfnNorm.Addr, _normBuf.DeviceAddress, embd, (uint)nTok, _hp.RmsNormEps, 1f);
             ComputeBarrier();
 
-            // FFN Gate + Up + Activation (fused 1-barrier shader for decode/small-batch; 32x32 tiled GEMM for prefill!)
+            // FFN Gate + Up + Activation (fused 1-barrier shader for decode/small-batch AND fused Tensor Core CoopMat for prefill!)
             if (nTok < 16 && CanFuseGateUp(layer.FfnGate, layer.FfnUp))
             {
                 DispatchMatMulGateUp(layer.FfnGate, layer.FfnUp, _normBuf.DeviceAddress, _ffnActBuf.DeviceAddress, (uint)nTok, isGemma4 ? 1u : 0u);
+                ComputeBarrier();
+            }
+            else if (nTok >= 16 && _ctx.SupportsCooperativeMatrix && CanFuseGateUpCoop(layer.FfnGate, layer.FfnUp))
+            {
+                DispatchMatMulGateUpCoop(layer.FfnGate, layer.FfnUp, _normBuf.DeviceAddress, _ffnActBuf.DeviceAddress, (uint)nTok, isGemma4 ? 1u : 0u);
                 ComputeBarrier();
             }
             else
@@ -1078,21 +1192,23 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private void DispatchMatMul(GpuTensor w, ulong xAddr, ulong yAddr, ulong biasAddr, uint nTok)
     {
         // Use VK_KHR_cooperative_matrix (16x16x16 FP16->FP32 Tensor Cores) for prefill when supported!
-        if (nTok >= 16u && _ctx.SupportsCooperativeMatrix)
+        // Skip CoopMat for tiny M <= 32 (e.g., Qwen3.5 ssmAlpha/Beta M=16) where matmul_* launches 32x more WGs!
+        if (nTok >= 16u && w.M > 32u && _ctx.SupportsCooperativeMatrix)
         {
-            // 1-warp 16x16x32 Tensor Core shader yields 4x more WGs & zero WG barriers on narrow-M matrices (M <= 960).
-            if (w.M <= 960u)
+            // High-occupancy 2-warp 16x32x64 Tensor Core shader for small M <= 512 (e.g., K/V projections M=128..512 where coop32 under-fills SMs).
+            if (w.M <= 512u)
             {
-                var coop16 = w.Type switch
+                var coop16x32 = w.Type switch
                 {
-                    GgmlType.Q4_K when (w.K & 255u) == 0u => "matmul_coop16_q4_k",
-                    GgmlType.Q5_0 when (w.K & 31u) == 0u => "matmul_coop16_q5_0",
+                    GgmlType.Q4_K when (w.K & 255u) == 0u => "matmul_coop16x32_q4_k",
+                    GgmlType.Q6_K when (w.K & 255u) == 0u => "matmul_coop16x32_q6_k",
+                    GgmlType.Q5_0 when (w.K & 63u) == 0u => "matmul_coop16x32_q5_0",
                     _ => null
                 };
-                if (coop16 != null)
+                if (coop16x32 != null)
                 {
-                    var c16 = new MatMulPush { W = w.Addr, X = xAddr, Y = yAddr, Bias = biasAddr, K = w.K, M = w.M, N = nTok, RowBytes = w.RowBytes };
-                    BindAndDispatch(coop16, &c16, (uint)sizeof(MatMulPush), (w.M + 15u) / 16u, (nTok + 15u) / 16u, 1u);
+                    var c16x32 = new MatMulPush { W = w.Addr, X = xAddr, Y = yAddr, Bias = biasAddr, K = w.K, M = w.M, N = nTok, RowBytes = w.RowBytes };
+                    BindAndDispatch(coop16x32, &c16x32, (uint)sizeof(MatMulPush), (w.M + 15u) / 16u, (nTok + 31u) / 32u, 1u);
                     return;
                 }
             }
@@ -1101,9 +1217,9 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             {
                 GgmlType.Q4_K when (w.K & 255u) == 0u => "matmul_coop32_q4_k",
                 GgmlType.Q6_K when (w.K & 255u) == 0u => "matmul_coop32_q6_k",
-                GgmlType.Q5_0 when (w.K & 31u) == 0u => "matmul_coop32_q5_0",
-                GgmlType.Q8_0 when (w.K & 31u) == 0u => "matmul_coop32_q8_0",
-                GgmlType.Q4_0 when (w.K & 31u) == 0u => "matmul_coop32_q4_0",
+                GgmlType.Q5_0 when (w.K & 63u) == 0u => "matmul_coop32_q5_0",
+                GgmlType.Q8_0 when (w.K & 63u) == 0u => "matmul_coop32_q8_0",
+                GgmlType.Q4_0 when (w.K & 63u) == 0u => "matmul_coop32_q4_0",
                 _ => null
             };
             if (coopShader != null)
@@ -1171,8 +1287,29 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private static bool CanFuseGateUp(GpuTensor wGate, GpuTensor wUp) =>
         wGate.Type == wUp.Type && wGate.RowBytes == wUp.RowBytes && wGate.Type is GgmlType.Q4_K or GgmlType.Q6_K or GgmlType.Q5_0 or GgmlType.Q8_0;
 
+    private static bool CanFuseGateUpCoop(GpuTensor wGate, GpuTensor wUp) =>
+        wGate.Type == wUp.Type && wGate.RowBytes == wUp.RowBytes && (
+            (wGate.Type == GgmlType.Q4_K && (wGate.K & 255u) == 0u) ||
+            (wGate.Type == GgmlType.Q5_0 && (wGate.K & 63u) == 0u));
+
     [StructLayout(LayoutKind.Sequential)]
     private struct GateUpPush { public ulong WGate, WUp, X, Y; public uint K, M, N, RowBytes, ActMode; }
+
+    private void DispatchMatMulGateUpCoop(GpuTensor wGate, GpuTensor wUp, ulong xAddr, ulong yAddr, uint nTok, uint actMode)
+    {
+        var pc = new GateUpPush { WGate = wGate.Addr, WUp = wUp.Addr, X = xAddr, Y = yAddr, K = wGate.K, M = wGate.M, N = nTok, RowBytes = wGate.RowBytes, ActMode = actMode };
+        var shader = wGate.Type == GgmlType.Q4_K ? "matmul_coop32_gate_up_q4_k" : "matmul_coop32_gate_up_q5_0";
+        BindAndDispatch(shader, &pc, (uint)sizeof(GateUpPush), (wGate.M + 31u) / 32u, (nTok + 31u) / 32u, 1u);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EmbedPush { public ulong W, TokIds, Out; public uint Embd, NTok, RowBytes, TypeCode; public float Scale; }
+
+    private void DispatchEmbedLookup(GpuTensor embdTensor, ulong tokAddr, ulong outAddr, uint nTok, float scale)
+    {
+        var pc = new EmbedPush { W = embdTensor.Addr, TokIds = tokAddr, Out = outAddr, Embd = embdTensor.K, NTok = nTok, RowBytes = embdTensor.RowBytes, TypeCode = _tokenEmbdTypeCode, Scale = scale };
+        BindAndDispatch("embed_lookup", &pc, (uint)sizeof(EmbedPush), (embdTensor.K + 255u) / 256u, nTok, 1u);
+    }
 
     private void DispatchMatMulGateUp(GpuTensor wGate, GpuTensor wUp, ulong xAddr, ulong yAddr, uint nTok, uint actMode)
     {
@@ -1298,6 +1435,11 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private void DispatchGqaAttn(ulong q, ulong kc, ulong vc, ulong outAddr, ulong pos, uint nHeads, uint nKvHeads, uint headDim, uint nTok, uint swaWindow, uint tableMode, float scale)
     {
         var pc = new GqaAttnPush { Q = q, KC = kc, VC = vc, Out = outAddr, Pos = pos, NHeads = nHeads, NKvHeads = nKvHeads, HeadDim = headDim, NTok = nTok, SwaWindow = swaWindow, TableMode = tableMode, Scale = scale };
+        if (tableMode == 0u && nTok >= 16u && (headDim == 64u || headDim == 128u))
+        {
+            BindAndDispatch("gqa_attn_prefill", &pc, (uint)sizeof(GqaAttnPush), nHeads, (nTok + 7u) / 8u, 1u);
+            return;
+        }
         var shader = (nTok == 1u && (headDim == 64u || headDim == 128u)) ? "gqa_attn_decode" : "gqa_attn";
         BindAndDispatch(shader, &pc, (uint)sizeof(GqaAttnPush), nHeads, nTok, 1u);
     }
@@ -1317,7 +1459,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
     private void DispatchQwen35Conv1D(ulong qkv, ulong state, ulong w, ulong outAddr, uint channels, uint kernel, uint nTok, uint tableMode)
     {
         var pc = new Conv1DPush { Qkv = qkv, State = state, W = w, Out = outAddr, Channels = channels, KernelSize = kernel, NTok = nTok, TableMode = tableMode };
-        BindAndDispatch("qwen35_conv1d", &pc, (uint)sizeof(Conv1DPush), (channels + 63u) / 64u, tableMode != 0u ? nTok : 1u, 1u);
+        BindAndDispatch("qwen35_conv1d", &pc, (uint)sizeof(Conv1DPush), (channels + 31u) / 32u, tableMode != 0u ? nTok : 1u, 1u);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1372,6 +1514,8 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         {
             _posHostBuf.Dispose();
             _posHostBuf = _ctx.AllocateBuffer(neededPosBytes, deviceLocal: false, mapHost: true);
+            _tokHostBuf.Dispose();
+            _tokHostBuf = _ctx.AllocateBuffer(neededPosBytes, deviceLocal: false, mapHost: true);
             _scratchGen++;
         }
 
@@ -1451,6 +1595,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         _scratchLogitRows = 0;
         _cachedDecodeSlot = null;
         _cachedPrefillSlot = null;
+        _cachedBatchCount = 0;
     }
 
     public void Dispose()
@@ -1463,6 +1608,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         _slotPool.Clear();
         DisposeScratch();
         _posHostBuf?.Dispose();
+        _tokHostBuf?.Dispose();
         _tableAHostBuf?.Dispose();
         _tableBHostBuf?.Dispose();
         foreach (var b in _weightBuffers) b.Dispose();
