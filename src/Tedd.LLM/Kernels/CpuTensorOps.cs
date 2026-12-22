@@ -181,7 +181,7 @@ public static unsafe class CpuTensorOps
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ApplyAct8(float* gTmp, float* uTmp, float* dst8, bool isGelu)
+    internal static void ApplyAct8(float* gTmp, float* uTmp, float* dst8, bool isGelu)
     {
         if (!isGelu && Avx2.IsSupported && Fma.IsSupported)
         {
@@ -846,6 +846,8 @@ public static unsafe class CpuTensorOps
         }
 
         var k = checked((int)weight.Ne0);
+        if (PackedGemm.TryRun([GemmProjection.From(weight, outputBatch, bias)], xBatch, k, tokenCount, threads))
+            return;
         var m = checked((int)weight.Ne1);
         var type = weight.Type;
         var needsQ8K = NeedsQ8K(type, k);
@@ -986,6 +988,13 @@ public static unsafe class CpuTensorOps
         var mK = checked((int)wK.Ne1);
         var mV = wV != null ? checked((int)wV.Ne1) : 0;
 
+        var q = GemmProjection.From(wQ, outQ, biasQ);
+        var kp = GemmProjection.From(wK, outK, biasK);
+        if (wV != null
+            ? PackedGemm.TryRun([q, kp, GemmProjection.From(wV, outV, biasV)], xBatch, k, tokenCount, threads)
+            : PackedGemm.TryRun([q, kp], xBatch, k, tokenCount, threads))
+            return;
+
         var needsQ8K = NeedsQ8K(wQ.Type, k) || NeedsQ8K(wK.Type, k) || (wV != null && NeedsQ8K(wV.Type, k));
         var needsQ81 = NeedsQ80(wQ.Type, k) || NeedsQ80(wK.Type, k) || (wV != null && NeedsQ80(wV.Type, k));
         var blocksPerTokK = k / 256;
@@ -1118,6 +1127,20 @@ public static unsafe class CpuTensorOps
         var m1 = checked((int)w1.Ne1);
         var m2 = checked((int)w2.Ne1);
         var m3 = checked((int)w3.Ne1);
+
+        if (tokenCount >= PackedGemm.MinTokens && PackedGemm.Supports(w0.Type, k) && PackedGemm.Supports(w1.Type, k))
+        {
+            // The two large matrices share one job. The small ones join it when their type permits.
+            if (PackedGemm.Supports(w2.Type, k) && PackedGemm.Supports(w3.Type, k)
+                && PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1), GemmProjection.From(w2, out2), GemmProjection.From(w3, out3)], xBatch, k, tokenCount, threads))
+                return;
+            if (PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1)], xBatch, k, tokenCount, threads))
+            {
+                MatMul(w2, xBatch, out2, tokenCount, threads);
+                MatMul(w3, xBatch, out3, tokenCount, threads);
+                return;
+            }
+        }
 
         var needsQ8K = NeedsQ8K(w0.Type, k) || NeedsQ8K(w1.Type, k) || NeedsQ8K(w2.Type, k) || NeedsQ8K(w3.Type, k);
         var needsQ81 = NeedsQ80(w0.Type, k) || NeedsQ80(w1.Type, k) || NeedsQ80(w2.Type, k) || NeedsQ80(w3.Type, k);
@@ -1601,6 +1624,8 @@ public static unsafe class CpuTensorOps
     {
         var k = checked((int)wGate.Ne0);
         var m = checked((int)wGate.Ne1);
+        if (PackedGemm.TryRun([GemmProjection.From(wGate, outAct), GemmProjection.From(wUp, null)], xBatch, k, tokenCount, threads, isGelu ? GemmActivation.GeGlu : GemmActivation.SwiGlu))
+            return;
         var needsQ8K = NeedsQ8K(wGate.Type, k) || NeedsQ8K(wUp.Type, k);
         var needsQ81 = NeedsQ80(wGate.Type, k) || NeedsQ80(wUp.Type, k);
         var blocksPerTokK = k / 256;

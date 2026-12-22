@@ -1,0 +1,177 @@
+// Purpose: verify the packed prefill GEMM against scalar references.
+// Responsibilities: cover every supported weight type, group and token tails, mixed projections, bias, and gated activations.
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
+using Tedd.LLM.Gguf;
+using Tedd.LLM.Kernels;
+using Xunit;
+
+namespace Tedd.LLM.Tests;
+
+public sealed unsafe class PackedGemmTests
+{
+    private static byte[] RandomRows(GgmlType type, int rows, int k, int seed)
+    {
+        var rng = new Random(seed);
+        var raw = new byte[rows * (int)GgmlTypeInfo.RowBytes(type, k)];
+        rng.NextBytes(raw);
+        var ts = GgmlTypeInfo.TypeSize(type);
+        for (var o = 0; o < raw.Length; o += ts)
+        {
+            // Q6_K keeps its scale after the scales and the quants; the other types start with it.
+            var scale = GgmlQuant.Fp32ToFp16((float)(0.05 + rng.NextDouble() * 0.15) * (rng.Next(2) == 0 ? 1 : -1));
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + (type == GgmlType.Q6_K ? 208 : 0), 2), scale);
+            if (type is GgmlType.Q4_K or GgmlType.Q5_K)
+                BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + 2, 2), GgmlQuant.Fp32ToFp16((float)(0.02 + rng.NextDouble() * 0.08)));
+        }
+        return raw;
+    }
+
+    private static float[] RandomActivations(int tokens, int k, int seed)
+    {
+        var rng = new Random(seed);
+        var x = new float[tokens * k];
+        for (var i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 4 - 2);
+        x.AsSpan(k, k).Clear(); // An all-zero token has a zero activation scale.
+        return x;
+    }
+
+    /// <summary>Per-token, per-row results of the single-row kernels, which the other tests check against dequantized rows.</summary>
+    private static float[] Reference(GgmlType type, byte* w, int rows, float* x, int tokens, int k)
+    {
+        var rowBytes = (int)GgmlTypeInfo.RowBytes(type, k);
+        var result = new float[tokens * rows];
+        var q8k = new BlockQ8_K[Math.Max(1, k / 256)];
+        var q81 = new BlockQ8_1[k / 32];
+        fixed (BlockQ8_K* pk = q8k)
+        fixed (BlockQ8_1* p1 = q81)
+        {
+            for (var t = 0; t < tokens; t++)
+            {
+                if (type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K) GgmlQuant.QuantizeRowQ8_K(x + (long)t * k, pk, k);
+                else GgmlQuant.QuantizeRowQ8_1(x + (long)t * k, p1, k);
+                for (var r = 0; r < rows; r++)
+                {
+                    var wp = w + (long)r * rowBytes;
+                    result[t * rows + r] = type switch
+                    {
+                        GgmlType.Q4_K => GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)wp, pk, k),
+                        GgmlType.Q5_K => GgmlQuant.VecDotQ5_K_Q8_K((BlockQ5_K*)wp, pk, k),
+                        GgmlType.Q6_K => GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)wp, pk, k),
+                        GgmlType.Q8_0 => GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)wp, p1, k),
+                        GgmlType.Q5_0 => GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)wp, p1, k),
+                        GgmlType.Q4_0 => GgmlQuant.VecDotQ4_0_Q8_1((BlockQ4_0*)wp, p1, k),
+                        _ => throw new NotSupportedException()
+                    };
+                }
+            }
+        }
+        return result;
+    }
+
+    private static void AssertClose(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual, string what)
+    {
+        var scale = 0f;
+        foreach (var v in expected) scale = MathF.Max(scale, MathF.Abs(v));
+        for (var i = 0; i < expected.Length; i++)
+            Assert.True(MathF.Abs(expected[i] - actual[i]) <= scale * 2e-5f + 1e-4f, $"{what}[{i}]: expected {expected[i]}, got {actual[i]}");
+    }
+
+    [Theory]
+    [InlineData(GgmlType.Q4_K, 1280)]
+    [InlineData(GgmlType.Q5_K, 1280)]
+    [InlineData(GgmlType.Q6_K, 1280)]
+    [InlineData(GgmlType.Q4_0, 1120)]
+    [InlineData(GgmlType.Q5_0, 1120)]
+    [InlineData(GgmlType.Q8_0, 1120)]
+    public void MatchesSingleRowKernelsForAllShapes(GgmlType type, int k)
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        foreach (var rows in new[] { 1, 15, 16, 37 })
+        foreach (var tokens in new[] { 8, 9, 10, 11, 21 })
+        foreach (var threads in new[] { 1, 4 })
+        {
+            var raw = RandomRows(type, rows, k, 100 + (int)type);
+            var x = RandomActivations(tokens, k, 200 + tokens);
+            var got = new float[tokens * rows];
+            var guard = new float[tokens * rows + 32];
+            guard.AsSpan().Fill(float.NaN);
+            fixed (byte* pw = raw)
+            fixed (float* px = x, pg = guard)
+            {
+                var expected = Reference(type, pw, rows, px, tokens, k);
+                var projection = new GemmProjection(type, pw, GgmlTypeInfo.RowBytes(type, k), rows, pg + 16);
+                Assert.True(PackedGemm.TryRun([projection], px, k, tokens, threads));
+                AssertClose(expected, guard.AsSpan(16, tokens * rows), $"{type} rows={rows} tokens={tokens} threads={threads}");
+            }
+            // The kernel must not write outside the output matrix.
+            Assert.True(guard.AsSpan(0, 16).ToArray().All(float.IsNaN) && guard.AsSpan(16 + tokens * rows).ToArray().All(float.IsNaN));
+        }
+    }
+
+    [Fact]
+    public void MixedProjectionsShareOneActivationPass()
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        const int k = 512, tokens = 13;
+        GgmlType[] types = [GgmlType.Q4_K, GgmlType.Q8_0, GgmlType.Q6_K, GgmlType.Q5_0];
+        int[] rows = [48, 17, 33, 5];
+        var x = RandomActivations(tokens, k, 7);
+        var raw = types.Select((t, i) => RandomRows(t, rows[i], k, 300 + i)).ToArray();
+        var output = rows.Select(r => new float[r * tokens]).ToArray();
+        var bias = Enumerable.Range(0, 17).Select(i => i * 0.25f - 2f).ToArray();
+        var pins = raw.Select(a => GCHandle.Alloc(a, GCHandleType.Pinned)).Concat(output.Select(a => GCHandle.Alloc(a, GCHandleType.Pinned))).ToArray();
+        try
+        {
+            fixed (float* px = x, pb = bias)
+            {
+                var projections = new GemmProjection[4];
+                for (var i = 0; i < 4; i++)
+                    projections[i] = new GemmProjection(types[i], (byte*)pins[i].AddrOfPinnedObject(), GgmlTypeInfo.RowBytes(types[i], k), rows[i], (float*)pins[i + 4].AddrOfPinnedObject(), i == 1 ? pb : null);
+                Assert.True(PackedGemm.TryRun(projections, px, k, tokens, 4));
+                for (var i = 0; i < 4; i++)
+                {
+                    var expected = Reference(types[i], (byte*)pins[i].AddrOfPinnedObject(), rows[i], px, tokens, k);
+                    if (i == 1) for (var j = 0; j < expected.Length; j++) expected[j] += bias[j % 17];
+                    AssertClose(expected, output[i], $"projection {i} ({types[i]})");
+                }
+            }
+        }
+        finally { foreach (var p in pins) p.Free(); }
+    }
+
+    [Fact]
+    public void GatedActivationMultipliesTheActivatedGate()
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        const int k = 512, tokens = 9, rows = 40;
+        var gate = RandomRows(GgmlType.Q4_K, rows, k, 1);
+        var up = RandomRows(GgmlType.Q6_K, rows, k, 2);
+        var x = RandomActivations(tokens, k, 3);
+        for (var i = 0; i < x.Length; i++) x[i] *= 0.05f; // Keep the gate in the range where SiLU is not linear.
+        float[] g = new float[rows * tokens], u = new float[rows * tokens];
+        fixed (byte* pgw = gate, puw = up)
+        fixed (float* px = x, pg = g, pu = u)
+        {
+            var eg = Reference(GgmlType.Q4_K, pgw, rows, px, tokens, k);
+            var eu = Reference(GgmlType.Q6_K, puw, rows, px, tokens, k);
+            Assert.True(PackedGemm.TryRun([new(GgmlType.Q4_K, pgw, GgmlTypeInfo.RowBytes(GgmlType.Q4_K, k), rows, pg), new(GgmlType.Q6_K, puw, GgmlTypeInfo.RowBytes(GgmlType.Q6_K, k), rows, pu)], px, k, tokens, 4, GemmActivation.SwiGlu));
+            for (var i = 0; i < eg.Length; i++)
+            {
+                var expected = eg[i] / (1f + MathF.Exp(-eg[i])) * eu[i];
+                Assert.True(MathF.Abs(expected - g[i]) <= MathF.Abs(expected) * 2e-3f + 2e-3f, $"[{i}]: expected {expected}, got {g[i]} (gate {eg[i]}, up {eu[i]})");
+            }
+        }
+    }
+
+    [Fact]
+    public void RejectsUnsupportedWork()
+    {
+        var x = stackalloc float[256 * 8];
+        var w = stackalloc byte[4096];
+        var o = stackalloc float[64];
+        Assert.False(PackedGemm.TryRun([new(GgmlType.F32, w, 1024, 1, o)], x, 256, 8, 1));
+        Assert.False(PackedGemm.TryRun([new(GgmlType.Q4_K, w, 144, 1, o)], x, 256, PackedGemm.MinTokens - 1, 1));
+    }
+}
