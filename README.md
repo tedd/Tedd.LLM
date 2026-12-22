@@ -20,10 +20,21 @@ Isolated-process benchmarks (`pp=128`, `tg=64`, `ctx=2048`, `16t` CPU / RTX 4090
 
 | Model (`Q4_K_M`) | `tedd-vulkan` (C#) | `llama-bench` (CUDA) | `Ollama` GPU | `LLamaSharp` Vulkan | `Unsloth` 4-bit / BF16 | `tedd-cpu` (C#, 16t) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SmolLM2-360M** | **27,693 pp / 911.6 tg** | 17,114 / 810.1 | 7,905 / 586.8 | 13,087 / 373.1 | 984 / 19.1 · 1,214 / 12.9 | **900.3 pp / 106.6 tg** |
-| **Qwen2.5-0.5B** | **27,442 pp / 898.2 tg** | 21,173 / 793.9 | 6,689 / 398.1 | 14,613 / 385.3 | 1,319 / 22.3 · 2,130 / 21.2 | **829.7 pp / 86.0 tg** |
-| **Qwen3-0.6B** | **23,066 pp / 797.9 tg** | 22,003 / 730.4 | 5,763 / 463.4 | 11,391 / 377.2 | 774 / 17.3 · 1,060 / 14.7 | **917.3 pp / 68.7 tg** |
-| **Qwen3.5-0.8B** | **17,824 pp / 728.1 tg** | 16,169 / 576.1 | 3,491 / 387.0 | 13,470 / 282.3 | 748 / 11.7 · 1,094 / 13.8 | **783.7 pp / 53.5 tg** |
+| **SmolLM2-360M** | **27,693 pp / 911.6 tg** | 17,114 / 810.1 | 7,905 / 586.8 | 13,087 / 373.1 | 984 / 19.1 · 1,214 / 12.9 | **1,127 pp / 113.4 tg** |
+| **Qwen2.5-0.5B** | **27,442 pp / 898.2 tg** | 21,173 / 793.9 | 6,689 / 398.1 | 14,613 / 385.3 | 1,319 / 22.3 · 2,130 / 21.2 | **1,065 pp / 85.3 tg** |
+| **Qwen3-0.6B** | **23,066 pp / 797.9 tg** | 22,003 / 730.4 | 5,763 / 463.4 | 11,391 / 377.2 | 774 / 17.3 · 1,060 / 14.7 | **1,122 pp / 73.9 tg** |
+| **Qwen3.5-0.8B** | **17,824 pp / 728.1 tg** | 16,169 / 576.1 | 3,491 / 387.0 | 13,470 / 282.3 | 748 / 11.7 · 1,094 / 13.8 | **921 pp / 56.5 tg** |
+
+CPU engines, 16 threads (`pp / tg`, median of 8 interleaved rounds):
+
+| Model (`Q4_K_M`) | `tedd-cpu` (C#) | `llama-bench` CPU | `Ollama` CPU | `LLamaSharp` CPU |
+| :--- | ---: | ---: | ---: | ---: |
+| **SmolLM2-360M** | **1,127 / 113.4** | 614 / 95.2 | 551 / 97.1 | 601 / 92.8 |
+| **Qwen2.5-0.5B** | **1,065 / 85.3** | 577 / 77.5 | 509 / 70.9 | 556 / 72.5 |
+| **Qwen3-0.6B** | **1,122 / 73.9** | 905 / 68.6 | 877 / 63.9 | 777 / 59.2 |
+| **Qwen3.5-0.8B** | **921 / 56.5** | 759 / 49.9 | 659 / 49.8 | 485 / 41.1 |
+
+On Qwen3-0.6B, CPU decode of `tedd-cpu` and `llama-bench` is equal within noise: a separate 20-pair confirmation gave 1.01× (95% CI 0.93–1.10).
 
 All throughput values are tokens/second (higher is better). See interactive charts, `Q8_0` parity results (64/64 exact greedy match vs Unsloth BF16 on SmolLM2-360M at 807.0 tok/s), and full CPU/GPU tables on the [GitHub Pages site](https://tedd.github.io/Tedd.LLM/#benchmarks).
 

@@ -87,10 +87,10 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 12.9, prefill: 1213.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 106.6, prefill: 900.3, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 106.8, prefill: 618.5, ours: false },
-        { label: "Ollama · CPU", decode: 101.2, prefill: 567.1, ours: false },
-        { label: "LLamaSharp · CPU", decode: 98.6, prefill: 606.6, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 113.4, prefill: 1126.8, ours: true },
+        { label: "Ollama · CPU", decode: 97.1, prefill: 550.6, ours: false },
+        { label: "llama.cpp CLI · CPU", decode: 95.2, prefill: 614.4, ours: false },
+        { label: "LLamaSharp · CPU", decode: 92.8, prefill: 600.8, ours: false }
       ]
     },
     "qwen25-0.5b": {
@@ -104,10 +104,10 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 21.2, prefill: 2130.1, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 86.0, prefill: 829.7, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 84.7, prefill: 592.1, ours: false },
-        { label: "LLamaSharp · CPU", decode: 80.0, prefill: 582.3, ours: false },
-        { label: "Ollama · CPU", decode: 77.2, prefill: 538.3, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 85.3, prefill: 1065.0, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 77.5, prefill: 577.0, ours: false },
+        { label: "LLamaSharp · CPU", decode: 72.5, prefill: 556.4, ours: false },
+        { label: "Ollama · CPU", decode: 70.9, prefill: 509.3, ours: false }
       ]
     },
     "qwen3-0.6b": {
@@ -121,11 +121,12 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 14.7, prefill: 1059.5, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 68.7, prefill: 917.3, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 76.8, prefill: 1025.5, ours: false },
-        { label: "Ollama · CPU", decode: 68.9, prefill: 956.0, ours: false },
-        { label: "LLamaSharp · CPU", decode: 67.9, prefill: 890.4, ours: false }
-      ]
+        { label: "Tedd.LLM · CPU (C#)", decode: 73.9, prefill: 1122.0, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 68.6, prefill: 904.5, ours: false },
+        { label: "Ollama · CPU", decode: 63.9, prefill: 877.3, ours: false },
+        { label: "LLamaSharp · CPU", decode: 59.2, prefill: 777.0, ours: false }
+      ],
+      cpuDecodeNote: "Within measurement noise: a 20-pair confirmation gave 1.01× (95% CI 0.93–1.10)."
     },
     "qwen35-0.8b": {
       meta: "504.8 MiB · qwen35 Gated DeltaNet · 24 layers · pp=128, tg=64 · 32/32 native Vulkan parity",
@@ -138,10 +139,10 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · 4-bit (CUDA)", decode: 11.7, prefill: 747.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 53.5, prefill: 783.7, ours: true },
-        { label: "Ollama · CPU", decode: 54.0, prefill: 718.5, ours: false },
-        { label: "llama.cpp CLI · CPU", decode: 53.7, prefill: 759.9, ours: false },
-        { label: "LLamaSharp · CPU", decode: 44.9, prefill: 525.9, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 56.5, prefill: 920.6, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 49.9, prefill: 759.4, ours: false },
+        { label: "Ollama · CPU", decode: 49.8, prefill: 658.5, ours: false },
+        { label: "LLamaSharp · CPU", decode: 41.1, prefill: 485.1, ours: false }
       ]
     }
   };
@@ -205,7 +206,8 @@ if (benchModelSelect && benchDeviceSelect) {
     if (prefillSubtitleEl) prefillSubtitleEl.textContent = `${devLabel} · pp=128 · tokens/s (higher is better)`;
     if (decodeRowsEl) renderMetric(decodeRowsEl, rows, "decode");
     if (prefillRowsEl) renderMetric(prefillRowsEl, rows, "prefill");
-    if (decodeSummaryEl) decodeSummaryEl.innerHTML = summarize(rows, "decode");
+    const decodeNote = device === "cpu" && model.cpuDecodeNote ? ` ${model.cpuDecodeNote}` : "";
+    if (decodeSummaryEl) decodeSummaryEl.innerHTML = summarize(rows, "decode") + decodeNote;
     if (prefillSummaryEl) prefillSummaryEl.innerHTML = summarize(rows, "prefill");
   }
 
