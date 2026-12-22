@@ -2,7 +2,9 @@
 // Responsibilities: compile all quantized MatMul and transformer compute kernels in parallel on a 8 MB stack thread and share one BDA push-constant pipeline layout.
 // Design intent: eliminates per-tensor descriptor sets; every compute kernel shares one 128-byte push-constant layout for single-command-buffer recording.
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text;
+using Silk.NET.Core.Loader;
 using Silk.NET.Shaderc;
 using Silk.NET.Vulkan;
 
@@ -28,9 +30,63 @@ public sealed unsafe class VulkanShaderLibrary : IDisposable
 
     public Pipeline Get(string name) => _pipelines[name];
 
+    private static int _portableResolverInstalled;
+
+    /// <summary>
+    /// Register a portable runtimes/{os}-{arch}/native path resolver ahead of Silk.NET's default resolvers.
+    /// Silk.NET 2.x uses a hardcoded Linux distro RID table that omits newer distros (e.g. ubuntu.26.04-x64 -> linux-x64),
+    /// causing libshaderc_shared.so lookup to fail even when runtimes/linux-x64/native/libshaderc_shared.so is present.
+    /// </summary>
+    internal static void EnsurePortableNativeResolver()
+    {
+        if (Interlocked.Exchange(ref _portableResolverInstalled, 1) != 0) return;
+        if (PathResolver.Default is not DefaultPathResolver dpr) return;
+
+        var arch = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 => "x64",
+            Architecture.Arm64 => "arm64",
+            Architecture.X86 => "x86",
+            Architecture.Arm => "arm",
+            _ => null
+        };
+        var os = OperatingSystem.IsLinux() ? "linux"
+               : OperatingSystem.IsMacOS() ? "osx"
+               : OperatingSystem.IsWindows() ? "win"
+               : null;
+        if (os == null || arch == null) return;
+
+        var rid = $"{os}-{arch}";
+        dpr.Resolvers.Insert(0, name => ResolvePortableNativePaths(name, rid));
+    }
+
+    private static IEnumerable<string> ResolvePortableNativePaths(string name, string rid)
+    {
+        if (string.IsNullOrEmpty(name) || Path.IsPathRooted(name))
+            yield break;
+
+        var baseDir = AppContext.BaseDirectory;
+        if (!string.IsNullOrEmpty(baseDir))
+        {
+            var ridPath = Path.Combine(baseDir, "runtimes", rid, "native", name);
+            if (File.Exists(ridPath)) yield return ridPath;
+
+            var directPath = Path.Combine(baseDir, name);
+            if (File.Exists(directPath)) yield return directPath;
+        }
+
+        var asmDir = Path.GetDirectoryName(typeof(VulkanShaderLibrary).Assembly.Location);
+        if (!string.IsNullOrEmpty(asmDir) && !string.Equals(asmDir, baseDir, StringComparison.Ordinal))
+        {
+            var asmRidPath = Path.Combine(asmDir, "runtimes", rid, "native", name);
+            if (File.Exists(asmRidPath)) yield return asmRidPath;
+        }
+    }
+
     /// <summary>Compile GLSL compute shaders in parallel to SPIR-V 1.5 bytecode without requiring a Vulkan GPU.</summary>
     public static byte[][] CompileAllToSpirv(IReadOnlyList<(string Name, string GlslSource)> shaders)
     {
+        EnsurePortableNativeResolver();
         var compiled = new byte[shaders.Count][];
         var errors = new ConcurrentBag<Exception>();
 

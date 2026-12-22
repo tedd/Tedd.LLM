@@ -241,7 +241,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to upload assets to release $($env:TAG)." }
           } else {
             $isPrerelease = $env:VERSION -match '-'
-            $extra = if ($isPrerelease) { @('--prerelease') } else { @('--latest') }
-            gh release create "$env:TAG" @assets --title "Tedd.LLM $($env:TAG)" --notes-file "$notesFile" --generate-notes @extra
+            $extraFlag = if ($isPrerelease) { '--prerelease' } else { '--latest' }
+            gh release create "$env:TAG" @assets --title "Tedd.LLM $($env:TAG)" --notes-file "$notesFile" --generate-notes $extraFlag
             if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub Release $($env:TAG)." }
           }
