@@ -157,7 +157,9 @@ public sealed unsafe class LlmEngine : IDisposable
             return;
         }
 
-        ForwardCpuTokens(seq, tokens, outLogits, computeLogits);
+        CpuWorkerPool.Shared.BeginBurst(tokens.Length > 1 ? _batchThreads : _decodeThreads);
+        try { ForwardCpuTokens(seq, tokens, outLogits, computeLogits); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
     /// <summary>Lockstep multi-sequence decode: advance <paramref name="seqs"/> by 1 token each in one batched weight pass.</summary>
@@ -188,7 +190,9 @@ public sealed unsafe class LlmEngine : IDisposable
         }
 
         // CPU batched multi-sequence decode: run shared weight MatMuls across all B sequences together!
-        ForwardCpuBatchSingleToken(seqs, tokens, outLogits);
+        CpuWorkerPool.Shared.BeginBurst(_batchThreads);
+        try { ForwardCpuBatchSingleToken(seqs, tokens, outLogits); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
     // =========================================================================

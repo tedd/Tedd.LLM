@@ -1,5 +1,6 @@
 // Purpose: zero-allocation persistent spin-barrier worker pool and 64-byte aligned scratch allocator for CPU tensor ops.
 // Responsibilities: replace Parallel.For ThreadPool wake/sleep and per-call allocation churn with sub-microsecond cache-line-isolated barrier dispatches and clean idle sleeping.
+// Forward passes announce themselves with BeginBurst/EndBurst, so that workers left idle by a narrow or serial step stay awake for the next step.
 // Design intent: per-worker 64B-padded completion slots (PAR-01, zero atomic RMW contention), inline X86Base.Pause (no SpinWaitInternal/PInvoke prolog), cold sleep/yield helpers (PAR-04), and static function-pointer dispatch (JIT-07).
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -14,23 +15,28 @@ internal sealed unsafe class CpuWorkerPool
     // Short ~25 us PAUSE spin keeps consecutive layer barriers hot on idle machines without convoy collapse under oversubscription (PAR-04).
     private const int HotSpinIterations = 2_000;
     private const int YieldIterations = 64;
+    private const int BurstSpinIterations = 200; // PAUSE count between yields while a burst is active
     private const int WorkerDoneStrideLongs = 8; // 64 bytes per worker -> zero false sharing!
+
+    // Low bits of the generation word hold the active thread count, so a worker decides from one atomic read whether it takes part.
+    private const int ActiveBits = 16;
+    private const long ActiveMask = (1L << ActiveBits) - 1;
 
     // Cache-line isolated hot read-mostly dispatch state (workers read on every dispatch).
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     private struct DispatchSlot
     {
-        [FieldOffset(0)] public long Generation;
-        [FieldOffset(8)] public int ActiveThreads;
+        [FieldOffset(0)] public long Generation; // (sequence << ActiveBits) | active threads
         [FieldOffset(16)] public delegate*<int, int, void*, void> Func;
         [FieldOffset(24)] public void* State;
     }
 
-    // Separate cache line for sleeping worker count.
-    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    // Separate cache lines for the sleeping worker mask and the burst width.
+    [StructLayout(LayoutKind.Explicit, Size = 192)]
     private struct SleepSlot
     {
-        [FieldOffset(0)] public int SleepingWorkers;
+        [FieldOffset(0)] public long SleepingMask; // bit = min(worker id, 63)
+        [FieldOffset(64)] public int BurstThreads;
     }
 
     // Separate cache line for busy owner flag.
@@ -128,6 +134,16 @@ internal sealed unsafe class CpuWorkerPool
         }
     }
 
+    /// <summary>
+    /// Announce a sequence of dispatches of up to <paramref name="threads"/> workers. Until <see cref="EndBurst"/>, these workers yield when idle
+    /// but do not sleep: a monitor wake-up costs more than a typical decode step. This is a hint only; overlapping bursts are safe.
+    /// </summary>
+    public void BeginBurst(int threads) => Volatile.Write(ref _sleep.BurstThreads, threads);
+
+    public void EndBurst() => Volatile.Write(ref _sleep.BurstThreads, 0);
+
+    private static long SleepBit(int workerId) => 1L << Math.Min(workerId, 63);
+
     /// <summary>Execute <paramref name="fn"/>(workerId, threadCount, state) across <paramref name="threads"/> workers with zero heap allocation.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void RunOwned(int threads, delegate*<int, int, void*, void> fn, void* state)
@@ -145,14 +161,15 @@ internal sealed unsafe class CpuWorkerPool
         _workerException = null;
         _dispatch.Func = fn;
         _dispatch.State = state;
-        _dispatch.ActiveThreads = n;
 
-        var nextGen = _dispatch.Generation + 1;
+        var nextGen = (((_dispatch.Generation >> ActiveBits) + 1) << ActiveBits) | (uint)n;
         Volatile.Write(ref _dispatch.Generation, nextGen);
 
-        // Full barrier guarantees visibility of nextGen before reading SleepingWorkers (Dekker paired with worker sleep).
+        // Full barrier guarantees visibility of nextGen before reading SleepingMask (Dekker paired with worker sleep).
+        // Sleeping workers that this dispatch does not use (id >= n) stay asleep.
         Interlocked.MemoryBarrier();
-        if (Volatile.Read(ref _sleep.SleepingWorkers) != 0)
+        var usedMask = n > 63 ? ~1L : (1L << n) - 2;
+        if ((Volatile.Read(ref _sleep.SleepingMask) & usedMask) != 0)
             WakeSleepingWorkers();
 
         // Caller thread executes worker 0 immediately with zero wakeup latency.
@@ -227,15 +244,18 @@ internal sealed unsafe class CpuWorkerPool
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void SleepUntilNewGen(long seenGen)
+    private void SleepUntilUsed(int workerId, long seenGen)
     {
         lock (_sleepLock)
         {
-            Interlocked.Increment(ref _sleep.SleepingWorkers);
-            Interlocked.MemoryBarrier();
-            if (Volatile.Read(ref _dispatch.Generation) == seenGen)
+            Interlocked.Or(ref _sleep.SleepingMask, SleepBit(workerId));
+            while (true)
+            {
+                var gen = Volatile.Read(ref _dispatch.Generation);
+                if (gen != seenGen && workerId < (int)(gen & ActiveMask)) break;
                 Monitor.Wait(_sleepLock);
-            Interlocked.Decrement(ref _sleep.SleepingWorkers);
+            }
+            if (workerId < 63) Interlocked.And(ref _sleep.SleepingMask, ~SleepBit(workerId));
         }
     }
 
@@ -288,16 +308,21 @@ internal sealed unsafe class CpuWorkerPool
                         YieldCold();
                         spins++;
                     }
+                    else if (workerId < Volatile.Read(ref _sleep.BurstThreads))
+                    {
+                        YieldCold();
+                        spins = HotSpinIterations - BurstSpinIterations;
+                    }
                     else
                     {
-                        SleepUntilNewGen(seenGen);
+                        SleepUntilUsed(workerId, seenGen);
                         spins = 0;
                     }
                 }
             }
 
             seenGen = gen;
-            var active = _dispatch.ActiveThreads;
+            var active = (int)(gen & ActiveMask);
             if (workerId < active)
             {
                 try
