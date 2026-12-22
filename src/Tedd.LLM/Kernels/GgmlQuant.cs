@@ -153,6 +153,103 @@ public static unsafe class GgmlQuant
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Bf16ToFp32(ushort b) => BitConverter.Int32BitsToSingle((int)b << 16);
 
+    /// <summary>Bit-exact AVX2 bulk FP32 -> FP16 conversion (fast-paths normal/zero floats at 8 lanes/iter, falls back to scalar Half for subnormal/overflow/Inf/NaN).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void Fp32ToFp16Bulk(float* src, ushort* dst, int n)
+    {
+        var i = 0;
+        if (Avx2.IsSupported && n >= 8)
+        {
+            var absMask = Vector256.Create(0x7FFFFFFFu);
+            var signMask = Vector256.Create(0x80000000u);
+            var minNorm = Vector256.Create(0x38800000u); // 2^-14
+            var maxNorm = Vector256.Create(0x477FE000u); // largest finite normal before overflow to Inf
+            var minSub = Vector256.Create(0x33000000u);  // below 2^-25 -> rounds to exact 0
+            var expBias = Vector256.Create(0x38000000u);
+            var roundConst = Vector256.Create(0x00000FFFu);
+            var one = Vector256.Create(1u);
+            var packShuf = Vector256.Create(
+                (byte)0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+
+            for (; i <= n - 8; i += 8)
+            {
+                var u = Avx.LoadVector256((uint*)(src + i));
+                var absU = Avx2.And(u, absMask);
+                // Any lane in [minSub, minNorm) (subnormal) or >= maxNorm (overflow/Inf/NaN) triggers exact scalar fallback for this 8-lane chunk.
+                // Unsigned compare via signed compare with bit-31 flipped (since absU < 0x80000000, signed compare IS unsigned compare!).
+                var absI = absU.AsInt32();
+                var isSmall = Avx2.CompareGreaterThan(minNorm.AsInt32(), absI);
+                var isNotTiny = Avx2.CompareGreaterThan(absI, Avx2.Subtract(minSub.AsInt32(), one.AsInt32()));
+                var isSub = Avx2.And(isSmall, isNotTiny);
+                var isLarge = Avx2.CompareGreaterThan(absI, Avx2.Subtract(maxNorm.AsInt32(), one.AsInt32()));
+                var anySpecial = Avx2.Or(isSub, isLarge);
+
+                if (Avx.TestZ(anySpecial, anySpecial))
+                {
+                    var sign16 = Avx2.ShiftRightLogical(Avx2.And(u, signMask), 16);
+                    var expMant = Avx2.Subtract(absU, expBias);
+                    var rBias = Avx2.Add(roundConst, Avx2.And(Avx2.ShiftRightLogical(expMant, 13), one));
+                    var norm16 = Avx2.ShiftRightLogical(Avx2.Add(expMant, rBias), 13);
+                    // Zero out norm16 for tiny/zero lanes (where isSmall is all-1s)
+                    var mag16 = Avx2.AndNot(isSmall.AsUInt32(), norm16);
+                    var h32 = Avx2.Or(sign16, mag16);
+                    var shuf = Avx2.Shuffle(h32.AsByte(), packShuf).AsUInt64();
+                    var packed128 = Sse2.UnpackLow(shuf.GetLower(), Avx2.ExtractVector128(shuf, 1));
+                    Sse2.Store((byte*)(dst + i), packed128.AsByte());
+                }
+                else
+                {
+                    for (var j = 0; j < 8; j++)
+                        dst[i + j] = BitConverter.HalfToUInt16Bits((Half)src[i + j]);
+                }
+            }
+        }
+        for (; i < n; i++)
+            dst[i] = BitConverter.HalfToUInt16Bits((Half)src[i]);
+    }
+
+    /// <summary>Bit-exact AVX2 bulk FP16 -> FP32 conversion (fast-paths normal/zero floats at 8 lanes/iter with zero LUT traffic, falls back to LUT on subnormal/Inf/NaN).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void Fp16ToFp32Bulk(ushort* src, float* dst, int n)
+    {
+        var fp16 = Fp16Ptr;
+        var i = 0;
+        if (Avx2.IsSupported && n >= 8)
+        {
+            var signMask = Vector256.Create(0x8000u);
+            var magMask = Vector256.Create(0x7FFFu);
+            var expMask = Vector256.Create(0x7C00u);
+            var expBias = Vector256.Create(0x38000000u);
+            var zero = Vector256<uint>.Zero;
+
+            for (; i <= n - 8; i += 8)
+            {
+                var h = Avx2.ConvertToVector256Int32(Sse2.LoadVector128(src + i)).AsUInt32();
+                var mag = Avx2.And(h, magMask);
+                var exp = Avx2.And(h, expMask);
+                var isZero = Avx2.CompareEqual(mag, zero);
+                var isExpZero = Avx2.CompareEqual(exp, zero);
+                var isSub = Avx2.AndNot(isZero, isExpZero);
+                var isInfNan = Avx2.CompareEqual(exp, expMask);
+                var anySpecial = Avx2.Or(isSub, isInfNan);
+
+                if (Avx.TestZ(anySpecial, anySpecial))
+                {
+                    var sign = Avx2.ShiftLeftLogical(Avx2.And(h, signMask), 16);
+                    var norm = Avx2.Add(Avx2.ShiftLeftLogical(mag, 13), expBias);
+                    Avx.Store((uint*)(dst + i), Avx2.Or(sign, Avx2.AndNot(isZero, norm)));
+                }
+                else
+                {
+                    for (var j = 0; j < 8; j++)
+                        dst[i + j] = fp16[src[i + j]];
+                }
+            }
+        }
+        for (; i < n; i++) dst[i] = fp16[src[i]];
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void GetScaleMinK4(int j, byte* q, out byte sc, out byte m)
     {
@@ -178,16 +275,21 @@ public static unsafe class GgmlQuant
                 Buffer.MemoryCopy(src, dst, (long)k * sizeof(float), (long)k * sizeof(float));
                 return;
             case GgmlType.F16:
-            {
-                var p = (ushort*)src;
-                var fp16 = Fp16Ptr;
-                for (var i = 0; i < k; i++) dst[i] = fp16[p[i]];
+                Fp16ToFp32Bulk((ushort*)src, dst, k);
                 return;
-            }
             case GgmlType.BF16:
             {
                 var p = (ushort*)src;
-                for (var i = 0; i < k; i++) dst[i] = Bf16ToFp32(p[i]);
+                var i = 0;
+                if (Avx2.IsSupported && k >= 16)
+                {
+                    for (; i <= k - 16; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(Sse2.LoadVector128(p + i)), 16).AsSingle());
+                        Avx.Store(dst + i + 8, Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(Sse2.LoadVector128(p + i + 8)), 16).AsSingle());
+                    }
+                }
+                for (; i < k; i++) dst[i] = Bf16ToFp32(p[i]);
                 return;
             }
             case GgmlType.Q4_0: DequantizeQ4_0((BlockQ4_0*)src, dst, k); return;
@@ -285,10 +387,25 @@ public static unsafe class GgmlQuant
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void DequantizeQ8_0(BlockQ8_0* x, float* y, int k)
     {
         var nb = k / 32;
         var fp16 = Fp16Ptr;
+        if (Avx2.IsSupported)
+        {
+            for (var i = 0; i < nb; i++, x++, y += 32)
+            {
+                var vd = Vector256.Create(fp16[x->D]);
+                var q01 = Sse2.LoadVector128(x->Qs);
+                var q23 = Sse2.LoadVector128(x->Qs + 16);
+                Avx.Store(y, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q01)), vd));
+                Avx.Store(y + 8, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(q01, 8))), vd));
+                Avx.Store(y + 16, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q23)), vd));
+                Avx.Store(y + 24, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(q23, 8))), vd));
+            }
+            return;
+        }
         for (var i = 0; i < nb; i++)
         {
             var d = fp16[x[i].D];
@@ -839,16 +956,21 @@ public static unsafe class GgmlQuant
     public static float VecDotF16(ushort* a, float* b, int n)
     {
         var fp16 = Fp16Ptr;
-        float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
         var i = 0;
-        for (; i <= n - 4; i += 4)
+        var sum = 0f;
+        if (Avx.IsSupported && Fma.IsSupported && n >= 16)
         {
-            s0 += fp16[a[i]] * b[i];
-            s1 += fp16[a[i + 1]] * b[i + 1];
-            s2 += fp16[a[i + 2]] * b[i + 2];
-            s3 += fp16[a[i + 3]] * b[i + 3];
+            var acc0 = Vector256<float>.Zero;
+            var acc1 = Vector256<float>.Zero;
+            for (; i <= n - 16; i += 16)
+            {
+                var w0 = Vector256.Create(fp16[a[i]], fp16[a[i + 1]], fp16[a[i + 2]], fp16[a[i + 3]], fp16[a[i + 4]], fp16[a[i + 5]], fp16[a[i + 6]], fp16[a[i + 7]]);
+                var w1 = Vector256.Create(fp16[a[i + 8]], fp16[a[i + 9]], fp16[a[i + 10]], fp16[a[i + 11]], fp16[a[i + 12]], fp16[a[i + 13]], fp16[a[i + 14]], fp16[a[i + 15]]);
+                acc0 = Fma.MultiplyAdd(w0, Avx.LoadVector256(b + i), acc0);
+                acc1 = Fma.MultiplyAdd(w1, Avx.LoadVector256(b + i + 8), acc1);
+            }
+            sum = HorizontalSum256(Avx.Add(acc0, acc1));
         }
-        var sum = (s0 + s1) + (s2 + s3);
         for (; i < n; i++) sum += fp16[a[i]] * b[i];
         return sum;
     }
@@ -1617,6 +1739,135 @@ public static unsafe class GgmlQuant
         dst[1] = VecDotQ4_K_Q8_K(x1, y, k);
     }
 
+    /// <summary>4-row ILP AVX2+FMA Q4_K × Q8_K MatVec micro-kernel: shares every Q8_K activation load across 4 weight rows with zero spills.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void MatVec4RowsQ4_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst)
+    {
+        var nb = k / 256;
+        var fp16 = Fp16Ptr;
+        var x0 = (BlockQ4_K*)w0;
+        var x1 = (BlockQ4_K*)(w0 + rowBytes);
+        var x2 = (BlockQ4_K*)(w0 + rowBytes * 2);
+        var x3 = (BlockQ4_K*)(w0 + rowBytes * 3);
+
+        if (Avx2.IsSupported && Fma.IsSupported)
+        {
+            var mask0F = Vector256.Create((byte)0x0F);
+            var acc0 = Vector256<float>.Zero;
+            var acc1 = Vector256<float>.Zero;
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+
+            for (var i = 0; i < nb; i++, x0++, x1++, x2++, x3++, y++)
+            {
+                var yd = y->D;
+                var bsumsVec = Avx.LoadVector256(y->Bsums);
+                var q8 = y->Qs;
+
+                ulong s0, s1, s2, s3;
+                {
+                    var u0 = Unsafe.ReadUnaligned<uint>(x0->Scales);
+                    var u1 = Unsafe.ReadUnaligned<uint>(x0->Scales + 4);
+                    var u2 = Unsafe.ReadUnaligned<uint>(x0->Scales + 8);
+                    var sLo = u0 & 0x3F3F3F3Fu;
+                    var mLo = u1 & 0x3F3F3F3Fu;
+                    var sHi = (u2 & 0x0F0F0F0Fu) | ((u0 & 0xC0C0C0C0u) >> 2);
+                    var mHi = ((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 & 0xC0C0C0C0u) >> 2);
+                    s0 = (ulong)sLo | ((ulong)sHi << 32);
+                    var mV = Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe((ulong)mLo | ((ulong)mHi << 32)).AsByte());
+                    acc0 = Fma.MultiplyAddNegated(Vector256.Create(yd * fp16[x0->Dmin]), Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(bsumsVec, Vector256.Create(Sse2.UnpackLow(mV, mV), Sse2.UnpackHigh(mV, mV)))), acc0);
+                }
+                {
+                    var u0 = Unsafe.ReadUnaligned<uint>(x1->Scales);
+                    var u1 = Unsafe.ReadUnaligned<uint>(x1->Scales + 4);
+                    var u2 = Unsafe.ReadUnaligned<uint>(x1->Scales + 8);
+                    var sLo = u0 & 0x3F3F3F3Fu;
+                    var mLo = u1 & 0x3F3F3F3Fu;
+                    var sHi = (u2 & 0x0F0F0F0Fu) | ((u0 & 0xC0C0C0C0u) >> 2);
+                    var mHi = ((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 & 0xC0C0C0C0u) >> 2);
+                    s1 = (ulong)sLo | ((ulong)sHi << 32);
+                    var mV = Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe((ulong)mLo | ((ulong)mHi << 32)).AsByte());
+                    acc1 = Fma.MultiplyAddNegated(Vector256.Create(yd * fp16[x1->Dmin]), Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(bsumsVec, Vector256.Create(Sse2.UnpackLow(mV, mV), Sse2.UnpackHigh(mV, mV)))), acc1);
+                }
+                {
+                    var u0 = Unsafe.ReadUnaligned<uint>(x2->Scales);
+                    var u1 = Unsafe.ReadUnaligned<uint>(x2->Scales + 4);
+                    var u2 = Unsafe.ReadUnaligned<uint>(x2->Scales + 8);
+                    var sLo = u0 & 0x3F3F3F3Fu;
+                    var mLo = u1 & 0x3F3F3F3Fu;
+                    var sHi = (u2 & 0x0F0F0F0Fu) | ((u0 & 0xC0C0C0C0u) >> 2);
+                    var mHi = ((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 & 0xC0C0C0C0u) >> 2);
+                    s2 = (ulong)sLo | ((ulong)sHi << 32);
+                    var mV = Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe((ulong)mLo | ((ulong)mHi << 32)).AsByte());
+                    acc2 = Fma.MultiplyAddNegated(Vector256.Create(yd * fp16[x2->Dmin]), Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(bsumsVec, Vector256.Create(Sse2.UnpackLow(mV, mV), Sse2.UnpackHigh(mV, mV)))), acc2);
+                }
+                {
+                    var u0 = Unsafe.ReadUnaligned<uint>(x3->Scales);
+                    var u1 = Unsafe.ReadUnaligned<uint>(x3->Scales + 4);
+                    var u2 = Unsafe.ReadUnaligned<uint>(x3->Scales + 8);
+                    var sLo = u0 & 0x3F3F3F3Fu;
+                    var mLo = u1 & 0x3F3F3F3Fu;
+                    var sHi = (u2 & 0x0F0F0F0Fu) | ((u0 & 0xC0C0C0C0u) >> 2);
+                    var mHi = ((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 & 0xC0C0C0C0u) >> 2);
+                    s3 = (ulong)sLo | ((ulong)sHi << 32);
+                    var mV = Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe((ulong)mLo | ((ulong)mHi << 32)).AsByte());
+                    acc3 = Fma.MultiplyAddNegated(Vector256.Create(yd * fp16[x3->Dmin]), Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(bsumsVec, Vector256.Create(Sse2.UnpackLow(mV, mV), Sse2.UnpackHigh(mV, mV)))), acc3);
+                }
+
+                var q4_0 = x0->Qs; var q4_1 = x1->Qs; var q4_2 = x2->Qs; var q4_3 = x3->Qs;
+                var sumi0 = Vector256<int>.Zero;
+                var sumi1 = Vector256<int>.Zero;
+                var sumi2 = Vector256<int>.Zero;
+                var sumi3 = Vector256<int>.Zero;
+
+                for (var j = 0; j < 4; j++, s0 >>= 16, s1 >>= 16, s2 >>= 16, s3 >>= 16)
+                {
+                    var qOff = j * 32;
+                    var yOff = j * 64;
+
+                    var yLo = Avx.LoadVector256(q8 + yOff);
+                    var yHi = Avx.LoadVector256(q8 + yOff + 32);
+
+                    var w = Avx.LoadVector256(q4_0 + qOff);
+                    sumi0 = Avx2.Add(sumi0, Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(w, mask0F), yLo), Vector256.Create((short)(s0 & 0xFF))),
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(Avx2.ShiftRightLogical(w.AsUInt16(), 4).AsByte(), mask0F), yHi), Vector256.Create((short)((s0 >> 8) & 0xFF)))));
+
+                    w = Avx.LoadVector256(q4_1 + qOff);
+                    sumi1 = Avx2.Add(sumi1, Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(w, mask0F), yLo), Vector256.Create((short)(s1 & 0xFF))),
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(Avx2.ShiftRightLogical(w.AsUInt16(), 4).AsByte(), mask0F), yHi), Vector256.Create((short)((s1 >> 8) & 0xFF)))));
+
+                    w = Avx.LoadVector256(q4_2 + qOff);
+                    sumi2 = Avx2.Add(sumi2, Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(w, mask0F), yLo), Vector256.Create((short)(s2 & 0xFF))),
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(Avx2.ShiftRightLogical(w.AsUInt16(), 4).AsByte(), mask0F), yHi), Vector256.Create((short)((s2 >> 8) & 0xFF)))));
+
+                    w = Avx.LoadVector256(q4_3 + qOff);
+                    sumi3 = Avx2.Add(sumi3, Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(w, mask0F), yLo), Vector256.Create((short)(s3 & 0xFF))),
+                        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.And(Avx2.ShiftRightLogical(w.AsUInt16(), 4).AsByte(), mask0F), yHi), Vector256.Create((short)((s3 >> 8) & 0xFF)))));
+                }
+
+                acc0 = Fma.MultiplyAdd(Vector256.Create(yd * fp16[x0->D]), Avx.ConvertToVector256Single(sumi0), acc0);
+                acc1 = Fma.MultiplyAdd(Vector256.Create(yd * fp16[x1->D]), Avx.ConvertToVector256Single(sumi1), acc1);
+                acc2 = Fma.MultiplyAdd(Vector256.Create(yd * fp16[x2->D]), Avx.ConvertToVector256Single(sumi2), acc2);
+                acc3 = Fma.MultiplyAdd(Vector256.Create(yd * fp16[x3->D]), Avx.ConvertToVector256Single(sumi3), acc3);
+            }
+
+            dst[0] = HorizontalSum256(acc0);
+            dst[1] = HorizontalSum256(acc1);
+            dst[2] = HorizontalSum256(acc2);
+            dst[3] = HorizontalSum256(acc3);
+            return;
+        }
+
+        dst[0] = VecDotQ4_K_Q8_K(x0, y, k);
+        dst[1] = VecDotQ4_K_Q8_K(x1, y, k);
+        dst[2] = VecDotQ4_K_Q8_K(x2, y, k);
+        dst[3] = VecDotQ4_K_Q8_K(x3, y, k);
+    }
+
     /// <summary>Branchless AVX2+FMA Q5_K × Q8_K dot product with direct vpmaddwd scaling (zero inner horizontal sums!).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static float VecDotQ5_K_Q8_K(BlockQ5_K* x, BlockQ8_K* y, int k)
@@ -1866,7 +2117,7 @@ public static unsafe class GgmlQuant
         return sumf;
     }
 
-    /// <summary>2-row ILP AVX2+FMA Q6_K × Q8_K MatVec micro-kernel (huge win on Qwen3 151,936-row Q6_K LM head!).</summary>
+    /// <summary>Zero-spill interleaved 2-row AVX2+FMA Q6_K × Q8_K MatVec micro-kernel: shares every Q8_K activation load across both rows with zero inner horizontal sums!</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void MatVec2RowsQ6_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst)
     {
@@ -1879,10 +2130,8 @@ public static unsafe class GgmlQuant
         {
             var mask0F = Vector256.Create((byte)0x0F);
             var mask03 = Vector256.Create((byte)0x03);
-            var sh01 = ShufPair01;
-            var sh23 = ShufPair23;
-            var sumf0 = 0f;
-            var sumf1 = 0f;
+            var acc0 = Vector256<float>.Zero;
+            var acc1 = Vector256<float>.Zero;
 
             for (var i = 0; i < nb; i++, x0++, x1++, y++)
             {
@@ -1890,115 +2139,73 @@ public static unsafe class GgmlQuant
                 var yd = y->D;
                 var bsums = Avx.LoadVector256(y->Bsums);
 
-                // Row 0: scalar float accumulator + integer bias -> ONLY 10 peak YMM regs, ZERO stack spills!
+                var d0 = Vector256.Create(yd * fp16[x0->D]);
+                var d1 = Vector256.Create(yd * fp16[x1->D]);
+
+                var sc0Ptr = x0->Scales;
+                var sc1Ptr = x1->Scales;
+                var sc16_0 = Avx2.ConvertToVector256Int16(Sse2.LoadVector128(sc0Ptr));
+                var sc16_1 = Avx2.ConvertToVector256Int16(Sse2.LoadVector128(sc1Ptr));
+                var bias0 = Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(sc16_0, bsums), 5);
+                var bias1 = Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(sc16_1, bsums), 5);
+                acc0 = Fma.MultiplyAddNegated(d0, Avx.ConvertToVector256Single(bias0), acc0);
+                acc1 = Fma.MultiplyAddNegated(d1, Avx.ConvertToVector256Single(bias1), acc1);
+
+                var sumi0 = Vector256<int>.Zero;
+                var sumi1 = Vector256<int>.Zero;
+                var ql0Base = x0->Ql; var qh0Base = x0->Qh;
+                var ql1Base = x1->Ql; var qh1Base = x1->Qh;
+
+                for (var n = 0; n < 2; n++)
                 {
-                    var sc16 = Avx2.ConvertToVector256Int16(Sse2.LoadVector128(x0->Scales));
-                    var ibias = HorizontalSum256Int32(Avx2.MultiplyAddAdjacent(sc16, bsums)) << 5;
-                    var ql = x0->Ql;
-                    var qh = x0->Qh;
-                    Vector256<int> sumi;
+                    var ql0 = ql0Base + n * 64; var qh0 = qh0Base + n * 32;
+                    var ql1 = ql1Base + n * 64; var qh1 = qh1Base + n * 32;
+                    var qOff = n * 128;
+                    var scHalf0 = Sse41.ConvertToVector128Int16(sc0Ptr + n * 8);
+                    var scDup0 = Vector256.Create(scHalf0, scHalf0).AsByte();
+                    var scHalf1 = Sse41.ConvertToVector128Int16(sc1Ptr + n * 8);
+                    var scDup1 = Vector256.Create(scHalf1, scHalf1).AsByte();
 
-                    // Half 0
+                    // Chunk 0 (elements 0..31): load y ONCE for both rows!
                     {
-                        var scLo = sc16.GetLower();
-                        var scDup03 = Vector256.Create(scLo, scLo).AsByte();
-                        var ql0 = Avx.LoadVector256(ql);
-                        var qhv = Avx.LoadVector256(qh);
-                        var u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(qhv, mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8)), Avx2.Shuffle(scDup03, sh01).AsInt16());
-
-                        var scHi4 = Sse2.ShiftRightLogical128BitLane(scLo.AsByte(), 8);
-                        var scDup47 = Vector256.Create(scHi4, scHi4);
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 4).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 64)), Avx2.Shuffle(scDup47, sh01).AsInt16()));
-
-                        ql0 = Avx.LoadVector256(ql + 32);
-                        u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 2).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 32)), Avx2.Shuffle(scDup03, sh23).AsInt16()));
-
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 6).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 96)), Avx2.Shuffle(scDup47, sh23).AsInt16()));
+                        var yv = Avx.LoadVector256(q8 + qOff);
+                        var u0 = Avx2.Or(Avx2.And(Avx.LoadVector256(ql0), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx.LoadVector256(qh0), mask03).AsUInt16(), 4).AsByte());
+                        sumi0 = Avx2.Add(sumi0, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u0, yv), Avx2.Shuffle(scDup0, ShufPair01).AsInt16()));
+                        var u1 = Avx2.Or(Avx2.And(Avx.LoadVector256(ql1), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx.LoadVector256(qh1), mask03).AsUInt16(), 4).AsByte());
+                        sumi1 = Avx2.Add(sumi1, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u1, yv), Avx2.Shuffle(scDup1, ShufPair01).AsInt16()));
                     }
-                    // Half 1
+                    // Chunk 2 (elements 64..95)
                     {
-                        var scHi = Avx2.ExtractVector128(sc16, 1);
-                        var scDup03 = Vector256.Create(scHi, scHi).AsByte();
-                        var ql0 = Avx.LoadVector256(ql + 64);
-                        var qhv = Avx.LoadVector256(qh + 32);
-                        var u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(qhv, mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 128)), Avx2.Shuffle(scDup03, sh01).AsInt16()));
-
-                        var scHi4 = Sse2.ShiftRightLogical128BitLane(scHi.AsByte(), 8);
-                        var scDup47 = Vector256.Create(scHi4, scHi4);
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 4).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 192)), Avx2.Shuffle(scDup47, sh01).AsInt16()));
-
-                        ql0 = Avx.LoadVector256(ql + 96);
-                        u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 2).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 160)), Avx2.Shuffle(scDup03, sh23).AsInt16()));
-
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 6).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 224)), Avx2.Shuffle(scDup47, sh23).AsInt16()));
+                        var yv = Avx.LoadVector256(q8 + qOff + 64);
+                        var u0 = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(ql0).AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(qh0).AsUInt16(), 4).AsByte(), mask03).AsUInt16(), 4).AsByte());
+                        sumi0 = Avx2.Add(sumi0, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u0, yv), Avx2.Shuffle(scDup0, ShufPair45).AsInt16()));
+                        var u1 = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(ql1).AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(qh1).AsUInt16(), 4).AsByte(), mask03).AsUInt16(), 4).AsByte());
+                        sumi1 = Avx2.Add(sumi1, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u1, yv), Avx2.Shuffle(scDup1, ShufPair45).AsInt16()));
                     }
-                    sumf0 = MathF.FusedMultiplyAdd(yd * fp16[x0->D], HorizontalSum256Int32(sumi) - ibias, sumf0);
+                    // Chunk 1 (elements 32..63)
+                    {
+                        var yv = Avx.LoadVector256(q8 + qOff + 32);
+                        var u0 = Avx2.Or(Avx2.And(Avx.LoadVector256(ql0 + 32), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(qh0).AsUInt16(), 2).AsByte(), mask03).AsUInt16(), 4).AsByte());
+                        sumi0 = Avx2.Add(sumi0, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u0, yv), Avx2.Shuffle(scDup0, ShufPair23).AsInt16()));
+                        var u1 = Avx2.Or(Avx2.And(Avx.LoadVector256(ql1 + 32), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(qh1).AsUInt16(), 2).AsByte(), mask03).AsUInt16(), 4).AsByte());
+                        sumi1 = Avx2.Add(sumi1, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u1, yv), Avx2.Shuffle(scDup1, ShufPair23).AsInt16()));
+                    }
+                    // Chunk 3 (elements 96..127)
+                    {
+                        var yv = Avx.LoadVector256(q8 + qOff + 96);
+                        var u0 = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(ql0 + 32).AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(qh0).AsUInt16(), 6).AsByte(), mask03).AsUInt16(), 4).AsByte());
+                        sumi0 = Avx2.Add(sumi0, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u0, yv), Avx2.Shuffle(scDup0, ShufPair67).AsInt16()));
+                        var u1 = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(ql1 + 32).AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(qh1).AsUInt16(), 6).AsByte(), mask03).AsUInt16(), 4).AsByte());
+                        sumi1 = Avx2.Add(sumi1, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u1, yv), Avx2.Shuffle(scDup1, ShufPair67).AsInt16()));
+                    }
                 }
 
-                // Row 1
-                {
-                    var sc16 = Avx2.ConvertToVector256Int16(Sse2.LoadVector128(x1->Scales));
-                    var ibias = HorizontalSum256Int32(Avx2.MultiplyAddAdjacent(sc16, bsums)) << 5;
-                    var ql = x1->Ql;
-                    var qh = x1->Qh;
-                    Vector256<int> sumi;
-
-                    // Half 0
-                    {
-                        var scLo = sc16.GetLower();
-                        var scDup03 = Vector256.Create(scLo, scLo).AsByte();
-                        var ql0 = Avx.LoadVector256(ql);
-                        var qhv = Avx.LoadVector256(qh);
-                        var u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(qhv, mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8)), Avx2.Shuffle(scDup03, sh01).AsInt16());
-
-                        var scHi4 = Sse2.ShiftRightLogical128BitLane(scLo.AsByte(), 8);
-                        var scDup47 = Vector256.Create(scHi4, scHi4);
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 4).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 64)), Avx2.Shuffle(scDup47, sh01).AsInt16()));
-
-                        ql0 = Avx.LoadVector256(ql + 32);
-                        u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 2).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 32)), Avx2.Shuffle(scDup03, sh23).AsInt16()));
-
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 6).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 96)), Avx2.Shuffle(scDup47, sh23).AsInt16()));
-                    }
-                    // Half 1
-                    {
-                        var scHi = Avx2.ExtractVector128(sc16, 1);
-                        var scDup03 = Vector256.Create(scHi, scHi).AsByte();
-                        var ql0 = Avx.LoadVector256(ql + 64);
-                        var qhv = Avx.LoadVector256(qh + 32);
-                        var u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(qhv, mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 128)), Avx2.Shuffle(scDup03, sh01).AsInt16()));
-
-                        var scHi4 = Sse2.ShiftRightLogical128BitLane(scHi.AsByte(), 8);
-                        var scDup47 = Vector256.Create(scHi4, scHi4);
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 4).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 192)), Avx2.Shuffle(scDup47, sh01).AsInt16()));
-
-                        ql0 = Avx.LoadVector256(ql + 96);
-                        u = Avx2.Or(Avx2.And(ql0, mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 2).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 160)), Avx2.Shuffle(scDup03, sh23).AsInt16()));
-
-                        u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(ql0.AsUInt16(), 4).AsByte(), mask0F), Avx2.ShiftLeftLogical(Avx2.And(Avx2.ShiftRightLogical(qhv.AsUInt16(), 6).AsByte(), mask03).AsUInt16(), 4).AsByte());
-                        sumi = Avx2.Add(sumi, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(q8 + 224)), Avx2.Shuffle(scDup47, sh23).AsInt16()));
-                    }
-                    sumf1 = MathF.FusedMultiplyAdd(yd * fp16[x1->D], HorizontalSum256Int32(sumi) - ibias, sumf1);
-                }
+                acc0 = Fma.MultiplyAdd(d0, Avx.ConvertToVector256Single(sumi0), acc0);
+                acc1 = Fma.MultiplyAdd(d1, Avx.ConvertToVector256Single(sumi1), acc1);
             }
 
-            dst[0] = sumf0;
-            dst[1] = sumf1;
+            dst[0] = HorizontalSum256(acc0);
+            dst[1] = HorizontalSum256(acc1);
             return;
         }
 
@@ -3315,6 +3522,91 @@ public static unsafe class GgmlQuant
         var v8 = Vector128.Create(8f);
         Sse.Store(dst, Fma.MultiplyAddNegated(v8, bias03, acc03));
         Sse.Store(dst + 4, Fma.MultiplyAddNegated(v8, bias47, acc47));
+    }
+
+    /// <summary>Zero-split 64B-aligned 1x8 Q5_K × PanelQ8K_8 prefill GEMM.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void MatMul1x8Q5_K_Packed(BlockQ5_K* x, PanelQ8K_8* p, int k, float* dst)
+    {
+        var nb = k / 256;
+        var fp16 = Fp16Ptr;
+        var mask0F = Vector256.Create((byte)0x0F);
+        var sixteen = Vector256.Create((byte)16);
+        var acc03 = Vector128<float>.Zero;
+        var acc47 = Vector128<float>.Zero;
+
+        for (var i = 0; i < nb; i++, x++, p++)
+        {
+            var ut0 = Unsafe.ReadUnaligned<uint>(x->Scales);
+            var ut1 = Unsafe.ReadUnaligned<uint>(x->Scales + 4);
+            var ut2 = Unsafe.ReadUnaligned<uint>(x->Scales + 8);
+            var sLo4 = ut0 & 0x3F3F3F3Fu;
+            var mLo4 = ut1 & 0x3F3F3F3Fu;
+            var sHi4 = (ut2 & 0x0F0F0F0Fu) | ((ut0 & 0xC0C0C0C0u) >> 2);
+            var mHi4 = ((ut2 >> 4) & 0x0F0F0F0Fu) | ((ut1 & 0xC0C0C0C0u) >> 2);
+
+            var mVec8 = Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe((ulong)mLo4 | ((ulong)mHi4 << 32)).AsByte());
+            var mDup16 = Vector256.Create(Sse2.UnpackLow(mVec8, mVec8), Sse2.UnpackHigh(mVec8, mVec8));
+            var dminW = Vector128.Create(fp16[x->Dmin]);
+            var bs = p->Bsums;
+            var min03 = Reduce4x256Int32(
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs), mDup16),
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 16), mDup16),
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 32), mDup16),
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 48), mDup16));
+            acc03 = Fma.MultiplyAddNegated(Sse.Multiply(dminW, Sse.LoadVector128(p->D)), Sse2.ConvertToVector128Single(min03), acc03);
+            var min47 = Reduce4x256Int32(
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 64), mDup16),
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 80), mDup16),
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 96), mDup16),
+                Avx2.MultiplyAddAdjacent(Avx.LoadVector256(bs + 112), mDup16));
+            acc47 = Fma.MultiplyAddNegated(Sse.Multiply(dminW, Sse.LoadVector128(p->D + 4)), Sse2.ConvertToVector128Single(min47), acc47);
+
+            var ql = x->Qs;
+            var qhVec = Avx.LoadVector256(x->Qh);
+            var pq = p->Qs;
+            var s0 = Vector256<int>.Zero; var s1 = Vector256<int>.Zero; var s2 = Vector256<int>.Zero; var s3 = Vector256<int>.Zero;
+            var s4 = Vector256<int>.Zero; var s5 = Vector256<int>.Zero; var s6 = Vector256<int>.Zero; var s7 = Vector256<int>.Zero;
+
+            byte u1 = 1, u2 = 2;
+            for (var j = 0; j < 4; j++, u1 <<= 2, u2 <<= 2)
+            {
+                var scPair = j < 2 ? (sLo4 >> (j * 16)) : (sHi4 >> ((j - 2) * 16));
+                var qb = Avx.LoadVector256(ql + j * 32);
+                var pqj = pq + j * 512;
+
+                var v1 = Vector256.Create(u1);
+                var u = Avx2.Or(Avx2.And(qb, mask0F), Avx2.And(Avx2.CompareEqual(Avx2.And(qhVec, v1), v1), sixteen));
+                var sc = Vector256.Create((short)(scPair & 0xFF));
+                s0 = Avx2.Add(s0, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj)), sc));
+                s1 = Avx2.Add(s1, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 32)), sc));
+                s2 = Avx2.Add(s2, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 64)), sc));
+                s3 = Avx2.Add(s3, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 96)), sc));
+                s4 = Avx2.Add(s4, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 128)), sc));
+                s5 = Avx2.Add(s5, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 160)), sc));
+                s6 = Avx2.Add(s6, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 192)), sc));
+                s7 = Avx2.Add(s7, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 224)), sc));
+
+                var v2 = Vector256.Create(u2);
+                u = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(qb.AsUInt16(), 4).AsByte(), mask0F), Avx2.And(Avx2.CompareEqual(Avx2.And(qhVec, v2), v2), sixteen));
+                sc = Vector256.Create((short)((scPair >> 8) & 0xFF));
+                s0 = Avx2.Add(s0, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 256)), sc));
+                s1 = Avx2.Add(s1, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 288)), sc));
+                s2 = Avx2.Add(s2, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 320)), sc));
+                s3 = Avx2.Add(s3, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 352)), sc));
+                s4 = Avx2.Add(s4, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 384)), sc));
+                s5 = Avx2.Add(s5, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 416)), sc));
+                s6 = Avx2.Add(s6, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 448)), sc));
+                s7 = Avx2.Add(s7, Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(u, Avx.LoadVector256(pqj + 480)), sc));
+            }
+
+            var dW = Vector128.Create(fp16[x->D]);
+            acc03 = Fma.MultiplyAdd(Sse.Multiply(dW, Sse.LoadVector128(p->D)), Sse2.ConvertToVector128Single(Reduce4x256Int32(s0, s1, s2, s3)), acc03);
+            acc47 = Fma.MultiplyAdd(Sse.Multiply(dW, Sse.LoadVector128(p->D + 4)), Sse2.ConvertToVector128Single(Reduce4x256Int32(s4, s5, s6, s7)), acc47);
+        }
+
+        Sse.Store(dst, acc03);
+        Sse.Store(dst + 4, acc47);
     }
 
     private static float VecDotGenericF32(GgmlType type, byte* wRow, float* xF32, int k)

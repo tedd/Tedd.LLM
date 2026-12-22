@@ -48,6 +48,8 @@ public static unsafe class CpuTensorOps
                 case GgmlType.Q4_K when q8k != null:
                 {
                     var r = r0;
+                    for (; r <= r1 - 4; r += 4)
+                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r);
                     for (; r <= r1 - 2; r += 2)
                         GgmlQuant.MatVec2RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r);
                     for (; r < r1; r++)
@@ -183,7 +185,7 @@ public static unsafe class CpuTensorOps
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool SupportsPackedPanel(GgmlType type) =>
-        Avx2.IsSupported && Fma.IsSupported && type is GgmlType.Q4_K or GgmlType.Q6_K or GgmlType.Q5_0 or GgmlType.Q8_0 or GgmlType.Q4_0;
+        Avx2.IsSupported && Fma.IsSupported && type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K or GgmlType.Q5_0 or GgmlType.Q8_0 or GgmlType.Q4_0;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ComputeMatMulRows(
@@ -246,6 +248,42 @@ public static unsafe class CpuTensorOps
                             for (var r = rb; r < rbEnd; r++)
                                 outBase[r] = GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wPtr + r * rowBytes), qt, k) + (bias != null ? bias[r] : 0f);
                         }
+                    }
+                }
+                return;
+
+            case GgmlType.Q5_K when p8kAll != null:
+                for (var rb = r0; rb < r1; rb += RowBlock)
+                {
+                    var rbEnd = Math.Min(r1, rb + RowBlock);
+                    for (var tile = 0; tile < numTiles; tile++)
+                    {
+                        var panel = p8kAll + (long)tile * blocksPerTokK;
+                        var outBase = outputBatch + (long)(tile << 3) * m;
+                        var r = rb;
+                        for (; r <= rbEnd - 4; r += 4)
+                        {
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wPtr + r * rowBytes), panel, k, buf);
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wPtr + (r + 1) * rowBytes), panel, k, buf + 8);
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wPtr + (r + 2) * rowBytes), panel, k, buf + 16);
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wPtr + (r + 3) * rowBytes), panel, k, buf + 24);
+                            Store4x8Transposed(buf, outBase, m, r, bias);
+                        }
+                        for (; r < rbEnd; r++)
+                        {
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wPtr + r * rowBytes), panel, k, buf);
+                            var b = bias != null ? bias[r] : 0f;
+                            var o = outBase + r;
+                            o[0] = buf[0] + b; o[m] = buf[1] + b; o[2L * m] = buf[2] + b; o[3L * m] = buf[3] + b;
+                            o[4L * m] = buf[4] + b; o[5L * m] = buf[5] + b; o[6L * m] = buf[6] + b; o[7L * m] = buf[7] + b;
+                        }
+                    }
+                    for (var t = tailStart; t < tokenCount && q8kAll != null; t++)
+                    {
+                        var qt = q8kAll + (long)(t - tailStart) * blocksPerTokK;
+                        var outBase = outputBatch + (long)t * m;
+                        for (var r = rb; r < rbEnd; r++)
+                            outBase[r] = GgmlQuant.VecDotQ5_K_Q8_K((BlockQ5_K*)(wPtr + r * rowBytes), qt, k) + (bias != null ? bias[r] : 0f);
                     }
                 }
                 return;
@@ -1194,6 +1232,15 @@ public static unsafe class CpuTensorOps
                     case GgmlType.Q4_K when s.Q8K != null:
                     {
                         var r = r0;
+                        for (; r <= r1 - 4; r += 4)
+                        {
+                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf);
+                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf);
+                            outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
+                            outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
+                            outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
+                            outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
+                        }
                         for (; r <= r1 - 2; r += 2)
                         {
                             GgmlQuant.MatVec2RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf);
@@ -1384,6 +1431,43 @@ public static unsafe class CpuTensorOps
                             var outBase = outB + (long)t * m;
                             for (var r = r0; r < r1; r++)
                                 outBase[r] = ApplyAct(GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wGate + r * rbGate), qt, k), GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wUp + r * rbUp), qt, k), isGelu);
+                        }
+                    }
+                    return;
+
+                case GgmlType.Q5_K when s.P8K != null:
+                    for (var tile = 0; tile < numTiles; tile++)
+                    {
+                        var panel = s.P8K + (long)tile * s.BlocksPerTokK;
+                        var outBase = outB + (long)(tile << 3) * m;
+                        var r = r0;
+                        for (; r <= r1 - 4; r += 4)
+                        {
+                            for (var j = 0; j < 4; j++)
+                            {
+                                GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wGate + (r + j) * rbGate), panel, k, gTmp);
+                                GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wUp + (r + j) * rbUp), panel, k, uTmp);
+                                ApplyAct8(gTmp, uTmp, actBuf + j * 8, isGelu);
+                            }
+                            Store4x8Transposed(actBuf, outBase, m, r, null);
+                        }
+                        for (; r < r1; r++)
+                        {
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wGate + r * rbGate), panel, k, gTmp);
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)(wUp + r * rbUp), panel, k, uTmp);
+                            ApplyAct8(gTmp, uTmp, actBuf, isGelu);
+                            var o = outBase + r;
+                            for (var j = 0; j < 8; j++) o[(long)j * m] = actBuf[j];
+                        }
+                    }
+                    if (tailStart < nTok && s.Q8K != null)
+                    {
+                        for (var t = tailStart; t < nTok; t++)
+                        {
+                            var qt = s.Q8K + (long)(t - tailStart) * s.BlocksPerTokK;
+                            var outBase = outB + (long)t * m;
+                            for (var r = r0; r < r1; r++)
+                                outBase[r] = ApplyAct(GgmlQuant.VecDotQ5_K_Q8_K((BlockQ5_K*)(wGate + r * rbGate), qt, k), GgmlQuant.VecDotQ5_K_Q8_K((BlockQ5_K*)(wUp + r * rbUp), qt, k), isGelu);
                         }
                     }
                     return;
@@ -1678,7 +1762,20 @@ public static unsafe class CpuTensorOps
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void SwiGlu(float* gate, float* up, float* dst, int n)
     {
-        for (var i = 0; i < n; i++)
+        var i = 0;
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+        {
+            var vOne = Vector256.Create(1f);
+            var vNegZero = Vector256.Create(-0.0f);
+            for (; i <= n - 8; i += 8)
+            {
+                var g = Avx.LoadVector256(gate + i);
+                var u = Avx.LoadVector256(up + i);
+                var silu = Avx.Divide(g, Avx.Add(vOne, GgmlQuant.FastExp256(Avx.Xor(g, vNegZero))));
+                Avx.Store(dst + i, Avx.Multiply(silu, u));
+            }
+        }
+        for (; i < n; i++)
         {
             var g = gate[i];
             dst[i] = (g / (1f + MathF.Exp(-g))) * up[i];
@@ -1714,11 +1811,42 @@ public static unsafe class CpuTensorOps
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void SiluInPlace(float* data, int n)
     {
-        for (var i = 0; i < n; i++)
+        var i = 0;
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+        {
+            var vOne = Vector256.Create(1f);
+            var vNegZero = Vector256.Create(-0.0f);
+            for (; i <= n - 8; i += 8)
+            {
+                var x = Avx.LoadVector256(data + i);
+                Avx.Store(data + i, Avx.Divide(x, Avx.Add(vOne, GgmlQuant.FastExp256(Avx.Xor(x, vNegZero)))));
+            }
+        }
+        for (; i < n; i++)
         {
             var x = data[i];
             data[i] = x / (1f + MathF.Exp(-x));
         }
+    }
+
+    /// <summary>AVX2+FMA sigmoid output gating: dst[i] *= sigmoid(gate[i]).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void SigmoidMulInPlace(float* dst, float* gate, int n)
+    {
+        var i = 0;
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+        {
+            var vOne = Vector256.Create(1f);
+            var vNegZero = Vector256.Create(-0.0f);
+            for (; i <= n - 8; i += 8)
+            {
+                var g = Avx.LoadVector256(gate + i);
+                var sig = Avx.Divide(vOne, Avx.Add(vOne, GgmlQuant.FastExp256(Avx.Xor(g, vNegZero))));
+                Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(dst + i), sig));
+            }
+        }
+        for (; i < n; i++)
+            dst[i] *= 1f / (1f + MathF.Exp(-gate[i]));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1728,21 +1856,52 @@ public static unsafe class CpuTensorOps
     public static float Softplus(float x) => x > 20f ? x : MathF.Log(1f + MathF.Exp(x));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ApplyRoPEWithTables(float* data, int nHeads, int headDim, int half, RopeMode mode, float* cosBuf, float* sinBuf)
+    internal static void ApplyRoPEWithTables(float* data, int nHeads, int headDim, int half, RopeMode mode, float* cosBuf, float* sinBuf)
     {
         if (mode == RopeMode.Normal)
         {
-            for (var h = 0; h < nHeads; h++)
+            if (Avx.IsSupported && Fma.IsSupported && half >= 4)
             {
-                var p = data + h * headDim;
-                for (var i = 0; i < half; i++)
+                for (var h = 0; h < nHeads; h++)
                 {
-                    var x0 = p[2 * i];
-                    var x1 = p[2 * i + 1];
-                    var c = cosBuf[i];
-                    var s = sinBuf[i];
-                    p[2 * i] = x0 * c - x1 * s;
-                    p[2 * i + 1] = x0 * s + x1 * c;
+                    var p = data + h * headDim;
+                    var i = 0;
+                    for (; i <= half - 4; i += 4)
+                    {
+                        var x = Avx.LoadVector256(p + 2 * i);
+                        var xSwap = Avx.Permute(x, 0xB1);
+                        var c4 = Sse.LoadVector128(cosBuf + i);
+                        var s4 = Sse.LoadVector128(sinBuf + i);
+                        var cDup = Vector256.Create(Sse.UnpackLow(c4, c4), Sse.UnpackHigh(c4, c4));
+                        var sDup = Vector256.Create(Sse.UnpackLow(s4, s4), Sse.UnpackHigh(s4, s4));
+                        // Even lanes: x0*c - y0*s; Odd lanes: y0*c + x0*s
+                        Avx.Store(p + 2 * i, Fma.MultiplyAddSubtract(x, cDup, Avx.Multiply(xSwap, sDup)));
+                    }
+                    for (; i < half; i++)
+                    {
+                        var x0 = p[2 * i];
+                        var x1 = p[2 * i + 1];
+                        var c = cosBuf[i];
+                        var s = sinBuf[i];
+                        p[2 * i] = x0 * c - x1 * s;
+                        p[2 * i + 1] = x0 * s + x1 * c;
+                    }
+                }
+            }
+            else
+            {
+                for (var h = 0; h < nHeads; h++)
+                {
+                    var p = data + h * headDim;
+                    for (var i = 0; i < half; i++)
+                    {
+                        var x0 = p[2 * i];
+                        var x1 = p[2 * i + 1];
+                        var c = cosBuf[i];
+                        var s = sinBuf[i];
+                        p[2 * i] = x0 * c - x1 * s;
+                        p[2 * i + 1] = x0 * s + x1 * c;
+                    }
                 }
             }
         }
@@ -1879,7 +2038,7 @@ public static unsafe class CpuTensorOps
 
     private struct QkNormRopeKvTask
     {
-        public float* Q, K, V, KCache, VCache, QNormW, KNormW, FreqFactors;
+        public float* Q, K, V, KCache, VCache, QNormW, KNormW, FreqFactors, CachedCos, CachedSin;
         public int NTok, StartPos, NHeads, NKvHeads, HeadDim, RotDim;
         public float Eps, FreqBase, ThetaScale;
         public RopeMode Mode;
@@ -1890,15 +2049,19 @@ public static unsafe class CpuTensorOps
     private static void ComputeQkNormRopeKvRange(ref QkNormRopeKvTask s, int t0, int t1)
     {
         var half = s.RotDim / 2;
-        float* invFreqs = stackalloc float[half];
-        float* cosBuf = stackalloc float[half];
-        float* sinBuf = stackalloc float[half];
-        var inv = 1.0f;
-        var ff = s.FreqFactors;
-        for (var i = 0; i < half; i++)
+        var hasCached = s.CachedCos != null && s.CachedSin != null;
+        float* invFreqs = stackalloc float[hasCached ? 1 : half];
+        float* cosBuf = stackalloc float[hasCached ? 1 : half];
+        float* sinBuf = stackalloc float[hasCached ? 1 : half];
+        if (!hasCached)
         {
-            invFreqs[i] = ff != null ? inv / ff[i] : inv;
-            inv *= s.ThetaScale;
+            var inv = 1.0f;
+            var ff = s.FreqFactors;
+            for (var i = 0; i < half; i++)
+            {
+                invFreqs[i] = ff != null ? inv / ff[i] : inv;
+                inv *= s.ThetaScale;
+            }
         }
 
         var headDim = s.HeadDim;
@@ -1910,15 +2073,28 @@ public static unsafe class CpuTensorOps
 
         for (var t = t0; t < t1; t++)
         {
-            var theta = (float)(s.StartPos + t);
-            for (var i = 0; i < half; i++)
-                (sinBuf[i], cosBuf[i]) = MathF.SinCos(theta * invFreqs[i]);
+            var pos = s.StartPos + t;
+            float* cPtr, sPtr;
+            if (hasCached)
+            {
+                var off = (long)pos * half;
+                cPtr = s.CachedCos + off;
+                sPtr = s.CachedSin + off;
+            }
+            else
+            {
+                var theta = (float)pos;
+                for (var i = 0; i < half; i++)
+                    (sinBuf[i], cosBuf[i]) = MathF.SinCos(theta * invFreqs[i]);
+                cPtr = cosBuf;
+                sPtr = sinBuf;
+            }
 
             var qT = s.Q + (long)t * qDim;
             if (s.QNormW != null)
                 for (var h = 0; h < nHeads; h++)
                     RmsNorm(qT + h * headDim, s.QNormW, qT + h * headDim, headDim, s.Eps);
-            ApplyRoPEWithTables(qT, nHeads, headDim, half, s.Mode, cosBuf, sinBuf);
+            ApplyRoPEWithTables(qT, nHeads, headDim, half, s.Mode, cPtr, sPtr);
 
             var kT = s.K + (long)t * kvDim;
             var vT = s.V + (long)t * kvDim;
@@ -1928,9 +2104,9 @@ public static unsafe class CpuTensorOps
             if (s.NormalizeV)
                 for (var h = 0; h < nKvHeads; h++)
                     RmsNorm(vT + h * headDim, null, vT + h * headDim, headDim, s.Eps);
-            ApplyRoPEWithTables(kT, nKvHeads, headDim, half, s.Mode, cosBuf, sinBuf);
+            ApplyRoPEWithTables(kT, nKvHeads, headDim, half, s.Mode, cPtr, sPtr);
 
-            var dstOff = (long)(s.StartPos + t) * kvDim;
+            var dstOff = (long)pos * kvDim;
             Buffer.MemoryCopy(kT, s.KCache + dstOff, kvBytes, kvBytes);
             Buffer.MemoryCopy(vT, s.VCache + dstOff, kvBytes, kvBytes);
         }
@@ -1952,15 +2128,18 @@ public static unsafe class CpuTensorOps
         float* q, float* k, float* v, float* kCache, float* vCache,
         float* qNormW, float* kNormW, bool normalizeV,
         int nTok, int startPos, int nHeads, int nKvHeads, int headDim, int rotDim,
-        float eps, float freqBase, RopeMode mode, float* freqFactors, int threads)
+        float eps, float freqBase, RopeMode mode, float* freqFactors, int threads,
+        float* cachedCos = null, float* cachedSin = null)
     {
         var task = new QkNormRopeKvTask
         {
             Q = q, K = k, V = v, KCache = kCache, VCache = vCache,
             QNormW = qNormW, KNormW = kNormW, FreqFactors = freqFactors,
+            CachedCos = cachedCos, CachedSin = cachedSin,
             NTok = nTok, StartPos = startPos, NHeads = nHeads, NKvHeads = nKvHeads,
             HeadDim = headDim, RotDim = rotDim, Eps = eps, FreqBase = freqBase,
-            ThetaScale = MathF.Pow(freqBase, -2f / rotDim), Mode = mode, NormalizeV = normalizeV
+            ThetaScale = cachedCos == null ? MathF.Pow(freqBase, -2f / rotDim) : 0f,
+            Mode = mode, NormalizeV = normalizeV
         };
         if (nTok < 8 || threads <= 1)
             ComputeQkNormRopeKvRange(ref task, 0, nTok);
@@ -2233,6 +2412,64 @@ public static unsafe class CpuTensorOps
             KvLen = kvLen, SwaWindow = swaWindow, Scale = scale, NextIdx = 0
         };
         CpuWorkerPool.Shared.Run(Math.Min(Math.Max(1, threads), nTok * nHeads), &GqaPrefillWorker, &task);
+    }
+
+    private struct GqaMultiSeqTask
+    {
+        public float* QBatch, AttnOutBatch;
+        public float** KCaches, VCaches;
+        public int* Positions;
+        public int BCount, NHeads, HeadsPerKv, HeadDim, KvStride, SwaWindow;
+        public float Scale;
+    }
+
+    private static void GqaMultiSeqWorker(int tid, int nThreads, void* state)
+    {
+        ref var s = ref *(GqaMultiSeqTask*)state;
+        var total = s.BCount * s.NHeads;
+        var qDim = s.NHeads * s.HeadDim;
+        for (var idx = tid; idx < total; idx += nThreads)
+        {
+            var b = idx / s.NHeads;
+            var h = idx - b * s.NHeads;
+            var pos = s.Positions[b];
+            var sp = s.SwaWindow > 0 ? Math.Max(0, pos - s.SwaWindow + 1) : 0;
+            var sub = new GqaTask
+            {
+                Q = s.QBatch + (long)b * qDim,
+                KCache = s.KCaches[b],
+                VCache = s.VCaches[b],
+                AttnOut = s.AttnOutBatch + (long)b * qDim,
+                NHeads = s.NHeads,
+                HeadsPerKv = s.HeadsPerKv,
+                HeadDim = s.HeadDim,
+                KvStride = s.KvStride,
+                StartPos = sp,
+                EndPos = pos + 1,
+                Scale = s.Scale
+            };
+            ComputeGqaHead(ref sub, h);
+        }
+    }
+
+    /// <summary>Single-barrier parallel GQA causal attention across B independent sequences in lockstep batch decode.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void GqaAttentionMultiSeq(
+        float* qBatch, float** kCaches, float** vCaches, int* positions, float* attnOutBatch,
+        int bCount, int nHeads, int nKvHeads, int headDim, int swaWindow, float scale, int threads)
+    {
+        var task = new GqaMultiSeqTask
+        {
+            QBatch = qBatch, AttnOutBatch = attnOutBatch,
+            KCaches = kCaches, VCaches = vCaches, Positions = positions,
+            BCount = bCount, NHeads = nHeads, HeadsPerKv = nHeads / nKvHeads,
+            HeadDim = headDim, KvStride = nKvHeads * headDim, SwaWindow = swaWindow, Scale = scale
+        };
+        var total = bCount * nHeads;
+        if (threads <= 1 || total <= 2)
+            GqaMultiSeqWorker(0, 1, &task);
+        else
+            CpuWorkerPool.Shared.Run(Math.Min(threads, total), &GqaMultiSeqWorker, &task);
     }
 
     private struct SoftcapTask

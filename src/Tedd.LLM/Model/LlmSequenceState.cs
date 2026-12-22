@@ -1,48 +1,71 @@
 // Purpose: manage per-sequence KV cache and recurrent state (ShortConv / Gated DeltaNet) with fork, rewind, and RAM snapshot serialization.
 // Responsibilities: allocate bounded lazy KV capacity per own-KV layer, support O(1) prefix rewind, fast deep fork from shared prefix, and compact binary RAM snapshots.
 // Design intent: gives prefix-caching callers exact prefix reuse, hot-slot pooling, and RAM checkpointing without any native llama.cpp context allocation limits.
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace Tedd.LLM.Model;
 
 /// <summary>Per-layer key/value ring or linear cache owned by one <see cref="LlmSequenceState"/>.</summary>
-public sealed class LlmLayerKvCache
+public sealed class LlmLayerKvCache : IDisposable
 {
+    // Dedicated pool with 256 arrays/bucket handles up to 128-layer models (K+V) without LOH churn or Gen2 GC stalls.
+    private static readonly ArrayPool<float> KvPool = ArrayPool<float>.Create(16 * 1024 * 1024, 256);
+
     public readonly int KvDim;
     public readonly int MaxTokens;
     public float[] K { get; private set; }
     public float[] V { get; private set; }
     public int CapacityTokens { get; private set; }
+    private bool _pooled;
 
-    public LlmLayerKvCache(int kvDim, int maxTokens, int initialCapacity = 256)
+    public LlmLayerKvCache(int kvDim, int maxTokens, int initialCapacity = 256, bool skipZeroInit = false)
     {
         KvDim = kvDim;
         MaxTokens = maxTokens;
+        if (initialCapacity <= 0)
+        {
+            CapacityTokens = 0;
+            K = [];
+            V = [];
+            return;
+        }
         CapacityTokens = Math.Min(maxTokens, Math.Max(64, initialCapacity));
-        K = new float[CapacityTokens * kvDim];
-        V = new float[CapacityTokens * kvDim];
+        var len = CapacityTokens * kvDim;
+        K = KvPool.Rent(len);
+        V = KvPool.Rent(len);
+        _pooled = true;
     }
 
     public void EnsureCapacity(int requiredTokens)
     {
         if (requiredTokens <= CapacityTokens) return;
-        var next = CapacityTokens;
+        var next = CapacityTokens > 0 ? CapacityTokens : Math.Min(MaxTokens, 64);
         while (next < requiredTokens) next = Math.Min(MaxTokens, next * 2);
         if (next < requiredTokens)
             throw new InvalidOperationException($"KV cache exceeded configured context limit ({MaxTokens} tokens).");
-        var newK = new float[next * KvDim];
-        var newV = new float[next * KvDim];
-        Array.Copy(K, newK, CapacityTokens * KvDim);
-        Array.Copy(V, newV, CapacityTokens * KvDim);
+        var newK = KvPool.Rent(next * KvDim);
+        var newV = KvPool.Rent(next * KvDim);
+        if (CapacityTokens > 0)
+        {
+            Array.Copy(K, newK, CapacityTokens * KvDim);
+            Array.Copy(V, newV, CapacityTokens * KvDim);
+        }
+        if (_pooled)
+        {
+            KvPool.Return(K);
+            KvPool.Return(V);
+        }
         K = newK;
         V = newV;
         CapacityTokens = next;
+        _pooled = true;
     }
 
     public LlmLayerKvCache Clone(int activeTokens)
     {
-        var copy = new LlmLayerKvCache(KvDim, MaxTokens, Math.Max(64, activeTokens));
+        var copy = new LlmLayerKvCache(KvDim, MaxTokens, Math.Max(64, activeTokens), skipZeroInit: true);
         var floats = activeTokens * KvDim;
         if (floats > 0)
         {
@@ -50,6 +73,21 @@ public sealed class LlmLayerKvCache
             Array.Copy(V, copy.V, floats);
         }
         return copy;
+    }
+
+    public void Dispose()
+    {
+        if (_pooled)
+        {
+            _pooled = false;
+            var k = K;
+            var v = V;
+            K = [];
+            V = [];
+            CapacityTokens = 0;
+            if (k.Length > 0) KvPool.Return(k);
+            if (v.Length > 0) KvPool.Return(v);
+        }
     }
 }
 
@@ -73,6 +111,11 @@ public sealed class LlmSequenceState : IDisposable
     private bool _disposed;
 
     public LlmSequenceState(LlmHyperParams hparams, int maxContextTokens, int initialCapacity = 256)
+        : this(hparams, maxContextTokens, initialCapacity, skipKvZeroInit: false)
+    {
+    }
+
+    private LlmSequenceState(LlmHyperParams hparams, int maxContextTokens, int initialCapacity, bool skipKvZeroInit)
     {
         Params = hparams;
         MaxContextTokens = maxContextTokens;
@@ -85,7 +128,7 @@ public sealed class LlmSequenceState : IDisposable
             if (hparams.HasOwnKv(il))
             {
                 var kvDim = hparams.HeadCountKv(il) * hparams.HeadDim(il);
-                KvLayers[il] = new LlmLayerKvCache(kvDim, maxContextTokens, initialCapacity);
+                KvLayers[il] = new LlmLayerKvCache(kvDim, maxContextTokens, initialCapacity, skipZeroInit: skipKvZeroInit);
             }
             else if (hparams.IsRecurrentLayer[il])
             {
@@ -155,44 +198,122 @@ public sealed class LlmSequenceState : IDisposable
         return new LlmSequenceState(Params, MaxContextTokens, TokenCount, kv, conv, ssm);
     }
 
+    private unsafe struct CheckpointTask
+    {
+        public byte* Buffer;
+        public float** KPtrs;
+        public float** VPtrs;
+        public int* DataOffsets;
+        public int* Floats;
+        public int Count;
+        public bool Serialize;
+    }
+
+    private static unsafe void CheckpointWorker(int tid, int nThreads, void* state)
+    {
+        ref var s = ref *(CheckpointTask*)state;
+        for (var i = tid; i < s.Count; i += nThreads)
+        {
+            var floats = s.Floats[i];
+            var pDst = s.Buffer + s.DataOffsets[i];
+            if (s.Serialize)
+            {
+                Kernels.GgmlQuant.Fp32ToFp16Bulk(s.KPtrs[i], (ushort*)pDst, floats);
+                Kernels.GgmlQuant.Fp32ToFp16Bulk(s.VPtrs[i], (ushort*)(pDst + floats * 2), floats);
+            }
+            else
+            {
+                Kernels.GgmlQuant.Fp16ToFp32Bulk((ushort*)pDst, s.KPtrs[i], floats);
+                Kernels.GgmlQuant.Fp16ToFp32Bulk((ushort*)(pDst + floats * 2), s.VPtrs[i], floats);
+            }
+        }
+    }
+
+    private static unsafe void RunCheckpointPinned(
+        LlmLayerKvCache[] kvLayers, int* layerIndices, int* dataOffsets, int* floatsArr,
+        int baseIdx, int localIdx, int count,
+        float** kPtrs, float** vPtrs, byte* bufPtr, bool serialize)
+    {
+        if (localIdx == count)
+        {
+            var task = new CheckpointTask
+            {
+                Buffer = bufPtr, KPtrs = kPtrs, VPtrs = vPtrs,
+                DataOffsets = dataOffsets + baseIdx, Floats = floatsArr + baseIdx,
+                Count = count, Serialize = serialize
+            };
+            var threads = Math.Min(count, Math.Max(1, Environment.ProcessorCount / 2));
+            if (threads <= 1)
+                CheckpointWorker(0, 1, &task);
+            else
+                Kernels.CpuWorkerPool.Shared.Run(threads, &CheckpointWorker, &task);
+            return;
+        }
+        var layer = kvLayers[layerIndices[baseIdx + localIdx]];
+        fixed (float* pk = layer.K)
+        fixed (float* pv = layer.V)
+        {
+            kPtrs[localIdx] = pk;
+            vPtrs[localIdx] = pv;
+            RunCheckpointPinned(kvLayers, layerIndices, dataOffsets, floatsArr, baseIdx, localIdx + 1, count, kPtrs, vPtrs, bufPtr, serialize);
+        }
+    }
+
     /// <summary>Serialize the active prefix up to <paramref name="prefixTokens"/> into a compact FP16 byte snapshot for RAM caching.</summary>
-    public byte[] SerializeCheckpoint(int prefixTokens)
+    public unsafe byte[] SerializeCheckpoint(int prefixTokens)
     {
         if (prefixTokens < 0 || prefixTokens > TokenCount)
             throw new ArgumentOutOfRangeException(nameof(prefixTokens));
 
-        // Header: magic (4) + prefixTokens (4) + layerCount (4)
+        var nLayers = KvLayers.Length;
+        Span<int> activeIndices = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
+        Span<int> dataOffsets = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
+        Span<int> floatsArr = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
+        var activeCount = 0;
         var totalBytes = 12L;
-        for (var il = 0; il < KvLayers.Length; il++)
+        for (var il = 0; il < nLayers; il++)
         {
             if (KvLayers[il] != null)
-                totalBytes += 4 + (long)prefixTokens * KvLayers[il].KvDim * 2 * sizeof(ushort);
+            {
+                var floats = prefixTokens * KvLayers[il].KvDim;
+                activeIndices[activeCount] = il;
+                dataOffsets[activeCount] = checked((int)(totalBytes + 4));
+                floatsArr[activeCount] = floats;
+                activeCount++;
+                totalBytes += 4 + (long)floats * 2 * sizeof(ushort);
+            }
         }
 
-        var buffer = new byte[checked((int)totalBytes)];
+        // Uninitialized allocation avoids OS/GC zero-fill on LOH buffer immediately overwritten in full (MEM-04).
+        var buffer = GC.AllocateUninitializedArray<byte>(checked((int)totalBytes));
         var span = buffer.AsSpan();
         BinaryPrimitives.WriteUInt32LittleEndian(span[0..4], 0x4B564353u); // "SCVK"
         BinaryPrimitives.WriteInt32LittleEndian(span[4..8], prefixTokens);
-        BinaryPrimitives.WriteInt32LittleEndian(span[8..12], KvLayers.Length);
-        var pos = 12;
+        BinaryPrimitives.WriteInt32LittleEndian(span[8..12], nLayers);
 
-        for (var il = 0; il < KvLayers.Length; il++)
+        for (var i = 0; i < activeCount; i++)
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(dataOffsets[i] - 4, 4), activeIndices[i]);
+
+        if (activeCount > 0 && prefixTokens > 0)
         {
-            var layer = KvLayers[il];
-            if (layer == null) continue;
-            var floats = prefixTokens * layer.KvDim;
-            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), il);
-            pos += 4;
-            WriteFp16(layer.K.AsSpan(0, floats), span.Slice(pos, floats * 2));
-            pos += floats * 2;
-            WriteFp16(layer.V.AsSpan(0, floats), span.Slice(pos, floats * 2));
-            pos += floats * 2;
+            const int MaxPinChunk = 32;
+            float** kPtrs = stackalloc float*[MaxPinChunk];
+            float** vPtrs = stackalloc float*[MaxPinChunk];
+            fixed (byte* pBuf = buffer)
+            fixed (int* pIdx = activeIndices, pOff = dataOffsets, pFl = floatsArr)
+            {
+                for (var b0 = 0; b0 < activeCount; b0 += MaxPinChunk)
+                {
+                    var cnt = Math.Min(MaxPinChunk, activeCount - b0);
+                    RunCheckpointPinned(KvLayers, pIdx, pOff, pFl, b0, 0, cnt, kPtrs, vPtrs, pBuf, serialize: true);
+                }
+            }
         }
         return buffer;
     }
 
     /// <summary>Restore a sequence state from a RAM checkpoint produced by <see cref="SerializeCheckpoint"/>.</summary>
-    public static LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot)
+    public static unsafe LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot)
     {
         var span = snapshot.AsSpan();
         if (span.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(span[0..4]) != 0x4B564353u)
@@ -203,36 +324,44 @@ public sealed class LlmSequenceState : IDisposable
         if (layerCount != hparams.BlockCount || prefixTokens > maxContextTokens)
             throw new InvalidDataException("LLM KV cache snapshot does not match model geometry.");
 
-        var state = new LlmSequenceState(hparams, maxContextTokens, Math.Max(64, prefixTokens));
+        // Skip zero-fill on KV arrays immediately populated from snapshot (MEM-04).
+        var state = new LlmSequenceState(hparams, maxContextTokens, Math.Max(64, prefixTokens), skipKvZeroInit: true);
         state.TokenCount = prefixTokens;
-        var pos = 12;
 
+        Span<int> layerIndices = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
+        Span<int> dataOffsets = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
+        Span<int> floatsArr = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
+        var entryCount = 0;
+        var pos = 12;
         while (pos < span.Length)
         {
             var il = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
             pos += 4;
             var layer = state.KvLayers[il] ?? throw new InvalidDataException($"Snapshot contains KV for non-KV layer {il}.");
             var floats = prefixTokens * layer.KvDim;
-            ReadFp16(span.Slice(pos, floats * 2), layer.K.AsSpan(0, floats));
-            pos += floats * 2;
-            ReadFp16(span.Slice(pos, floats * 2), layer.V.AsSpan(0, floats));
-            pos += floats * 2;
+            layerIndices[entryCount] = il;
+            dataOffsets[entryCount] = pos;
+            floatsArr[entryCount] = floats;
+            entryCount++;
+            pos += floats * 4;
+        }
+
+        if (entryCount > 0 && prefixTokens > 0)
+        {
+            const int MaxPinChunk = 32;
+            float** kPtrs = stackalloc float*[MaxPinChunk];
+            float** vPtrs = stackalloc float*[MaxPinChunk];
+            fixed (byte* pSnap = snapshot)
+            fixed (int* pIdx = layerIndices, pOff = dataOffsets, pFl = floatsArr)
+            {
+                for (var b0 = 0; b0 < entryCount; b0 += MaxPinChunk)
+                {
+                    var cnt = Math.Min(MaxPinChunk, entryCount - b0);
+                    RunCheckpointPinned(state.KvLayers, pIdx, pOff, pFl, b0, 0, cnt, kPtrs, vPtrs, pSnap, serialize: false);
+                }
+            }
         }
         return state;
-    }
-
-    private static void WriteFp16(ReadOnlySpan<float> src, Span<byte> dst)
-    {
-        var dstU16 = MemoryMarshal.Cast<byte, ushort>(dst);
-        for (var i = 0; i < src.Length; i++)
-            dstU16[i] = Kernels.GgmlQuant.Fp32ToFp16(src[i]);
-    }
-
-    private static void ReadFp16(ReadOnlySpan<byte> src, Span<float> dst)
-    {
-        var srcU16 = MemoryMarshal.Cast<byte, ushort>(src);
-        for (var i = 0; i < dst.Length; i++)
-            dst[i] = Kernels.GgmlQuant.Fp16ToFp32(srcU16[i]);
     }
 
     public void Dispose()
@@ -245,5 +374,7 @@ public sealed class LlmSequenceState : IDisposable
             GpuSlotId = -1;
             OnDisposeGpuSlot?.Invoke(slot);
         }
+        for (var il = 0; il < KvLayers.Length; il++)
+            KvLayers[il]?.Dispose();
     }
 }

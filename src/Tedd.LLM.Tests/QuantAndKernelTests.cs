@@ -195,6 +195,12 @@ public sealed unsafe class QuantAndKernelTests
             switch (type)
             {
                 case GgmlType.Q4_K:
+                    for (var r = 0; r < rows; r += 4) GgmlQuant.MatVec4RowsQ4_K_Q8_K(pW + r * rowBytes, rowBytes, pqk, k, pMV + r);
+                    for (var r = 0; r < rows; r++)
+                    {
+                        var tol = MathF.Max(1e-3f, MathF.Abs(pSingle[r * tokens]) * 1e-4f);
+                        Assert.True(MathF.Abs(pMV[r] - pSingle[r * tokens]) <= tol, $"Q4_K MatVec4 row {r}: {pMV[r]} vs {pSingle[r * tokens]}");
+                    }
                     for (var r = 0; r < rows; r += 2) GgmlQuant.MatVec2RowsQ4_K_Q8_K(pW + r * rowBytes, rowBytes, pqk, k, pMV + r);
                     break;
                 case GgmlType.Q6_K:
@@ -221,7 +227,7 @@ public sealed unsafe class QuantAndKernelTests
             }
 
             // Test Packed 1x8 & 1x4 kernels when AVX2+FMA available
-            if (Avx2.IsSupported && Fma.IsSupported && type != GgmlType.Q5_K)
+            if (Avx2.IsSupported && Fma.IsSupported)
             {
                 for (var r = 0; r < rows; r++)
                 {
@@ -231,6 +237,10 @@ public sealed unsafe class QuantAndKernelTests
                         case GgmlType.Q4_K:
                             GgmlQuant.MatMul1x8Q4_K_Packed((BlockQ4_K*)wp, ppk, k, pPacked + r * 8);
                             GgmlQuant.MatMul1x4Q4_K_Q8_K((BlockQ4_K*)wp, pqk, k / 256, k, p1x4 + r * 4);
+                            break;
+                        case GgmlType.Q5_K:
+                            GgmlQuant.MatMul1x8Q5_K_Packed((BlockQ5_K*)wp, ppk, k, pPacked + r * 8);
+                            for (var t = 0; t < 4; t++) p1x4[r * 4 + t] = pSingle[r * tokens + t];
                             break;
                         case GgmlType.Q6_K:
                             GgmlQuant.MatMul1x8Q6_K_Packed((BlockQ6_K*)wp, ppk, k, pPacked + r * 8);
@@ -450,5 +460,147 @@ public sealed unsafe class QuantAndKernelTests
             for (var i = 0; i < stateGot.Length; i++)
                 Assert.True(MathF.Abs(stateGot[i] - stateRef[i]) < 1e-5f, $"GDN state t={t} i={i}: {stateGot[i]} vs {stateRef[i]}");
         }
+    }
+
+    [Fact]
+    public void Fp32ToFp16BulkAndFp16ToFp32BulkMatchScalarBitExact()
+    {
+        var rng = new Random(9991);
+        var values = new List<float>
+        {
+            0f, -0f, float.PositiveInfinity, float.NegativeInfinity, float.NaN,
+            65504f, -65504f, 65519f, 65520f, 1e30f, -1e30f,
+            6.1035156e-5f, -6.1035156e-5f, // min normal FP16
+            6.0975552e-5f, -6.0975552e-5f, // max subnormal FP16
+            5.9604645e-8f, -5.9604645e-8f, // min subnormal FP16
+            1e-10f, -1e-10f, 1e-30f, -1e-30f,
+            1f, -1f, 0.5f, -0.5f, 3.1415927f, -0.33333334f, 123.456f, -999.25f,
+            BitConverter.UInt32BitsToSingle(0x38800000u), // exact minNorm boundary
+            BitConverter.UInt32BitsToSingle(0x387FFFFFu), // 1 ULP below minNorm
+            BitConverter.UInt32BitsToSingle(0x477FE000u), // exact maxNorm boundary
+            BitConverter.UInt32BitsToSingle(0x477FDFFFu), // 1 ULP below maxNorm
+            BitConverter.UInt32BitsToSingle(0x33000000u), // exact minSub boundary
+            BitConverter.UInt32BitsToSingle(0x32FFFFFFu), // 1 ULP below minSub
+        };
+        // Mix pure-normal blocks (8+ consecutive normals to exercise AVX2 fast path) and mixed blocks
+        for (var i = 0; i < 512; i++)
+            values.Add((float)(rng.NextDouble() * 40.0 - 20.0));
+        for (var i = 0; i < 67; i++)
+            values.Add((float)((rng.NextDouble() - 0.5) * 1e-4));
+
+        var src = values.ToArray();
+        var dst16 = new ushort[src.Length];
+        var roundTrip = new float[src.Length];
+
+        fixed (float* pSrc = src, pRt = roundTrip)
+        fixed (ushort* pDst = dst16)
+        {
+            GgmlQuant.Fp32ToFp16Bulk(pSrc, pDst, src.Length);
+            GgmlQuant.Fp16ToFp32Bulk(pDst, pRt, src.Length);
+        }
+
+        for (var i = 0; i < src.Length; i++)
+        {
+            var expected = GgmlQuant.Fp32ToFp16(src[i]);
+            if (float.IsNaN(src[i]))
+            {
+                Assert.True(Half.IsNaN(BitConverter.UInt16BitsToHalf(dst16[i])), $"Index {i}: expected NaN");
+                Assert.True(float.IsNaN(roundTrip[i]), $"Index {i}: roundtrip expected NaN");
+            }
+            else
+            {
+                Assert.Equal(expected, dst16[i]);
+                Assert.Equal(BitConverter.SingleToUInt32Bits(GgmlQuant.Fp16ToFp32(expected)), BitConverter.SingleToUInt32Bits(roundTrip[i]));
+            }
+        }
+    }
+
+    [Fact]
+    public void RopeNormalAvx2AndSigmoidMulAndMultiSeqGqaMatchScalarReference()
+    {
+        var rng = new Random(4441);
+
+        // 1. RopeMode.Normal (AVX2 Fma.MultiplyAddSubtract) vs scalar reference
+        const int nHeads = 6, headDim = 64, rotDim = 48, pos = 17;
+        var vecGot = new float[nHeads * headDim];
+        var vecRef = new float[nHeads * headDim];
+        for (var i = 0; i < vecGot.Length; i++) vecGot[i] = vecRef[i] = (float)(rng.NextDouble() * 2 - 1);
+
+        var half = rotDim / 2;
+        var cosBuf = new float[half];
+        var sinBuf = new float[half];
+        var inv = 1f;
+        var thetaScale = MathF.Pow(10000f, -2f / rotDim);
+        for (var i = 0; i < half; i++)
+        {
+            (sinBuf[i], cosBuf[i]) = MathF.SinCos(pos * inv);
+            inv *= thetaScale;
+        }
+        for (var h = 0; h < nHeads; h++)
+        {
+            for (var i = 0; i < half; i++)
+            {
+                var x0 = vecRef[h * headDim + 2 * i];
+                var x1 = vecRef[h * headDim + 2 * i + 1];
+                vecRef[h * headDim + 2 * i] = x0 * cosBuf[i] - x1 * sinBuf[i];
+                vecRef[h * headDim + 2 * i + 1] = x0 * sinBuf[i] + x1 * cosBuf[i];
+            }
+        }
+        fixed (float* pGot = vecGot, pCos = cosBuf, pSin = sinBuf)
+            CpuTensorOps.ApplyRoPEWithTables(pGot, nHeads, headDim, half, RopeMode.Normal, pCos, pSin);
+        for (var i = 0; i < vecGot.Length; i++)
+            Assert.True(MathF.Abs(vecGot[i] - vecRef[i]) < 1e-5f, $"RoPE Normal mismatch at {i}: {vecGot[i]} vs {vecRef[i]}");
+
+        // 2. SigmoidMulInPlace vs scalar reference
+        const int sigN = 135;
+        var sigDst = new float[sigN];
+        var sigGate = new float[sigN];
+        var sigRef = new float[sigN];
+        for (var i = 0; i < sigN; i++)
+        {
+            sigDst[i] = (float)(rng.NextDouble() * 4 - 2);
+            sigGate[i] = (float)(rng.NextDouble() * 12 - 6);
+            sigRef[i] = sigDst[i] * (1f / (1f + MathF.Exp(-sigGate[i])));
+        }
+        fixed (float* pDst = sigDst, pGate = sigGate)
+            CpuTensorOps.SigmoidMulInPlace(pDst, pGate, sigN);
+        for (var i = 0; i < sigN; i++)
+            Assert.True(MathF.Abs(sigDst[i] - sigRef[i]) < 1e-5f, $"SigmoidMul mismatch at {i}: {sigDst[i]} vs {sigRef[i]}");
+
+        // 3. GqaAttentionMultiSeq vs per-sequence GqaAttentionSingle
+        const int bCount = 4, nKvHeads = 2, maxLen = 20;
+        int[] positions = [3, 9, 14, 19];
+        var qBatch = new float[bCount * nHeads * headDim];
+        var outMulti = new float[bCount * nHeads * headDim];
+        var outRef = new float[bCount * nHeads * headDim];
+        var kCaches = new float[bCount][];
+        var vCaches = new float[bCount][];
+        for (var i = 0; i < qBatch.Length; i++) qBatch[i] = (float)(rng.NextDouble() - 0.5);
+        for (var b = 0; b < bCount; b++)
+        {
+            kCaches[b] = new float[maxLen * nKvHeads * headDim];
+            vCaches[b] = new float[maxLen * nKvHeads * headDim];
+            for (var i = 0; i < kCaches[b].Length; i++)
+            {
+                kCaches[b][i] = (float)(rng.NextDouble() - 0.5);
+                vCaches[b][i] = (float)(rng.NextDouble() - 0.5);
+            }
+        }
+        var scale = 1f / MathF.Sqrt(headDim);
+        fixed (float* pQ = qBatch, pOM = outMulti, pOR = outRef)
+        fixed (int* pPos = positions)
+        fixed (float* k0 = kCaches[0], k1 = kCaches[1], k2 = kCaches[2], k3 = kCaches[3])
+        fixed (float* v0 = vCaches[0], v1 = vCaches[1], v2 = vCaches[2], v3 = vCaches[3])
+        {
+            float** kp = stackalloc float*[4];
+            float** vp = stackalloc float*[4];
+            kp[0] = k0; kp[1] = k1; kp[2] = k2; kp[3] = k3;
+            vp[0] = v0; vp[1] = v1; vp[2] = v2; vp[3] = v3;
+            CpuTensorOps.GqaAttentionMultiSeq(pQ, kp, vp, pPos, pOM, bCount, nHeads, nKvHeads, headDim, swaWindow: 8, scale, threads: 4);
+            for (var b = 0; b < bCount; b++)
+                CpuTensorOps.GqaAttentionSingle(pQ + b * nHeads * headDim, kp[b], vp[b], pOR + b * nHeads * headDim, nHeads, nKvHeads, headDim, positions[b], positions[b] + 1, swaWindow: 8, scale, threads: 1);
+        }
+        for (var i = 0; i < outMulti.Length; i++)
+            Assert.True(MathF.Abs(outMulti[i] - outRef[i]) < 1e-5f, $"MultiSeq GQA mismatch at {i}: {outMulti[i]} vs {outRef[i]}");
     }
 }
