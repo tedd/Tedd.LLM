@@ -32,6 +32,18 @@ public static unsafe class CpuTensorOps
     private static bool NeedsQ80(GgmlType type, int k) =>
         !UseExactFloat32Dot && type is GgmlType.Q8_0 or GgmlType.Q5_0 or GgmlType.Q4_0 && (k % 32 == 0);
 
+    // Prefetch lead (bytes): ~2 KB covers DRAM latency at 10-17 GB/s per core; 1 KB is late at 16 threads, 8 KB evicts L1 lines before use.
+    private const int PrefetchLeadBytes = 2048;
+
+    /// <summary>Byte distance from a row group to the same position in a later group (MEM-14). The 2-4 parallel row streams defeat the hardware prefetcher, so cold weights otherwise stall on DRAM. Returns 0 (own line, harmless) when that group is outside [r, rEnd).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long PrefetchOffset(long rowBytes, int groupRows, int r, int rEnd)
+    {
+        var group = rowBytes * groupRows;
+        var ahead = (int)((PrefetchLeadBytes + group - 1) / group);
+        return r + (ahead + 1) * groupRows <= rEnd ? ahead * group : 0;
+    }
+
     // =========================================================================
     // Unswitched per-type row-range kernels (JIT-11: hoist type switch out of row loop)
     // =========================================================================
@@ -49,9 +61,9 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r);
+                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
                     for (; r <= r1 - 2; r += 2)
-                        GgmlQuant.MatVec2RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r);
+                        GgmlQuant.MatVec2RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 2, r, r1));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wPtr + r * rowBytes), q8k, k);
                     return;
@@ -60,7 +72,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 2; r += 2)
-                        GgmlQuant.MatVec2RowsQ6_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r);
+                        GgmlQuant.MatVec2RowsQ6_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 2, r, r1));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)(wPtr + r * rowBytes), q8k, k);
                     return;
@@ -73,7 +85,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ8_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r);
+                        GgmlQuant.MatVec4RowsQ8_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wPtr + r * rowBytes), q81, k);
                     return;
@@ -82,7 +94,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ5_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r);
+                        GgmlQuant.MatVec4RowsQ5_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)(wPtr + r * rowBytes), q81, k);
                     return;
@@ -91,7 +103,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ4_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r);
+                        GgmlQuant.MatVec4RowsQ4_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ4_0_Q8_1((BlockQ4_0*)(wPtr + r * rowBytes), q81, k);
                     return;
@@ -1234,8 +1246,8 @@ public static unsafe class CpuTensorOps
                         var r = r0;
                         for (; r <= r1 - 4; r += 4)
                         {
-                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf);
-                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf);
+                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf, PrefetchOffset(rbGate, 4, r, r1));
+                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf, PrefetchOffset(rbUp, 4, r, r1));
                             outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
                             outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
                             outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
@@ -1243,8 +1255,8 @@ public static unsafe class CpuTensorOps
                         }
                         for (; r <= r1 - 2; r += 2)
                         {
-                            GgmlQuant.MatVec2RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf);
-                            GgmlQuant.MatVec2RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf);
+                            GgmlQuant.MatVec2RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf, PrefetchOffset(rbGate, 2, r, r1));
+                            GgmlQuant.MatVec2RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf, PrefetchOffset(rbUp, 2, r, r1));
                             outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
                             outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
                         }
@@ -1257,8 +1269,8 @@ public static unsafe class CpuTensorOps
                         var r = r0;
                         for (; r <= r1 - 4; r += 4)
                         {
-                            GgmlQuant.MatVec4RowsQ5_0_Q8_1(wGate + r * rbGate, rbGate, s.Q81, k, gBuf);
-                            GgmlQuant.MatVec4RowsQ5_0_Q8_1(wUp + r * rbUp, rbUp, s.Q81, k, uBuf);
+                            GgmlQuant.MatVec4RowsQ5_0_Q8_1(wGate + r * rbGate, rbGate, s.Q81, k, gBuf, PrefetchOffset(rbGate, 4, r, r1));
+                            GgmlQuant.MatVec4RowsQ5_0_Q8_1(wUp + r * rbUp, rbUp, s.Q81, k, uBuf, PrefetchOffset(rbUp, 4, r, r1));
                             outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
                             outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
                             outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
@@ -1273,8 +1285,8 @@ public static unsafe class CpuTensorOps
                         var r = r0;
                         for (; r <= r1 - 4; r += 4)
                         {
-                            GgmlQuant.MatVec4RowsQ8_0_Q8_1(wGate + r * rbGate, rbGate, s.Q81, k, gBuf);
-                            GgmlQuant.MatVec4RowsQ8_0_Q8_1(wUp + r * rbUp, rbUp, s.Q81, k, uBuf);
+                            GgmlQuant.MatVec4RowsQ8_0_Q8_1(wGate + r * rbGate, rbGate, s.Q81, k, gBuf, PrefetchOffset(rbGate, 4, r, r1));
+                            GgmlQuant.MatVec4RowsQ8_0_Q8_1(wUp + r * rbUp, rbUp, s.Q81, k, uBuf, PrefetchOffset(rbUp, 4, r, r1));
                             outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
                             outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
                             outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
@@ -1289,8 +1301,8 @@ public static unsafe class CpuTensorOps
                         var r = r0;
                         for (; r <= r1 - 2; r += 2)
                         {
-                            GgmlQuant.MatVec2RowsQ6_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf);
-                            GgmlQuant.MatVec2RowsQ6_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf);
+                            GgmlQuant.MatVec2RowsQ6_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf, PrefetchOffset(rbGate, 2, r, r1));
+                            GgmlQuant.MatVec2RowsQ6_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf, PrefetchOffset(rbUp, 2, r, r1));
                             outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
                             outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
                         }

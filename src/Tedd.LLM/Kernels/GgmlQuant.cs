@@ -1221,7 +1221,7 @@ public static unsafe class GgmlQuant
 
     /// <summary>4-row ILP AVX2 Q5_0 × Q8_1 MatVec micro-kernel: shares Q8_1 load across 4 weight rows with zero Abs/Sign.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVec4RowsQ5_0_Q8_1(byte* w0, long rowBytes, BlockQ8_1* y, int k, float* dst)
+    internal static void MatVec4RowsQ5_0_Q8_1(byte* w0, long rowBytes, BlockQ8_1* y, int k, float* dst, long pf = 0)
     {
         var nb = k / 32;
         var fp16 = Fp16Ptr;
@@ -1254,6 +1254,10 @@ public static unsafe class GgmlQuant
 
             for (var i = 0; i < nb; i++, x0++, x1++, x2++, x3++, y++)
             {
+                Sse.Prefetch0((byte*)x0 + pf);
+                Sse.Prefetch0((byte*)x1 + pf);
+                Sse.Prefetch0((byte*)x2 + pf);
+                Sse.Prefetch0((byte*)x3 + pf);
                 var vy = Avx.LoadVector256(y->Qs);
 
                 // Row 0
@@ -1357,7 +1361,7 @@ public static unsafe class GgmlQuant
 
     /// <summary>4-row ILP AVX2 Q4_0 × Q8_1 MatVec micro-kernel.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVec4RowsQ4_0_Q8_1(byte* w0, long rowBytes, BlockQ8_1* y, int k, float* dst)
+    internal static void MatVec4RowsQ4_0_Q8_1(byte* w0, long rowBytes, BlockQ8_1* y, int k, float* dst, long pf = 0)
     {
         var nb = k / 32;
         var fp16 = Fp16Ptr;
@@ -1378,6 +1382,10 @@ public static unsafe class GgmlQuant
 
             for (var i = 0; i < nb; i++, x0++, x1++, x2++, x3++, y++)
             {
+                Sse.Prefetch0((byte*)x0 + pf);
+                Sse.Prefetch0((byte*)x1 + pf);
+                Sse.Prefetch0((byte*)x2 + pf);
+                Sse.Prefetch0((byte*)x3 + pf);
                 var vy = Avx.LoadVector256(y->Qs);
                 var dy = y->D;
 
@@ -1475,7 +1483,7 @@ public static unsafe class GgmlQuant
 
     /// <summary>4-row ILP AVX2 Q8_0 × Q8_1 MatVec micro-kernel (huge win on tied Q8_0 LM head!).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVec4RowsQ8_0_Q8_1(byte* w0, long rowBytes, BlockQ8_1* y, int k, float* dst)
+    internal static void MatVec4RowsQ8_0_Q8_1(byte* w0, long rowBytes, BlockQ8_1* y, int k, float* dst, long pf = 0)
     {
         var nb = k / 32;
         var fp16 = Fp16Ptr;
@@ -1494,6 +1502,10 @@ public static unsafe class GgmlQuant
 
             for (var i = 0; i < nb; i++, x0++, x1++, x2++, x3++, y++)
             {
+                Sse.Prefetch0((byte*)x0 + pf);
+                Sse.Prefetch0((byte*)x1 + pf);
+                Sse.Prefetch0((byte*)x2 + pf);
+                Sse.Prefetch0((byte*)x3 + pf);
                 var vy = Avx.LoadVector256(y->Qs);
                 var dy = y->D;
 
@@ -1624,7 +1636,7 @@ public static unsafe class GgmlQuant
 
     /// <summary>2-row ILP AVX2+FMA Q4_K × Q8_K MatVec micro-kernel (shares Q8_K vector loads across 2 weight rows with zero register spills).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVec2RowsQ4_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst)
+    internal static void MatVec2RowsQ4_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst, long pf = 0)
     {
         var nb = k / 256;
         var fp16 = Fp16Ptr;
@@ -1639,6 +1651,8 @@ public static unsafe class GgmlQuant
 
             for (var i = 0; i < nb; i++, x0++, x1++, y++)
             {
+                Sse.Prefetch0((byte*)x0 + pf); Sse.Prefetch0((byte*)x0 + pf + 64); Sse.Prefetch0((byte*)x0 + pf + 128);
+                Sse.Prefetch0((byte*)x1 + pf); Sse.Prefetch0((byte*)x1 + pf + 64); Sse.Prefetch0((byte*)x1 + pf + 128);
                 var yd = y->D;
                 var bsumsVec = Avx.LoadVector256(y->Bsums);
                 var q8 = y->Qs;
@@ -1741,7 +1755,7 @@ public static unsafe class GgmlQuant
 
     /// <summary>4-row ILP AVX2+FMA Q4_K × Q8_K MatVec micro-kernel: shares every Q8_K activation load across 4 weight rows with zero spills.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVec4RowsQ4_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst)
+    internal static void MatVec4RowsQ4_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst, long pf = 0)
     {
         var nb = k / 256;
         var fp16 = Fp16Ptr;
@@ -1760,6 +1774,10 @@ public static unsafe class GgmlQuant
 
             for (var i = 0; i < nb; i++, x0++, x1++, x2++, x3++, y++)
             {
+                Sse.Prefetch0((byte*)x0 + pf); Sse.Prefetch0((byte*)x0 + pf + 64); Sse.Prefetch0((byte*)x0 + pf + 128);
+                Sse.Prefetch0((byte*)x1 + pf); Sse.Prefetch0((byte*)x1 + pf + 64); Sse.Prefetch0((byte*)x1 + pf + 128);
+                Sse.Prefetch0((byte*)x2 + pf); Sse.Prefetch0((byte*)x2 + pf + 64); Sse.Prefetch0((byte*)x2 + pf + 128);
+                Sse.Prefetch0((byte*)x3 + pf); Sse.Prefetch0((byte*)x3 + pf + 64); Sse.Prefetch0((byte*)x3 + pf + 128);
                 var yd = y->D;
                 var bsumsVec = Avx.LoadVector256(y->Bsums);
                 var q8 = y->Qs;
@@ -2119,7 +2137,7 @@ public static unsafe class GgmlQuant
 
     /// <summary>Zero-spill interleaved 2-row AVX2+FMA Q6_K × Q8_K MatVec micro-kernel: shares every Q8_K activation load across both rows with zero inner horizontal sums!</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVec2RowsQ6_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst)
+    internal static void MatVec2RowsQ6_K_Q8_K(byte* w0, long rowBytes, BlockQ8_K* y, int k, float* dst, long pf = 0)
     {
         var nb = k / 256;
         var fp16 = Fp16Ptr;
@@ -2135,6 +2153,8 @@ public static unsafe class GgmlQuant
 
             for (var i = 0; i < nb; i++, x0++, x1++, y++)
             {
+                Sse.Prefetch0((byte*)x0 + pf); Sse.Prefetch0((byte*)x0 + pf + 64); Sse.Prefetch0((byte*)x0 + pf + 128); Sse.Prefetch0((byte*)x0 + pf + 192);
+                Sse.Prefetch0((byte*)x1 + pf); Sse.Prefetch0((byte*)x1 + pf + 64); Sse.Prefetch0((byte*)x1 + pf + 128); Sse.Prefetch0((byte*)x1 + pf + 192);
                 var q8 = y->Qs;
                 var yd = y->D;
                 var bsums = Avx.LoadVector256(y->Bsums);
