@@ -212,6 +212,25 @@ public static unsafe class GgmlQuant
             dst[i] = BitConverter.HalfToUInt16Bits((Half)src[i]);
     }
 
+    /// <summary>
+    /// Fast FP16 -> FP32 decode of one KV row; <paramref name="n"/> must be a multiple of 16 and AVX2 must be available.
+    /// .NET has no F16C intrinsic: the half bits move to the FP32 position (exponent too small by 112), and a multiply by 2^112 corrects the exponent.
+    /// Exact for zero, subnormal and normal values. The caller must not pass Inf or NaN (a KV cache saturates on store).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void DecodeFp16Row(ushort* src, float* dst, int n)
+    {
+        var mask = Vector256.Create(0x8FFFE000u).AsInt32();
+        var rebias = Vector256.Create(0x77800000u).AsSingle(); // 2^112
+        for (var i = 0; i < n; i += 16)
+        {
+            var a = Avx2.ConvertToVector256Int32((short*)(src + i));
+            var b = Avx2.ConvertToVector256Int32((short*)(src + i + 8));
+            Avx.Store(dst + i, Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(a, 13), mask).AsSingle(), rebias));
+            Avx.Store(dst + i + 8, Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(b, 13), mask).AsSingle(), rebias));
+        }
+    }
+
     /// <summary>Bit-exact AVX2 bulk FP16 -> FP32 conversion (fast-paths normal/zero floats at 8 lanes/iter with zero LUT traffic, falls back to LUT on subnormal/Inf/NaN).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Fp16ToFp32Bulk(ushort* src, float* dst, int n)

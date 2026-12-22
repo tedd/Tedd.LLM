@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Model;
 
 namespace Tedd.LLM.Kernels;
 
@@ -2202,7 +2203,9 @@ public static unsafe partial class CpuTensorOps
 
     private struct QkNormRopeKvTask
     {
-        public float* Q, K, V, KCache, VCache, QNormW, KNormW, FreqFactors, CachedCos, CachedSin;
+        public float* Q, K, V, QNormW, KNormW, FreqFactors, CachedCos, CachedSin;
+        public byte* KCache, VCache;
+        public KvCacheType KvType;
         public int NTok, StartPos, NHeads, NKvHeads, HeadDim, RotDim;
         public float Eps, FreqBase, ThetaScale;
         public RopeMode Mode;
@@ -2233,7 +2236,6 @@ public static unsafe partial class CpuTensorOps
         var nKvHeads = s.NKvHeads;
         var qDim = nHeads * headDim;
         var kvDim = nKvHeads * headDim;
-        var kvBytes = kvDim * 4L;
 
         for (var t = t0; t < t1; t++)
         {
@@ -2270,10 +2272,35 @@ public static unsafe partial class CpuTensorOps
                     RmsNorm(vT + h * headDim, null, vT + h * headDim, headDim, s.Eps);
             ApplyRoPEWithTables(kT, nKvHeads, headDim, half, s.Mode, cPtr, sPtr);
 
-            var dstOff = (long)pos * kvDim;
-            Buffer.MemoryCopy(kT, s.KCache + dstOff, kvBytes, kvBytes);
-            Buffer.MemoryCopy(vT, s.VCache + dstOff, kvBytes, kvBytes);
+            StoreKvRow(kT, s.KCache, s.KvType, pos, kvDim);
+            StoreKvRow(vT, s.VCache, s.KvType, pos, kvDim);
         }
+    }
+
+    /// <summary>
+    /// Store one K or V row at position <paramref name="pos"/>. An F16 cache rounds to nearest even, as llama.cpp does.
+    /// Values beyond the FP16 range saturate at 65504, so the cache never holds Inf. <paramref name="row"/> can be modified.
+    /// </summary>
+    internal static void StoreKvRow(float* row, byte* cache, KvCacheType type, int pos, int kvDim)
+    {
+        var offset = (long)pos * kvDim;
+        if (type == KvCacheType.F16)
+        {
+            const float Max = 65504f;
+            var i = 0;
+            if (Avx.IsSupported)
+            {
+                var hi = Vector256.Create(Max);
+                var lo = Vector256.Create(-Max);
+                for (; i <= kvDim - 8; i += 8)
+                    Avx.Store(row + i, Avx.Min(Avx.Max(Avx.LoadVector256(row + i), lo), hi));
+            }
+            for (; i < kvDim; i++) row[i] = row[i] > Max ? Max : row[i] >= -Max ? row[i] : -Max;
+            GgmlQuant.Fp32ToFp16Bulk(row, (ushort*)cache + offset, kvDim);
+            return;
+        }
+        var bytes = kvDim * 4L;
+        Buffer.MemoryCopy(row, (float*)cache + offset, bytes, bytes);
     }
 
     private static void QkNormRopeKvWorker(int tid, int nThreads, void* state)
@@ -2289,7 +2316,7 @@ public static unsafe partial class CpuTensorOps
     /// <summary>Fused single-barrier QK-Norm + shared-table RoPE(Q &amp; K) + KV cache store across all tokens.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void ApplyQkNormRopeAndStoreKv(
-        float* q, float* k, float* v, float* kCache, float* vCache,
+        float* q, float* k, float* v, byte* kCache, byte* vCache, KvCacheType kvType,
         float* qNormW, float* kNormW, bool normalizeV,
         int nTok, int startPos, int nHeads, int nKvHeads, int headDim, int rotDim,
         float eps, float freqBase, RopeMode mode, float* freqFactors, int threads,
@@ -2297,7 +2324,7 @@ public static unsafe partial class CpuTensorOps
     {
         var task = new QkNormRopeKvTask
         {
-            Q = q, K = k, V = v, KCache = kCache, VCache = vCache,
+            Q = q, K = k, V = v, KCache = kCache, VCache = vCache, KvType = kvType,
             QNormW = qNormW, KNormW = kNormW, FreqFactors = freqFactors,
             CachedCos = cachedCos, CachedSin = cachedSin,
             NTok = nTok, StartPos = startPos, NHeads = nHeads, NKvHeads = nKvHeads,
@@ -2315,9 +2342,14 @@ public static unsafe partial class CpuTensorOps
     // Attention, Softcap, ShortConv, Gated DeltaNet (2-pass AVX2 GQA + LPT work-stealing!)
     // =========================================================================
 
+    // Longest attended range of the 2-pass kernels; the per-head score buffer is on the stack.
+    private const int MaxTwoPassAttend = 2048;
+
     private struct GqaTask
     {
-        public float* Q, KCache, VCache, AttnOut;
+        public float* Q, AttnOut;
+        public byte* KCache, VCache;
+        public KvCacheType KvType;
         public int NHeads, HeadsPerKv, HeadDim, KvStride, StartPos, EndPos, UnitsPerKv, Units;
         public float Scale;
     }
@@ -2325,21 +2357,28 @@ public static unsafe partial class CpuTensorOps
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ComputeGqaHead(ref GqaTask s, int h)
     {
+        if (s.KvType == KvCacheType.F16)
+        {
+            if (CanShareKv(s.HeadDim, s.EndPos - s.StartPos)) ComputeGqaSharedKv(ref s, h, 1);
+            else ComputeGqaHeadF16Streaming(ref s, h);
+            return;
+        }
+
         var headDim = s.HeadDim;
         var qh = s.Q + h * headDim;
         var kvh = h / s.HeadsPerKv;
         var outH = s.AttnOut + h * headDim;
         var kvOff = kvh * headDim;
         var kvStride = s.KvStride;
-        var kCache = s.KCache;
-        var vCache = s.VCache;
+        var kCache = (float*)s.KCache;
+        var vCache = (float*)s.VCache;
         var scale = s.Scale;
         var startPos = s.StartPos;
         var endPos = s.EndPos;
         var attendLen = endPos - startPos;
 
         // Fast 2-pass AVX2 GQA for attendLen <= 2048: zero ScaleInPlace rescales, AVX2 FastExp256 softmax, register-blocked V accumulation!
-        if (attendLen <= 2048 && Avx2.IsSupported && Fma.IsSupported)
+        if (attendLen <= MaxTwoPassAttend && Avx2.IsSupported && Fma.IsSupported)
         {
             float* scores = stackalloc float[attendLen];
             var maxScore = float.NegativeInfinity;
@@ -2445,33 +2484,93 @@ public static unsafe partial class CpuTensorOps
             ScaleInPlace(outH, headDim, 1f / sumE);
     }
 
+    // Geometry and length limits of ComputeGqaSharedKv.
+    private static bool CanShareKv(int headDim, int attendLen) =>
+        attendLen <= MaxTwoPassAttend && headDim % 32 == 0 && Avx2.IsSupported && Fma.IsSupported;
+
+    /// <summary>Online-softmax attention over FP16 rows for long ranges, unusual head sizes and CPUs without AVX2. Each row is decoded to FP32 first.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeGqaHeadF16Streaming(ref GqaTask s, int h)
+    {
+        var headDim = s.HeadDim;
+        var qh = s.Q + (long)h * headDim;
+        var outH = s.AttnOut + (long)h * headDim;
+        var kvOff = (long)(h / s.HeadsPerKv) * headDim;
+        var row = stackalloc float[headDim];
+
+        new Span<float>(outH, headDim).Clear();
+        var maxScore = float.NegativeInfinity;
+        var sum = 0f;
+        for (var t = s.StartPos; t < s.EndPos; t++)
+        {
+            var offset = (long)t * s.KvStride + kvOff;
+            GgmlQuant.Fp16ToFp32Bulk((ushort*)s.KCache + offset, row, headDim);
+            var score = GgmlQuant.VecDotF32(qh, row, headDim) * s.Scale;
+            GgmlQuant.Fp16ToFp32Bulk((ushort*)s.VCache + offset, row, headDim);
+            if (score > maxScore)
+            {
+                var rescale = maxScore == float.NegativeInfinity ? 0f : MathF.Exp(maxScore - score);
+                ScaleInPlace(outH, headDim, rescale);
+                sum = sum * rescale + 1f;
+                maxScore = score;
+                AddInPlace(outH, row, headDim);
+            }
+            else
+            {
+                var w = MathF.Exp(score - maxScore);
+                sum += w;
+                MulAddInPlace(outH, row, w, headDim);
+            }
+        }
+        if (sum > 0f)
+            ScaleInPlace(outH, headDim, 1f / sum);
+    }
+
     /// <summary>
     /// Attention for up to 3 query heads that share one KV head (MEM-11/MEM-14): each K/V line is fetched once for all of them.
     /// Later positions are prefetched, because the per-position stride (up to one 4 KB page) defeats the hardware prefetcher.
     /// Results are bit-identical to <see cref="ComputeGqaHead"/>: same dot product and same per-lane accumulation order.
+    /// FP16 rows are decoded once into an L1 buffer and then use the same arithmetic, thus F16 differs from F32 only by the rounding of K and V.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
     private static void ComputeGqaSharedKv(ref GqaTask s, int h0, int heads)
     {
         const int PrefetchPositions = 6;
+        const int BlockPositions = 8;
+        var f16 = s.KvType == KvCacheType.F16;
         var headDim = s.HeadDim;
         var stride = (long)s.KvStride;
         var kvOff = (long)(h0 / s.HeadsPerKv) * headDim;
         var attendLen = s.EndPos - s.StartPos;
-        var kBase = s.KCache + s.StartPos * stride + kvOff;
-        var vBase = s.VCache + s.StartPos * stride + kvOff;
+        var first = s.StartPos * stride + kvOff;
         var q0 = s.Q + (long)h0 * headDim;
         var out0 = s.AttnOut + (long)h0 * headDim;
         float* scores = stackalloc float[attendLen * heads];
+        float* decoded = stackalloc float[f16 ? BlockPositions * headDim : 1];
 
         // Pass 1: K dot products for every query head while the K row is in L1.
         for (var i = 0; i < attendLen; i++)
         {
-            var kp = kBase + i * stride;
-            if (i + PrefetchPositions < attendLen)
+            float* kp;
+            if (f16)
             {
-                var pf = kp + PrefetchPositions * stride;
-                for (var d = 0; d < headDim; d += 16) Sse.Prefetch0(pf + d);
+                var kp16 = (ushort*)s.KCache + first + i * stride;
+                if (i + PrefetchPositions < attendLen)
+                {
+                    var pf = kp16 + PrefetchPositions * stride;
+                    for (var d = 0; d < headDim; d += 32) Sse.Prefetch0(pf + d);
+                }
+                GgmlQuant.DecodeFp16Row(kp16, decoded, headDim);
+                kp = decoded;
+            }
+            else
+            {
+                kp = (float*)s.KCache + first + i * stride;
+                if (i + PrefetchPositions < attendLen)
+                {
+                    var pf = kp + PrefetchPositions * stride;
+                    for (var d = 0; d < headDim; d += 16) Sse.Prefetch0(pf + d);
+                }
             }
             for (var j = 0; j < heads; j++)
                 scores[j * attendLen + i] = GgmlQuant.VecDotF32(q0 + (long)j * headDim, kp, headDim) * s.Scale;
@@ -2484,29 +2583,44 @@ public static unsafe partial class CpuTensorOps
         // Pass 3: V accumulation in blocks of 8 positions, so each V row is consumed while it is in L1. A full-length column
         // sweep would alias when the stride is 4 KB (every row maps to one 8-way L1 set). Next block goes to L2 for the same reason.
         // 32-float columns: 3 heads x 4 accumulators + 3 weights fit in 16 YMM registers.
-        const int BlockPositions = 8;
         new Span<float>(out0, headDim * heads).Clear();
+        var rowStep = f16 ? headDim : stride;
+        var pfStep = f16 ? 0 : BlockPositions * stride;
         for (var i0 = 0; i0 < attendLen; i0 += BlockPositions)
         {
             var i1 = Math.Min(i0 + BlockPositions, attendLen);
             var w0 = scores + i0;
             var w1 = w0 + attendLen;
             var w2 = w1 + attendLen;
-            var vBlock = vBase + i0 * stride;
+            var n = i1 - i0;
+            float* vBlock;
+            if (f16)
+            {
+                var vp16 = (ushort*)s.VCache + first + i0 * stride;
+                for (var i = 0; i < n; i++, vp16 += stride)
+                {
+                    for (var d = 0; d < headDim; d += 32) Sse.Prefetch1(vp16 + BlockPositions * stride + d);
+                    GgmlQuant.DecodeFp16Row(vp16, decoded + (long)i * headDim, headDim);
+                }
+                vBlock = decoded;
+            }
+            else
+            {
+                vBlock = (float*)s.VCache + first + i0 * stride;
+            }
             for (var d = 0; d < headDim; d += 32)
             {
-                var n = i1 - i0;
                 var oa = out0 + d;
                 var a0 = Avx.LoadVector256(oa); var a1 = Avx.LoadVector256(oa + 8);
                 var a2 = Avx.LoadVector256(oa + 16); var a3 = Avx.LoadVector256(oa + 24);
                 var vp = vBlock + d;
                 if (heads == 1)
                 {
-                    for (var i = 0; i < n; i++, vp += stride)
+                    for (var i = 0; i < n; i++, vp += rowStep)
                     {
                         // A prefetch past the last position is harmless: a prefetch of an invalid address does not fault.
-                        Sse.Prefetch1(vp + BlockPositions * stride);
-                        Sse.Prefetch1(vp + BlockPositions * stride + 16);
+                        Sse.Prefetch1(vp + pfStep);
+                        Sse.Prefetch1(vp + pfStep + 16);
                         var w = Vector256.Create(w0[i]);
                         a0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, a0);
                         a1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, a1);
@@ -2521,10 +2635,10 @@ public static unsafe partial class CpuTensorOps
                     var b2 = Avx.LoadVector256(ob + 16); var b3 = Avx.LoadVector256(ob + 24);
                     if (heads == 2)
                     {
-                        for (var i = 0; i < n; i++, vp += stride)
+                        for (var i = 0; i < n; i++, vp += rowStep)
                         {
-                            Sse.Prefetch1(vp + BlockPositions * stride);
-                            Sse.Prefetch1(vp + BlockPositions * stride + 16);
+                            Sse.Prefetch1(vp + pfStep);
+                            Sse.Prefetch1(vp + pfStep + 16);
                             var v0 = Avx.LoadVector256(vp); var v1 = Avx.LoadVector256(vp + 8);
                             var v2 = Avx.LoadVector256(vp + 16); var v3 = Avx.LoadVector256(vp + 24);
                             var w = Vector256.Create(w0[i]);
@@ -2540,10 +2654,10 @@ public static unsafe partial class CpuTensorOps
                         var oc = ob + headDim;
                         var c0 = Avx.LoadVector256(oc); var c1 = Avx.LoadVector256(oc + 8);
                         var c2 = Avx.LoadVector256(oc + 16); var c3 = Avx.LoadVector256(oc + 24);
-                        for (var i = 0; i < n; i++, vp += stride)
+                        for (var i = 0; i < n; i++, vp += rowStep)
                         {
-                            Sse.Prefetch1(vp + BlockPositions * stride);
-                            Sse.Prefetch1(vp + BlockPositions * stride + 16);
+                            Sse.Prefetch1(vp + pfStep);
+                            Sse.Prefetch1(vp + pfStep + 16);
                             var w = Vector256.Create(w0[i]);
                             a0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, a0);
                             a1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, a1);
@@ -2646,7 +2760,13 @@ public static unsafe partial class CpuTensorOps
         int kvLen,
         int swaWindow,
         float scale,
-        int threads)
+        int threads) =>
+        GqaAttentionSingle(q, (byte*)kCache, (byte*)vCache, KvCacheType.F32, attnOut, nHeads, nKvHeads, headDim, pos, kvLen, swaWindow, scale, threads);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void GqaAttentionSingle(
+        float* q, byte* kCache, byte* vCache, KvCacheType kvType, float* attnOut,
+        int nHeads, int nKvHeads, int headDim, int pos, int kvLen, int swaWindow, float scale, int threads)
     {
         var startPos = swaWindow > 0 ? Math.Max(0, pos - swaWindow + 1) : 0;
         var endPos = Math.Min(pos + 1, kvLen);
@@ -2659,13 +2779,13 @@ public static unsafe partial class CpuTensorOps
 
         var task = new GqaTask
         {
-            Q = q, KCache = kCache, VCache = vCache, AttnOut = attnOut,
+            Q = q, KCache = kCache, VCache = vCache, KvType = kvType, AttnOut = attnOut,
             NHeads = nHeads, HeadsPerKv = nHeads / nKvHeads, HeadDim = headDim,
             KvStride = nKvHeads * headDim, StartPos = startPos, EndPos = endPos, Scale = scale
         };
 
         // Shared-KV path: query heads grouped by KV head. The stack score buffer bounds the attended length.
-        if (attendLen <= 2048 && headDim % 32 == 0 && nHeads % nKvHeads == 0 && Avx2.IsSupported && Fma.IsSupported)
+        if (CanShareKv(headDim, attendLen) && nHeads % nKvHeads == 0)
         {
             task.UnitsPerKv = GqaUnitsPerKv(task.HeadsPerKv, nKvHeads);
             task.Units = task.UnitsPerKv * nKvHeads;
@@ -2694,7 +2814,11 @@ public static unsafe partial class CpuTensorOps
 
     private struct GqaPrefillTask
     {
-        public float* Q, KCache, VCache, AttnOut;
+        public float* Q, AttnOut;
+        public byte* KCache, VCache;
+        public KvCacheType KvType;
+        // Work items per token: query heads, or shared-KV units when UnitsPerKv > 0.
+        public int ItemsPerTok, UnitsPerKv;
         public int NHeads, HeadsPerKv, HeadDim, KvStride, StartPos, NTok, KvLen, SwaWindow;
         public float Scale;
         public long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
@@ -2704,7 +2828,7 @@ public static unsafe partial class CpuTensorOps
     private static void GqaPrefillWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(GqaPrefillTask*)state;
-        var total = s.NTok * s.NHeads;
+        var total = s.NTok * s.ItemsPerTok;
         var qDim = s.NHeads * s.HeadDim;
         const int Chunk = 4;
 
@@ -2717,8 +2841,8 @@ public static unsafe partial class CpuTensorOps
             for (var rev = c0; rev < c1; rev++)
             {
                 var idx = total - 1 - rev;
-                var t = idx / s.NHeads;
-                var h = idx - t * s.NHeads;
+                var t = idx / s.ItemsPerTok;
+                var item = idx - t * s.ItemsPerTok;
                 var pos = s.StartPos + t;
                 var sp = s.SwaWindow > 0 ? Math.Max(0, pos - s.SwaWindow + 1) : 0;
                 var ep = Math.Min(pos + 1, s.KvLen);
@@ -2727,6 +2851,8 @@ public static unsafe partial class CpuTensorOps
                     Q = s.Q + (long)t * qDim,
                     KCache = s.KCache,
                     VCache = s.VCache,
+                    KvType = s.KvType,
+                    UnitsPerKv = s.UnitsPerKv,
                     AttnOut = s.AttnOut + (long)t * qDim,
                     NHeads = s.NHeads,
                     HeadsPerKv = s.HeadsPerKv,
@@ -2736,7 +2862,8 @@ public static unsafe partial class CpuTensorOps
                     EndPos = ep,
                     Scale = s.Scale
                 };
-                ComputeGqaHead(ref sub, h);
+                if (s.UnitsPerKv > 0) ComputeGqaUnit(ref sub, item);
+                else ComputeGqaHead(ref sub, item);
             }
         }
     }
@@ -2756,28 +2883,42 @@ public static unsafe partial class CpuTensorOps
         int kvLen,
         int swaWindow,
         float scale,
-        int threads)
+        int threads) =>
+        GqaAttentionBatch(q, (byte*)kCache, (byte*)vCache, KvCacheType.F32, attnOut, nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void GqaAttentionBatch(
+        float* q, byte* kCache, byte* vCache, KvCacheType kvType, float* attnOut,
+        int nHeads, int nKvHeads, int headDim, int startPos, int nTok, int kvLen, int swaWindow, float scale, int threads)
     {
         if (nTok == 1)
         {
-            GqaAttentionSingle(q, kCache, vCache, attnOut, nHeads, nKvHeads, headDim, startPos, kvLen, swaWindow, scale, threads);
+            GqaAttentionSingle(q, kCache, vCache, kvType, attnOut, nHeads, nKvHeads, headDim, startPos, kvLen, swaWindow, scale, threads);
             return;
         }
 
         var task = new GqaPrefillTask
         {
-            Q = q, KCache = kCache, VCache = vCache, AttnOut = attnOut,
+            Q = q, KCache = kCache, VCache = vCache, KvType = kvType, AttnOut = attnOut, ItemsPerTok = nHeads,
             NHeads = nHeads, HeadsPerKv = nHeads / nKvHeads, HeadDim = headDim,
             KvStride = nKvHeads * headDim, StartPos = startPos, NTok = nTok,
             KvLen = kvLen, SwaWindow = swaWindow, Scale = scale, NextIdx = 0
         };
-        CpuWorkerPool.Shared.Run(Math.Min(Math.Max(1, threads), nTok * nHeads), &GqaPrefillWorker, &task);
+        // Query heads of one KV head share each decoded FP16 row.
+        var maxAttend = swaWindow > 0 ? Math.Min(swaWindow, kvLen) : kvLen;
+        if (kvType == KvCacheType.F16 && nHeads % nKvHeads == 0 && CanShareKv(headDim, maxAttend))
+        {
+            task.UnitsPerKv = (task.HeadsPerKv + 2) / 3;
+            task.ItemsPerTok = task.UnitsPerKv * nKvHeads;
+        }
+        CpuWorkerPool.Shared.Run(Math.Min(Math.Max(1, threads), nTok * task.ItemsPerTok), &GqaPrefillWorker, &task);
     }
 
     private struct GqaMultiSeqTask
     {
         public float* QBatch, AttnOutBatch;
-        public float** KCaches, VCaches;
+        public byte** KCaches, VCaches;
+        public KvCacheType* KvTypes;
         public int* Positions;
         public int BCount, NHeads, HeadsPerKv, HeadDim, KvStride, SwaWindow;
         public float Scale;
@@ -2799,6 +2940,7 @@ public static unsafe partial class CpuTensorOps
                 Q = s.QBatch + (long)b * qDim,
                 KCache = s.KCaches[b],
                 VCache = s.VCaches[b],
+                KvType = s.KvTypes[b],
                 AttnOut = s.AttnOutBatch + (long)b * qDim,
                 NHeads = s.NHeads,
                 HeadsPerKv = s.HeadsPerKv,
@@ -2815,13 +2957,13 @@ public static unsafe partial class CpuTensorOps
     /// <summary>Single-barrier parallel GQA causal attention across B independent sequences in lockstep batch decode.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void GqaAttentionMultiSeq(
-        float* qBatch, float** kCaches, float** vCaches, int* positions, float* attnOutBatch,
+        float* qBatch, byte** kCaches, byte** vCaches, KvCacheType* kvTypes, int* positions, float* attnOutBatch,
         int bCount, int nHeads, int nKvHeads, int headDim, int swaWindow, float scale, int threads)
     {
         var task = new GqaMultiSeqTask
         {
             QBatch = qBatch, AttnOutBatch = attnOutBatch,
-            KCaches = kCaches, VCaches = vCaches, Positions = positions,
+            KCaches = kCaches, VCaches = vCaches, KvTypes = kvTypes, Positions = positions,
             BCount = bCount, NHeads = nHeads, HeadsPerKv = nHeads / nKvHeads,
             HeadDim = headDim, KvStride = nKvHeads * headDim, SwaWindow = swaWindow, Scale = scale
         };

@@ -113,7 +113,7 @@ public sealed unsafe class LlmEngine : IDisposable
             seq.OnDisposeGpuSlot = _gpu.FreeSequenceSlot;
             return seq;
         }
-        return new LlmSequenceState(_hp, _maxContextTokens);
+        return new LlmSequenceState(_hp, _maxContextTokens, _kvCacheType);
     }
 
     /// <summary>Fork an existing sequence state (copies KV/recurrent state on GPU or CPU).</summary>
@@ -160,7 +160,7 @@ public sealed unsafe class LlmEngine : IDisposable
             seq.TokenCount = prefixTokens;
             return seq;
         }
-        return LlmSequenceState.DeserializeCheckpoint(_hp, _maxContextTokens, snapshot);
+        return LlmSequenceState.DeserializeCheckpoint(_hp, _maxContextTokens, snapshot, _kvCacheType);
     }
 
     /// <summary>Process one or more tokens for <paramref name="seq"/>, optionally computing output logits for the final token.</summary>
@@ -594,11 +594,11 @@ public sealed unsafe class LlmEngine : IDisposable
                     Buffer.MemoryCopy(kPtr, vPtr, (long)nTok * kvDim * 4, (long)nTok * kvDim * 4);
 
                 var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
-                fixed (float* kCachePtr = kvLayer.K)
-                fixed (float* vCachePtr = kvLayer.V)
+                fixed (byte* kCachePtr = &kvLayer.KData)
+                fixed (byte* vCachePtr = &kvLayer.VData)
                 {
                     CpuTensorOps.ApplyQkNormRopeAndStoreKv(
-                        qPtr, kPtr, vPtr, kCachePtr, vCachePtr,
+                        qPtr, kPtr, vPtr, kCachePtr, vCachePtr, kvLayer.Type,
                         qNormW, kNormW, isGemma4,
                         nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
                         _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
@@ -636,8 +636,8 @@ public sealed unsafe class LlmEngine : IDisposable
         }
 
         // 3. Causal GQA/SWA Attention (single-barrier across all tokens and heads during prefill!)
-        fixed (float* kCachePtr = kvLayer.K)
-        fixed (float* vCachePtr = kvLayer.V)
+        fixed (byte* kCachePtr = &kvLayer.KData)
+        fixed (byte* vCachePtr = &kvLayer.VData)
         {
             var kvLen = startPos + nTok;
             if (nTok < PackedGemm.MinTokens)
@@ -645,13 +645,13 @@ public sealed unsafe class LlmEngine : IDisposable
                 // A small batch has the bits of single-token decode, thus it uses the attention of single-token decode.
                 for (var t = 0; t < nTok; t++)
                     CpuTensorOps.GqaAttentionSingle(
-                        qPtr + (long)t * qDim, kCachePtr, vCachePtr, attnOutPtr + (long)t * qDim,
+                        qPtr + (long)t * qDim, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr + (long)t * qDim,
                         nHeads, nKvHeads, headDim, startPos + t, kvLen, swaWindow, scale, threads);
             }
             else
             {
                 CpuTensorOps.GqaAttentionBatch(
-                    qPtr, kCachePtr, vCachePtr, attnOutPtr,
+                    qPtr, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr,
                     nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
             }
         }
@@ -739,7 +739,6 @@ public sealed unsafe class LlmEngine : IDisposable
         }
 
         var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
-        var kvBytes = kvDim * 4L;
         fixed (float* cosPtr = cosArr)
         fixed (float* sinPtr = sinArr)
         {
@@ -768,12 +767,11 @@ public sealed unsafe class LlmEngine : IDisposable
                     CpuTensorOps.ApplyRoPEWithTables(kB, nKvHeads, headDim, half, _hp.RopeMode, cP, sP);
 
                     var kvLayer = seqs[b].KvLayers[il];
-                    var dstOff = (long)positions[b] * kvDim;
-                    fixed (float* kc = kvLayer.K)
-                    fixed (float* vc = kvLayer.V)
+                    fixed (byte* kc = &kvLayer.KData)
+                    fixed (byte* vc = &kvLayer.VData)
                     {
-                        Buffer.MemoryCopy(kB, kc + dstOff, kvBytes, kvBytes);
-                        Buffer.MemoryCopy(vB, vc + dstOff, kvBytes, kvBytes);
+                        CpuTensorOps.StoreKvRow(kB, kc, kvLayer.Type, positions[b], kvDim);
+                        CpuTensorOps.StoreKvRow(vB, vc, kvLayer.Type, positions[b], kvDim);
                     }
                 }
             }
@@ -784,12 +782,13 @@ public sealed unsafe class LlmEngine : IDisposable
         fixed (int* posPtr = positions)
         {
             const int MaxPinChunk = 32;
-            float** kPtrs = stackalloc float*[MaxPinChunk];
-            float** vPtrs = stackalloc float*[MaxPinChunk];
+            byte** kPtrs = stackalloc byte*[MaxPinChunk];
+            byte** vPtrs = stackalloc byte*[MaxPinChunk];
+            KvCacheType* kvTypes = stackalloc KvCacheType[MaxPinChunk];
             for (var b0 = 0; b0 < bCount; b0 += MaxPinChunk)
             {
                 var cnt = Math.Min(MaxPinChunk, bCount - b0);
-                RunGqaMultiSeqPinned(seqs, effLayer, b0, 0, cnt, kPtrs, vPtrs, posPtr + b0,
+                RunGqaMultiSeqPinned(seqs, effLayer, b0, 0, cnt, kPtrs, vPtrs, kvTypes, posPtr + b0,
                     qPtr + (long)b0 * qDim, attnOutPtr + (long)b0 * qDim,
                     nHeads, nKvHeads, headDim, swaWindow, scale, threads);
             }
@@ -803,23 +802,24 @@ public sealed unsafe class LlmEngine : IDisposable
 
     private static void RunGqaMultiSeqPinned(
         IReadOnlyList<LlmSequenceState> seqs, int effLayer, int seqOffset, int localIdx, int count,
-        float** kPtrs, float** vPtrs, int* posPtr,
+        byte** kPtrs, byte** vPtrs, KvCacheType* kvTypes, int* posPtr,
         float* qPtr, float* attnOutPtr,
         int nHeads, int nKvHeads, int headDim, int swaWindow, float scale, int threads)
     {
         if (localIdx == count)
         {
-            CpuTensorOps.GqaAttentionMultiSeq(qPtr, kPtrs, vPtrs, posPtr, attnOutPtr,
+            CpuTensorOps.GqaAttentionMultiSeq(qPtr, kPtrs, vPtrs, kvTypes, posPtr, attnOutPtr,
                 count, nHeads, nKvHeads, headDim, swaWindow, scale, threads);
             return;
         }
         var kv = seqs[seqOffset + localIdx].KvLayers[effLayer];
-        fixed (float* kc = kv.K)
-        fixed (float* vc = kv.V)
+        fixed (byte* kc = &kv.KData)
+        fixed (byte* vc = &kv.VData)
         {
             kPtrs[localIdx] = kc;
             vPtrs[localIdx] = vc;
-            RunGqaMultiSeqPinned(seqs, effLayer, seqOffset, localIdx + 1, count, kPtrs, vPtrs, posPtr,
+            kvTypes[localIdx] = kv.Type;
+            RunGqaMultiSeqPinned(seqs, effLayer, seqOffset, localIdx + 1, count, kPtrs, vPtrs, kvTypes, posPtr,
                 qPtr, attnOutPtr, nHeads, nKvHeads, headDim, swaWindow, scale, threads);
         }
     }

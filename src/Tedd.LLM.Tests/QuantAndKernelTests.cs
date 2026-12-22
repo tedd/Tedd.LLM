@@ -5,6 +5,7 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Kernels;
+using Tedd.LLM.Model;
 using Xunit;
 
 namespace Tedd.LLM.Tests;
@@ -592,13 +593,14 @@ public sealed unsafe class QuantAndKernelTests
         fixed (float* k0 = kCaches[0], k1 = kCaches[1], k2 = kCaches[2], k3 = kCaches[3])
         fixed (float* v0 = vCaches[0], v1 = vCaches[1], v2 = vCaches[2], v3 = vCaches[3])
         {
-            float** kp = stackalloc float*[4];
-            float** vp = stackalloc float*[4];
-            kp[0] = k0; kp[1] = k1; kp[2] = k2; kp[3] = k3;
-            vp[0] = v0; vp[1] = v1; vp[2] = v2; vp[3] = v3;
-            CpuTensorOps.GqaAttentionMultiSeq(pQ, kp, vp, pPos, pOM, bCount, nHeads, nKvHeads, headDim, swaWindow: 8, scale, threads: 4);
+            byte** kp = stackalloc byte*[4];
+            byte** vp = stackalloc byte*[4];
+            var types = stackalloc KvCacheType[4]; // all F32
+            kp[0] = (byte*)k0; kp[1] = (byte*)k1; kp[2] = (byte*)k2; kp[3] = (byte*)k3;
+            vp[0] = (byte*)v0; vp[1] = (byte*)v1; vp[2] = (byte*)v2; vp[3] = (byte*)v3;
+            CpuTensorOps.GqaAttentionMultiSeq(pQ, kp, vp, types, pPos, pOM, bCount, nHeads, nKvHeads, headDim, swaWindow: 8, scale, threads: 4);
             for (var b = 0; b < bCount; b++)
-                CpuTensorOps.GqaAttentionSingle(pQ + b * nHeads * headDim, kp[b], vp[b], pOR + b * nHeads * headDim, nHeads, nKvHeads, headDim, positions[b], positions[b] + 1, swaWindow: 8, scale, threads: 1);
+                CpuTensorOps.GqaAttentionSingle(pQ + b * nHeads * headDim, (float*)kp[b], (float*)vp[b], pOR + b * nHeads * headDim, nHeads, nKvHeads, headDim, positions[b], positions[b] + 1, swaWindow: 8, scale, threads: 1);
         }
         for (var i = 0; i < outMulti.Length; i++)
             Assert.True(MathF.Abs(outMulti[i] - outRef[i]) < 1e-5f, $"MultiSeq GQA mismatch at {i}: {outMulti[i]} vs {outRef[i]}");

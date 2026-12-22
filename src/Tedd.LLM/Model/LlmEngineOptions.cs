@@ -48,7 +48,16 @@ public sealed class LlmEngineOptions
     public KvCacheType? KvCacheType { get; init; }
 
     /// <summary>KV cache element type after <see cref="Compatibility"/> is applied.</summary>
-    public KvCacheType EffectiveKvCacheType => KvCacheType ?? GetDefaultKvCacheType(Compatibility);
+    public KvCacheType EffectiveKvCacheType
+    {
+        get
+        {
+            var type = KvCacheType ?? GetDefaultKvCacheType(Compatibility);
+            return type is Model.KvCacheType.F32 or Model.KvCacheType.F16
+                ? type
+                : throw new ArgumentOutOfRangeException(nameof(KvCacheType), type, "Unsupported KV cache type.");
+        }
+    }
 
     /// <summary>Default KV cache element type of <paramref name="compatibility"/>.</summary>
     public static KvCacheType GetDefaultKvCacheType(LlmCompatibility compatibility) => compatibility switch
