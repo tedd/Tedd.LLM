@@ -719,7 +719,8 @@ footer div { display: flex; flex-wrap: wrap; gap: .7rem 1.5rem; }
   .bar-row { grid-template-columns: 122px minmax(0, 1fr) 58px; gap: .45rem; font-size: .7rem; }
   .stage-tag { grid-column: 2; justify-self: start; }
   .diagram-result, .source-note, .results-heading { align-items: flex-start; flex-direction: column; }
-  nav .nav-cta { display: none; }
+  nav a:not(.nav-cta) { display: none; }
+  nav .nav-cta { padding: .48rem .8rem; font-size: .74rem; }
   footer { align-items: flex-start; flex-direction: column; }
 }
 @media (prefers-reduced-motion: reduce) {
