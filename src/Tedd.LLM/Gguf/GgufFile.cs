@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Tedd.LLM.Gguf;
@@ -299,6 +300,42 @@ public sealed unsafe class GgufFile : IDisposable
         _ => throw new InvalidDataException($"Unknown GGUF metadata value type {(uint)type}.")
     };
 
+    private static T[] ReadPrimitiveArray<T>(byte* ptr, long len, ref long pos, int count) where T : unmanaged
+    {
+        var bytes = (long)count * sizeof(T);
+        Ensure(pos, bytes, len);
+        if (count == 0) return [];
+        var arr = GC.AllocateUninitializedArray<T>(count);
+        if (BitConverter.IsLittleEndian)
+        {
+            fixed (T* dst = arr)
+                Buffer.MemoryCopy(ptr + pos, dst, bytes, bytes);
+        }
+        else
+        {
+            var src = new ReadOnlySpan<byte>(ptr + pos, checked((int)bytes));
+            var dstBytes = MemoryMarshal.AsBytes(arr.AsSpan());
+            src.CopyTo(dstBytes);
+            if (sizeof(T) == 2)
+            {
+                var s = MemoryMarshal.Cast<T, ushort>(arr.AsSpan());
+                for (var i = 0; i < s.Length; i++) s[i] = BinaryPrimitives.ReverseEndianness(s[i]);
+            }
+            else if (sizeof(T) == 4)
+            {
+                var s = MemoryMarshal.Cast<T, uint>(arr.AsSpan());
+                for (var i = 0; i < s.Length; i++) s[i] = BinaryPrimitives.ReverseEndianness(s[i]);
+            }
+            else if (sizeof(T) == 8)
+            {
+                var s = MemoryMarshal.Cast<T, ulong>(arr.AsSpan());
+                for (var i = 0; i < s.Length; i++) s[i] = BinaryPrimitives.ReverseEndianness(s[i]);
+            }
+        }
+        pos += bytes;
+        return arr;
+    }
+
     private static object ReadArray(byte* ptr, long len, ref long pos)
     {
         var elemType = (GgufValueType)ReadU32(ptr, len, ref pos);
@@ -306,105 +343,56 @@ public sealed unsafe class GgufFile : IDisposable
         switch (elemType)
         {
             case GgufValueType.UInt8:
-            {
-                Ensure(pos, count, len);
-                var arr = new byte[count];
-                new ReadOnlySpan<byte>(ptr + pos, count).CopyTo(arr);
-                pos += count;
-                return arr;
-            }
+                return ReadPrimitiveArray<byte>(ptr, len, ref pos, count);
             case GgufValueType.Int8:
-            {
-                Ensure(pos, count, len);
-                var arr = new sbyte[count];
-                for (var i = 0; i < count; i++) arr[i] = unchecked((sbyte)ptr[pos + i]);
-                pos += count;
-                return arr;
-            }
+                return ReadPrimitiveArray<sbyte>(ptr, len, ref pos, count);
             case GgufValueType.Bool:
             {
                 Ensure(pos, count, len);
-                var arr = new bool[count];
-                for (var i = 0; i < count; i++) arr[i] = ptr[pos + i] != 0;
+                var arr = GC.AllocateUninitializedArray<bool>(count);
+                var src = ptr + pos;
+                for (var i = 0; i < count; i++) arr[i] = src[i] != 0;
                 pos += count;
                 return arr;
             }
             case GgufValueType.UInt16:
-            {
-                var bytes = (long)count * 2;
-                Ensure(pos, bytes, len);
-                var arr = new ushort[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 2, 2));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<ushort>(ptr, len, ref pos, count);
             case GgufValueType.Int16:
-            {
-                var bytes = (long)count * 2;
-                Ensure(pos, bytes, len);
-                var arr = new short[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadInt16LittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 2, 2));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<short>(ptr, len, ref pos, count);
             case GgufValueType.UInt32:
-            {
-                var bytes = (long)count * 4;
-                Ensure(pos, bytes, len);
-                var arr = new uint[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 4, 4));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<uint>(ptr, len, ref pos, count);
             case GgufValueType.Int32:
-            {
-                var bytes = (long)count * 4;
-                Ensure(pos, bytes, len);
-                var arr = new int[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 4, 4));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<int>(ptr, len, ref pos, count);
             case GgufValueType.Float32:
-            {
-                var bytes = (long)count * 4;
-                Ensure(pos, bytes, len);
-                var arr = new float[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadSingleLittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 4, 4));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<float>(ptr, len, ref pos, count);
             case GgufValueType.UInt64:
-            {
-                var bytes = (long)count * 8;
-                Ensure(pos, bytes, len);
-                var arr = new ulong[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 8, 8));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<ulong>(ptr, len, ref pos, count);
             case GgufValueType.Int64:
-            {
-                var bytes = (long)count * 8;
-                Ensure(pos, bytes, len);
-                var arr = new long[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 8, 8));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<long>(ptr, len, ref pos, count);
             case GgufValueType.Float64:
-            {
-                var bytes = (long)count * 8;
-                Ensure(pos, bytes, len);
-                var arr = new double[count];
-                for (var i = 0; i < count; i++) arr[i] = BinaryPrimitives.ReadDoubleLittleEndian(new ReadOnlySpan<byte>(ptr + pos + (long)i * 8, 8));
-                pos += bytes;
-                return arr;
-            }
+                return ReadPrimitiveArray<double>(ptr, len, ref pos, count);
             case GgufValueType.String:
             {
+                if (count == 0) return Array.Empty<string>();
                 var arr = new string[count];
-                for (var i = 0; i < count; i++) arr[i] = ReadString(ptr, len, ref pos);
+                var cur = ptr + pos;
+                var end = ptr + len;
+                var utf8 = Encoding.UTF8;
+                for (var i = 0; i < count; i++)
+                {
+                    if ((nuint)(end - cur) < 8)
+                        throw new EndOfStreamException($"Unexpected end of GGUF file at offset {cur - ptr} (needed 8 bytes, file length {len}).");
+                    var ulen = BitConverter.IsLittleEndian
+                        ? Unsafe.ReadUnaligned<ulong>(cur)
+                        : BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(cur));
+                    cur += 8;
+                    var byteLen = checked((int)ulen);
+                    if ((nuint)(end - cur) < (nuint)byteLen)
+                        throw new EndOfStreamException($"Unexpected end of GGUF file at offset {cur - ptr} (needed {byteLen} bytes, file length {len}).");
+                    arr[i] = byteLen == 0 ? string.Empty : utf8.GetString(cur, byteLen);
+                    cur += byteLen;
+                }
+                pos = cur - ptr;
                 return arr;
             }
             default:

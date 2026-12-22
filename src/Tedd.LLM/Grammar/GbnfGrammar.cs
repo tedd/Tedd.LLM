@@ -3,6 +3,7 @@
 // Design intent: replaces llama.cpp's native GBNF sampler with zero P/Invoke overhead while supporting arbitrary GBNF rules including structured JSON grammars.
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Tedd.LLM.Grammar;
@@ -23,13 +24,121 @@ public sealed class GbnfGrammar
 
     internal readonly record struct Element(ElementType Type, uint Value);
 
+    internal readonly struct CharClassInfo
+    {
+        public readonly ulong AsciiLo;
+        public readonly ulong AsciiHi;
+        public readonly int NextOffset;
+        public readonly bool AcceptsNonAscii;
+        public readonly bool HasNonAsciiRanges;
+        public readonly bool Negated;
+
+        public CharClassInfo(ulong asciiLo, ulong asciiHi, int nextOffset, bool acceptsNonAscii, bool hasNonAsciiRanges, bool negated)
+        {
+            AsciiLo = asciiLo;
+            AsciiHi = asciiHi;
+            NextOffset = nextOffset;
+            AcceptsNonAscii = acceptsNonAscii;
+            HasNonAsciiRanges = hasNonAsciiRanges;
+            Negated = negated;
+        }
+    }
+
     internal readonly Element[][] Rules;
+    internal readonly CharClassInfo[][] CharClasses;
+    internal readonly int[][] RuleAlts;
     internal readonly int RootRuleId;
+    internal readonly GbnfState.StackArena RootStacks;
+    internal readonly ulong RootAsciiLo;
+    internal readonly ulong RootAsciiHi;
+    internal readonly bool RootAcceptsNonAscii;
+    internal readonly bool RootAcceptsEnd;
 
     private GbnfGrammar(Element[][] rules, int rootRuleId)
     {
         Rules = rules;
         RootRuleId = rootRuleId;
+        var ruleCount = rules.Length;
+        CharClasses = new CharClassInfo[ruleCount][];
+        RuleAlts = new int[ruleCount][];
+
+        var altsScratch = new List<int>(8);
+        for (var r = 0; r < ruleCount; r++)
+        {
+            var rule = rules[r];
+            var cc = new CharClassInfo[rule.Length];
+            CharClasses[r] = cc;
+
+            // Precompute all alternative start offsets for O(1) RuleRef expansion.
+            altsScratch.Clear();
+            var off = 0;
+            while (true)
+            {
+                altsScratch.Add(off);
+                while (rule[off].Type is not (ElementType.Alt or ElementType.End)) off++;
+                if (rule[off].Type == ElementType.End) break;
+                off++;
+            }
+            RuleAlts[r] = altsScratch.ToArray();
+
+            // Precompute 128-bit ASCII bitmasks & nextOffsets for every Char/CharNot element.
+            for (var i = 0; i < rule.Length; i++)
+            {
+                var t = rule[i].Type;
+                if (t is not (ElementType.Char or ElementType.CharNot)) continue;
+                var negated = t == ElementType.CharNot;
+                ulong lo = 0, hi = 0;
+                var hasNonAscii = false;
+                var idx = i;
+                while (idx < rule.Length)
+                {
+                    var e = rule[idx];
+                    if (idx > i && e.Type != ElementType.CharAlt) break;
+                    var start = e.Value;
+                    var end = start;
+                    if (idx + 1 < rule.Length && rule[idx + 1].Type == ElementType.CharRngUpper)
+                    {
+                        end = rule[idx + 1].Value;
+                        idx += 2;
+                    }
+                    else idx++;
+
+                    if (start < 128)
+                    {
+                        var asciiEnd = Math.Min(end, 127u);
+                        for (var c = start; c <= asciiEnd; c++)
+                        {
+                            if (c < 64) lo |= 1UL << (int)c;
+                            else hi |= 1UL << (int)(c - 64);
+                        }
+                    }
+                    if (end >= 128) hasNonAscii = true;
+                }
+                if (negated)
+                    cc[i] = new CharClassInfo(~lo, ~hi, idx, acceptsNonAscii: true, hasNonAsciiRanges: hasNonAscii, negated: true);
+                else
+                    cc[i] = new CharClassInfo(lo, hi, idx, acceptsNonAscii: hasNonAscii, hasNonAsciiRanges: hasNonAscii, negated: false);
+            }
+        }
+
+        // Pre-expand root stacks and first-char mask once so GbnfState.Reset() is a single flat array copy.
+        var rootStacks = new GbnfState.StackArena(16, 64);
+        var work = new GbnfState.StackArena(16, 64);
+        var rootAlts = RuleAlts[rootRuleId];
+        var rootRule = rules[rootRuleId];
+        Span<int> seed = stackalloc int[1];
+        for (var a = 0; a < rootAlts.Length; a++)
+        {
+            var altOff = rootAlts[a];
+            if (rootRule[altOff].Type != ElementType.End)
+            {
+                seed[0] = (rootRuleId << 20) | altOff;
+                GbnfState.ExpandStackStatic(rules, RuleAlts, seed, rootStacks, work);
+            }
+        }
+        GbnfState.DeduplicateArena(rootStacks);
+        GbnfState.ComputeFirstCharMaskStatic(CharClasses, rootStacks, out RootAsciiLo, out RootAsciiHi, out RootAcceptsNonAscii, out RootAcceptsEnd);
+        RootStacks = rootStacks;
     }
 
     /// <summary>Parse and compile a GBNF grammar string with the given root rule name.</summary>
@@ -411,13 +520,208 @@ public sealed class GbnfGrammar
     }
 }
 
-/// <summary>Mutable incremental grammar acceptance state supporting fast token probing, cloning, and reset.</summary>
+/// <summary>Mutable incremental grammar acceptance state supporting zero-allocation token probing, cloning, and reset.</summary>
 public sealed class GbnfState
 {
     // Each stack frame packs (RuleId << 20) | Offset into a single int for compact cache-friendly copying.
     private const int OffsetMask = (1 << 20) - 1;
+
+    internal sealed class StackArena
+    {
+        public int[] Frames;
+        public int[] Offsets;
+        public int[] Lengths;
+        public ulong[] Hashes;
+        public int StackCount;
+        public int FrameCount;
+
+        public StackArena(int stackCap = 16, int frameCap = 64)
+        {
+            Frames = new int[frameCap];
+            Offsets = new int[stackCap];
+            Lengths = new int[stackCap];
+            Hashes = new ulong[stackCap];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Clear()
+        {
+            StackCount = 0;
+            FrameCount = 0;
+        }
+
+        public void CopyFrom(StackArena src)
+        {
+            var sc = src.StackCount;
+            var fc = src.FrameCount;
+            if (Offsets.Length < sc)
+            {
+                var newCap = Math.Max(sc, Offsets.Length * 2);
+                Offsets = new int[newCap];
+                Lengths = new int[newCap];
+                Hashes = new ulong[newCap];
+            }
+            if (Frames.Length < fc)
+                Frames = new int[Math.Max(fc, Frames.Length * 2)];
+            if (fc > 0) Array.Copy(src.Frames, 0, Frames, 0, fc);
+            if (sc > 0)
+            {
+                Array.Copy(src.Offsets, 0, Offsets, 0, sc);
+                Array.Copy(src.Lengths, 0, Lengths, 0, sc);
+                Array.Copy(src.Hashes, 0, Hashes, 0, sc);
+            }
+            StackCount = sc;
+            FrameCount = fc;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EnsureStackSlot()
+        {
+            if (StackCount == Offsets.Length) GrowStacks();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowStacks()
+        {
+            var newCap = Offsets.Length * 2;
+            Array.Resize(ref Offsets, newCap);
+            Array.Resize(ref Lengths, newCap);
+            Array.Resize(ref Hashes, newCap);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EnsureFrames(int extra)
+        {
+            if (FrameCount + extra > Frames.Length) GrowFrames(FrameCount + extra);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowFrames(int needed)
+        {
+            var newCap = Frames.Length * 2;
+            while (newCap < needed) newCap *= 2;
+            Array.Resize(ref Frames, newCap);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushRaw(ReadOnlySpan<int> frames)
+        {
+            var len = frames.Length;
+            EnsureStackSlot();
+            EnsureFrames(len);
+            var off = FrameCount;
+            frames.CopyTo(Frames.AsSpan(off, len));
+            var idx = StackCount++;
+            Offsets[idx] = off;
+            Lengths[idx] = len;
+            FrameCount = off + len;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushRawWithAppend(ReadOnlySpan<int> prefix, int extraFrame)
+        {
+            var len = prefix.Length;
+            EnsureStackSlot();
+            EnsureFrames(len + 1);
+            var off = FrameCount;
+            prefix.CopyTo(Frames.AsSpan(off, len));
+            Frames[off + len] = extraFrame;
+            var idx = StackCount++;
+            Offsets[idx] = off;
+            Lengths[idx] = len + 1;
+            FrameCount = off + len + 1;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushEmpty()
+        {
+            EnsureStackSlot();
+            var idx = StackCount++;
+            Offsets[idx] = FrameCount;
+            Lengths[idx] = 0;
+            Hashes[idx] = 14695981039346656037UL;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Push(ReadOnlySpan<int> frames)
+        {
+            var len = frames.Length;
+            EnsureStackSlot();
+            EnsureFrames(len);
+            var off = FrameCount;
+            var hash = 14695981039346656037UL;
+            ref int dst = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Frames), (nuint)off);
+            ref int src = ref MemoryMarshal.GetReference(frames);
+            for (var i = 0; i < len; i++)
+            {
+                var f = Unsafe.Add(ref src, (nuint)i);
+                Unsafe.Add(ref dst, (nuint)i) = f;
+                hash = (hash ^ (uint)f) * 1099511628211UL;
+            }
+            var idx = StackCount++;
+            Offsets[idx] = off;
+            Lengths[idx] = len;
+            Hashes[idx] = hash;
+            FrameCount = off + len;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushWithAppend(ReadOnlySpan<int> prefix, int extraFrame)
+        {
+            var len = prefix.Length;
+            EnsureStackSlot();
+            EnsureFrames(len + 1);
+            var off = FrameCount;
+            var hash = 14695981039346656037UL;
+            ref int dst = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Frames), (nuint)off);
+            ref int src = ref MemoryMarshal.GetReference(prefix);
+            for (var i = 0; i < len; i++)
+            {
+                var f = Unsafe.Add(ref src, (nuint)i);
+                Unsafe.Add(ref dst, (nuint)i) = f;
+                hash = (hash ^ (uint)f) * 1099511628211UL;
+            }
+            Unsafe.Add(ref dst, (nuint)len) = extraFrame;
+            hash = (hash ^ (uint)extraFrame) * 1099511628211UL;
+            var idx = StackCount++;
+            Offsets[idx] = off;
+            Lengths[idx] = len + 1;
+            Hashes[idx] = hash;
+            FrameCount = off + len + 1;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void PushWithTopReplaced(ReadOnlySpan<int> frames, int newTop)
+        {
+            var len = frames.Length;
+            EnsureStackSlot();
+            EnsureFrames(len);
+            var off = FrameCount;
+            var hash = 14695981039346656037UL;
+            ref int dst = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Frames), (nuint)off);
+            ref int src = ref MemoryMarshal.GetReference(frames);
+            var last = len - 1;
+            for (var i = 0; i < last; i++)
+            {
+                var f = Unsafe.Add(ref src, (nuint)i);
+                Unsafe.Add(ref dst, (nuint)i) = f;
+                hash = (hash ^ (uint)f) * 1099511628211UL;
+            }
+            Unsafe.Add(ref dst, (nuint)last) = newTop;
+            hash = (hash ^ (uint)newTop) * 1099511628211UL;
+            var idx = StackCount++;
+            Offsets[idx] = off;
+            Lengths[idx] = len;
+            Hashes[idx] = hash;
+            FrameCount = off + len;
+        }
+    }
+
     private readonly GbnfGrammar _grammar;
-    private List<int[]> _stacks;
+    private StackArena _cur;
+    private StackArena _probeA;
+    private StackArena _probeB;
+    private StackArena _work;
     private ulong _asciiLo;
     private ulong _asciiHi;
     private bool _acceptsNonAscii;
@@ -428,16 +732,21 @@ public sealed class GbnfState
     internal GbnfState(GbnfGrammar grammar)
     {
         _grammar = grammar;
-        _stacks = new List<int[]>(16);
+        _cur = new StackArena(16, 64);
+        _probeA = new StackArena(16, 64);
+        _probeB = new StackArena(16, 64);
+        _work = new StackArena(16, 64);
         Reset();
     }
 
-    private GbnfState(GbnfGrammar grammar, List<int[]> stacks, ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool acceptsEnd, int pendingNeeded, uint pendingCp)
+    private GbnfState(GbnfGrammar grammar, StackArena cur, ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool acceptsEnd, int pendingNeeded, uint pendingCp)
     {
         _grammar = grammar;
-        _stacks = new List<int[]>(stacks.Count);
-        for (var i = 0; i < stacks.Count; i++)
-            _stacks.Add((int[])stacks[i].Clone());
+        _cur = new StackArena(Math.Max(16, cur.StackCount), Math.Max(64, cur.FrameCount));
+        _cur.CopyFrom(cur);
+        _probeA = new StackArena(16, 64);
+        _probeB = new StackArena(16, 64);
+        _work = new StackArena(16, 64);
         _asciiLo = asciiLo;
         _asciiHi = asciiHi;
         _acceptsNonAscii = acceptsNonAscii;
@@ -449,34 +758,33 @@ public sealed class GbnfState
     /// <summary>True if the current grammar state can validly terminate (end-of-generation).</summary>
     public bool CanTerminate => _pendingUtf8Needed == 0 && _acceptsEnd;
 
-    /// <summary>Clone this grammar state for an independent concurrent batch slot without reparsing GBNF.</summary>
-    public GbnfState Clone() => new(_grammar, _stacks, _asciiLo, _asciiHi, _acceptsNonAscii, _acceptsEnd, _pendingUtf8Needed, _pendingUtf8Codepoint);
+    internal bool IsAligned => _pendingUtf8Needed == 0;
+    internal ulong AsciiLo => _asciiLo;
+    internal ulong AsciiHi => _asciiHi;
+    internal bool AcceptsNonAscii => _acceptsNonAscii;
 
-    /// <summary>Reset grammar state back to the root rule.</summary>
+    /// <summary>Clone this grammar state for an independent concurrent batch slot without reparsing GBNF.</summary>
+    public GbnfState Clone() => new(_grammar, _cur, _asciiLo, _asciiHi, _acceptsNonAscii, _acceptsEnd, _pendingUtf8Needed, _pendingUtf8Codepoint);
+
+    /// <summary>Reset grammar state back to the root rule in O(1) via pre-expanded grammar cache.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Reset()
     {
-        _stacks.Clear();
+        _cur.CopyFrom(_grammar.RootStacks);
+        _asciiLo = _grammar.RootAsciiLo;
+        _asciiHi = _grammar.RootAsciiHi;
+        _acceptsNonAscii = _grammar.RootAcceptsNonAscii;
+        _acceptsEnd = _grammar.RootAcceptsEnd;
         _pendingUtf8Needed = 0;
         _pendingUtf8Codepoint = 0;
-        var rootRule = _grammar.Rules[_grammar.RootRuleId];
-        var offset = 0;
-        while (true)
-        {
-            if (rootRule[offset].Type != GbnfGrammar.ElementType.End)
-                ExpandStack([Pack(_grammar.RootRuleId, offset)], _stacks);
-            while (rootRule[offset].Type is not (GbnfGrammar.ElementType.Alt or GbnfGrammar.ElementType.End))
-                offset++;
-            if (rootRule[offset].Type == GbnfGrammar.ElementType.End) break;
-            offset++;
-        }
-        RecomputeFirstCharMask();
     }
 
     /// <summary>Test whether appending raw UTF-8 token bytes <paramref name="utf8"/> keeps at least one valid grammar path alive.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool CanAcceptUtf8(ReadOnlySpan<byte> utf8)
     {
-        if (utf8.IsEmpty) return _stacks.Count > 0 || _acceptsEnd;
+        var len = utf8.Length;
+        if (len == 0) return _cur.StackCount > 0 || _acceptsEnd;
 
         // Ultra-fast first-byte bitmap check when aligned on a UTF-8 codepoint boundary.
         if (_pendingUtf8Needed == 0)
@@ -486,27 +794,32 @@ public sealed class GbnfState
             else if (b0 < 128) { if ((_asciiHi & (1UL << (b0 - 64))) == 0) return false; }
             else if (!_acceptsNonAscii) return false;
 
-            // Fast single-ASCII-byte token path (avoids allocating a probe stack list!).
-            if (utf8.Length == 1 && b0 < 128)
+            // Fast single-ASCII-byte token path (zero stepping!).
+            if (len == 1 && b0 < 128)
                 return true;
         }
 
-        // Multi-byte token: step through decoded codepoints on a cloned stack set.
-        var probeStacks = _stacks;
+        // Multi-byte token: ping-pong between preallocated _probeA and _probeB with 0 heap allocations!
+        var src = _cur;
+        var dst = _probeA;
         var owned = false;
         var needed = _pendingUtf8Needed;
         var cp = _pendingUtf8Codepoint;
 
-        for (var i = 0; i < utf8.Length; i++)
+        ref byte utf8Ref = ref MemoryMarshal.GetReference(utf8);
+        for (var i = 0; i < len; i++)
         {
-            var b = utf8[i];
+            var b = Unsafe.Add(ref utf8Ref, (nuint)i);
             if (needed == 0)
             {
                 if (b < 0x80)
                 {
-                    probeStacks = StepCodepoint(probeStacks, b, out _);
+                    var isLastByte = i == len - 1;
+                    StepCodepointArena(src, dst, b, deduplicate: !isLastByte, out _);
+                    if (dst.StackCount == 0) return false;
+                    src = dst;
+                    dst = ReferenceEquals(dst, _probeA) ? _probeB : _probeA;
                     owned = true;
-                    if (probeStacks.Count == 0) return false;
                 }
                 else if ((b & 0xE0) == 0xC0) { cp = (uint)(b & 0x1F); needed = 1; }
                 else if ((b & 0xF0) == 0xE0) { cp = (uint)(b & 0x0F); needed = 2; }
@@ -520,35 +833,38 @@ public sealed class GbnfState
                 needed--;
                 if (needed == 0)
                 {
-                    probeStacks = StepCodepoint(probeStacks, cp, out _);
+                    var isLastByte = i == len - 1;
+                    StepCodepointArena(src, dst, cp, deduplicate: !isLastByte, out _);
+                    if (dst.StackCount == 0) return false;
+                    src = dst;
+                    dst = ReferenceEquals(dst, _probeA) ? _probeB : _probeA;
                     owned = true;
-                    if (probeStacks.Count == 0) return false;
                 }
             }
         }
 
-        // If a partial multi-byte UTF-8 sequence is still in flight, allow it only if non-ASCII characters are accepted next.
         if (needed > 0)
-        {
-            if (owned) return AnyAcceptsNonAscii(probeStacks);
-            return _acceptsNonAscii;
-        }
+            return owned ? AnyAcceptsNonAscii(src) : _acceptsNonAscii;
         return true;
     }
 
     /// <summary>Advance this grammar state by consuming raw UTF-8 bytes <paramref name="utf8"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void AcceptUtf8(ReadOnlySpan<byte> utf8)
     {
-        if (utf8.IsEmpty) return;
+        var len = utf8.Length;
+        if (len == 0) return;
 
-        for (var i = 0; i < utf8.Length; i++)
+        ref byte utf8Ref = ref MemoryMarshal.GetReference(utf8);
+        for (var i = 0; i < len; i++)
         {
-            var b = utf8[i];
+            var b = Unsafe.Add(ref utf8Ref, (nuint)i);
             if (_pendingUtf8Needed == 0)
             {
                 if (b < 0x80)
                 {
-                    _stacks = StepCodepoint(_stacks, b, out var ended);
+                    StepCodepointArena(_cur, _probeA, b, deduplicate: true, out var ended);
+                    (_cur, _probeA) = (_probeA, _cur);
                     _acceptsEnd = ended;
                 }
                 else if ((b & 0xE0) == 0xC0) { _pendingUtf8Codepoint = (uint)(b & 0x1F); _pendingUtf8Needed = 1; }
@@ -562,204 +878,225 @@ public sealed class GbnfState
                 _pendingUtf8Needed--;
                 if (_pendingUtf8Needed == 0)
                 {
-                    _stacks = StepCodepoint(_stacks, _pendingUtf8Codepoint, out var ended);
+                    StepCodepointArena(_cur, _probeA, _pendingUtf8Codepoint, deduplicate: true, out var ended);
+                    (_cur, _probeA) = (_probeA, _cur);
                     _acceptsEnd = ended;
                 }
             }
         }
 
-        RecomputeFirstCharMask();
+        ComputeFirstCharMaskStatic(_grammar.CharClasses, _cur, out _asciiLo, out _asciiHi, out _acceptsNonAscii, out _acceptsEnd);
     }
 
-    private List<int[]> StepCodepoint(List<int[]> stacks, uint cp, out bool acceptsEnd)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void StepCodepointArena(StackArena src, StackArena dst, uint cp, bool deduplicate, out bool acceptsEnd)
     {
-        var nextStacks = new List<int[]>(stacks.Count);
+        dst.Clear();
         acceptsEnd = false;
         var rules = _grammar.Rules;
+        var charClasses = _grammar.CharClasses;
+        var ruleAlts = _grammar.RuleAlts;
+        var frames = src.Frames;
+        var offsets = src.Offsets;
+        var lengths = src.Lengths;
+        var count = src.StackCount;
+        var work = _work;
 
-        for (var i = 0; i < stacks.Count; i++)
+        Span<int> tmpBuf = stackalloc int[64];
+
+        for (var i = 0; i < count; i++)
         {
-            var stack = stacks[i];
-            if (stack.Length == 0) continue;
+            var slen = lengths[i];
+            if (slen == 0) continue;
 
-            var top = stack[^1];
+            var soff = offsets[i];
+            var top = frames[soff + slen - 1];
             var ruleId = top >> 20;
             var offset = top & OffsetMask;
-            var rule = rules[ruleId];
 
-            if (!MatchesCharSet(rule, offset, cp, out var nextOffset)) continue;
+            ref readonly var info = ref charClasses[ruleId][offset];
+            if (!MatchesCharClassFast(rules[ruleId], offset, in info, cp)) continue;
 
-            // Advance top element past the matched char class.
-            var advanced = (int[])stack.Clone();
-            advanced[^1] = Pack(ruleId, nextOffset);
-            ExpandStack(advanced, nextStacks);
-        }
-
-        // Deduplicate identical stacks and check if any empty stack (valid termination) was reached.
-        if (nextStacks.Count > 1) Deduplicate(nextStacks);
-        for (var i = 0; i < nextStacks.Count; i++)
-            if (nextStacks[i].Length == 0) { acceptsEnd = true; break; }
-        return nextStacks;
-    }
-
-    private void ExpandStack(int[] stack, List<int[]> outStacks)
-    {
-        // Iterative worklist expansion (handles epsilon completions and nested RuleRefs without recursion overflow).
-        var work = new Stack<int[]>(4);
-        work.Push(stack);
-        var rules = _grammar.Rules;
-
-        while (work.Count > 0)
-        {
-            var cur = work.Pop();
-            if (cur.Length == 0)
+            // Advance top frame past the matched char class and expand into dst (zero allocations).
+            var stackSpan = frames.AsSpan(soff, slen);
+            var advFrame = Pack(ruleId, info.NextOffset);
+            if (slen <= tmpBuf.Length)
             {
-                outStacks.Add(cur);
-                continue;
-            }
-
-            var top = cur[^1];
-            var ruleId = top >> 20;
-            var offset = top & OffsetMask;
-            var elem = rules[ruleId][offset];
-
-            if (elem.Type is GbnfGrammar.ElementType.End or GbnfGrammar.ElementType.Alt)
-            {
-                // Finished current rule alternative; pop frame and advance parent rule past its RuleRef.
-                if (cur.Length == 1)
-                {
-                    outStacks.Add([]);
-                    continue;
-                }
-                var popped = new int[cur.Length - 1];
-                Array.Copy(cur, popped, popped.Length);
-                var parent = popped[^1];
-                popped[^1] = Pack(parent >> 20, (parent & OffsetMask) + 1);
-                work.Push(popped);
-            }
-            else if (elem.Type == GbnfGrammar.ElementType.RuleRef)
-            {
-                var targetRuleId = (int)elem.Value;
-                var targetRule = rules[targetRuleId];
-
-                // Guard against direct left recursion loops.
-                var depth = 0;
-                for (var k = 0; k < cur.Length; k++)
-                    if ((cur[k] >> 20) == targetRuleId && (cur[k] & OffsetMask) == 0) depth++;
-                if (depth > 2) continue;
-
-                var altOffset = 0;
-                while (true)
-                {
-                    var pushed = new int[cur.Length + 1];
-                    Array.Copy(cur, pushed, cur.Length);
-                    pushed[^1] = Pack(targetRuleId, altOffset);
-                    work.Push(pushed);
-
-                    while (targetRule[altOffset].Type is not (GbnfGrammar.ElementType.Alt or GbnfGrammar.ElementType.End))
-                        altOffset++;
-                    if (targetRule[altOffset].Type == GbnfGrammar.ElementType.End) break;
-                    altOffset++;
-                }
+                stackSpan[..(slen - 1)].CopyTo(tmpBuf);
+                tmpBuf[slen - 1] = advFrame;
+                ExpandStackStatic(rules, ruleAlts, tmpBuf[..slen], dst, work);
             }
             else
             {
-                // Top is a terminal Char / CharNot element — ready to accept input.
-                outStacks.Add(cur);
+                var big = new int[slen];
+                stackSpan[..(slen - 1)].CopyTo(big);
+                big[slen - 1] = advFrame;
+                ExpandStackStatic(rules, ruleAlts, big, dst, work);
             }
+        }
+
+        if (deduplicate && dst.StackCount > 1)
+            DeduplicateArena(dst);
+
+        var dstLengths = dst.Lengths;
+        for (var i = 0; i < dst.StackCount; i++)
+            if (dstLengths[i] == 0) { acceptsEnd = true; break; }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void ExpandStackStatic(GbnfGrammar.Element[][] rules, int[][] ruleAlts, ReadOnlySpan<int> initialStack, StackArena outStacks, StackArena work)
+    {
+        work.Clear();
+        int[] heapCur = null;
+        int curLen = initialStack.Length;
+        Span<int> curSpan = curLen <= 64 ? stackalloc int[64] : (heapCur = new int[curLen * 2]);
+        initialStack.CopyTo(curSpan);
+
+        while (true)
+        {
+            // Expand the current stack in-place on L1 stack memory for single-alt RuleRefs and rule pops;
+            // only push sibling alternatives (a >= 1) onto the unhashed LIFO work arena!
+            while (true)
+            {
+                if (curLen == 0)
+                {
+                    outStacks.PushEmpty();
+                    break;
+                }
+
+                var top = curSpan[curLen - 1];
+                var ruleId = top >> 20;
+                var offset = top & OffsetMask;
+                var elem = rules[ruleId][offset];
+
+                if (elem.Type is GbnfGrammar.ElementType.End or GbnfGrammar.ElementType.Alt)
+                {
+                    if (curLen == 1)
+                    {
+                        outStacks.PushEmpty();
+                        break;
+                    }
+                    curLen--;
+                    var parent = curSpan[curLen - 1];
+                    curSpan[curLen - 1] = Pack(parent >> 20, (parent & OffsetMask) + 1);
+                    continue;
+                }
+
+                if (elem.Type == GbnfGrammar.ElementType.RuleRef)
+                {
+                    var targetRuleId = (int)elem.Value;
+                    var targetAlts = ruleAlts[targetRuleId];
+
+                    // Guard against direct left recursion loops.
+                    var depth = 0;
+                    for (var k = 0; k < curLen; k++)
+                    {
+                        var f = curSpan[k];
+                        if ((f >> 20) == targetRuleId && (f & OffsetMask) == 0) depth++;
+                    }
+                    if (depth > 2) break;
+
+                    // Push sibling alternatives (1..N-1) onto unhashed LIFO work arena, then follow alt 0 in-place!
+                    if (targetAlts.Length > 1)
+                    {
+                        var curSlice = curSpan.Slice(0, curLen);
+                        for (var a = targetAlts.Length - 1; a >= 1; a--)
+                            work.PushRawWithAppend(curSlice, Pack(targetRuleId, targetAlts[a]));
+                    }
+
+                    if (curLen == curSpan.Length)
+                    {
+                        var bigger = new int[curLen * 2];
+                        curSpan.Slice(0, curLen).CopyTo(bigger);
+                        heapCur = bigger;
+                        curSpan = heapCur;
+                    }
+                    curSpan[curLen++] = Pack(targetRuleId, targetAlts[0]);
+                    continue;
+                }
+
+                // Top is a terminal Char / CharNot element — ready to accept input.
+                outStacks.Push(curSpan.Slice(0, curLen));
+                break;
+            }
+
+            if (work.StackCount == 0) break;
+            var topIdx = --work.StackCount;
+            curLen = work.Lengths[topIdx];
+            var curOff = work.Offsets[topIdx];
+            work.FrameCount = curOff; // strict LIFO reclaim
+            if (curLen > curSpan.Length)
+            {
+                heapCur = new int[Math.Max(curLen * 2, 128)];
+                curSpan = heapCur;
+            }
+            if (curLen > 0)
+                work.Frames.AsSpan(curOff, curLen).CopyTo(curSpan);
         }
     }
 
-    private void RecomputeFirstCharMask()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ComputeFirstCharMaskStatic(
+        GbnfGrammar.CharClassInfo[][] charClasses, StackArena stacks,
+        out ulong asciiLo, out ulong asciiHi, out bool acceptsNonAscii, out bool acceptsEnd)
     {
         ulong lo = 0, hi = 0;
         var nonAscii = false;
         var end = false;
-        var rules = _grammar.Rules;
+        var frames = stacks.Frames;
+        var offsets = stacks.Offsets;
+        var lengths = stacks.Lengths;
+        var count = stacks.StackCount;
 
-        for (var i = 0; i < _stacks.Count; i++)
+        for (var i = 0; i < count; i++)
         {
-            var stack = _stacks[i];
-            if (stack.Length == 0) { end = true; continue; }
-
-            var top = stack[^1];
-            var rule = rules[top >> 20];
-            var offset = top & OffsetMask;
-            var first = rule[offset];
-
-            if (first.Type == GbnfGrammar.ElementType.Char)
-            {
-                AccumulateCharSet(rule, offset, ref lo, ref hi, ref nonAscii, negated: false);
-            }
-            else if (first.Type == GbnfGrammar.ElementType.CharNot)
-            {
-                ulong nlo = 0, nhi = 0;
-                var nNonAscii = false;
-                AccumulateCharSet(rule, offset, ref nlo, ref nhi, ref nNonAscii, negated: true);
-                lo |= ~nlo;
-                hi |= ~nhi;
-                nonAscii = true;
-            }
+            var slen = lengths[i];
+            if (slen == 0) { end = true; continue; }
+            var top = frames[offsets[i] + slen - 1];
+            ref readonly var info = ref charClasses[top >> 20][top & OffsetMask];
+            lo |= info.AsciiLo;
+            hi |= info.AsciiHi;
+            nonAscii |= info.AcceptsNonAscii;
         }
 
-        _asciiLo = lo;
-        _asciiHi = hi;
-        _acceptsNonAscii = nonAscii;
-        _acceptsEnd = end;
+        asciiLo = lo;
+        asciiHi = hi;
+        acceptsNonAscii = nonAscii;
+        acceptsEnd = end;
     }
 
-    private static void AccumulateCharSet(GbnfGrammar.Element[] rule, int offset, ref ulong lo, ref ulong hi, ref bool nonAscii, bool negated)
+    private bool AnyAcceptsNonAscii(StackArena stacks)
     {
-        var idx = offset;
-        while (idx < rule.Length)
+        var charClasses = _grammar.CharClasses;
+        var frames = stacks.Frames;
+        var offsets = stacks.Offsets;
+        var lengths = stacks.Lengths;
+        var count = stacks.StackCount;
+        for (var i = 0; i < count; i++)
         {
-            var e = rule[idx];
-            if (idx > offset && e.Type != GbnfGrammar.ElementType.CharAlt) break;
-            var start = e.Value;
-            var end = start;
-            if (idx + 1 < rule.Length && rule[idx + 1].Type == GbnfGrammar.ElementType.CharRngUpper)
-            {
-                end = rule[idx + 1].Value;
-                idx += 2;
-            }
-            else idx++;
-
-            if (start < 128)
-            {
-                var asciiEnd = Math.Min(end, 127u);
-                for (var c = start; c <= asciiEnd; c++)
-                {
-                    if (c < 64) lo |= 1UL << (int)c;
-                    else hi |= 1UL << (int)(c - 64);
-                }
-            }
-            if (end >= 128) nonAscii = true;
-        }
-    }
-
-    private bool AnyAcceptsNonAscii(List<int[]> stacks)
-    {
-        var rules = _grammar.Rules;
-        for (var i = 0; i < stacks.Count; i++)
-        {
-            var stack = stacks[i];
-            if (stack.Length == 0) continue;
-            var top = stack[^1];
-            var rule = rules[top >> 20];
-            var offset = top & OffsetMask;
-            if (rule[offset].Type == GbnfGrammar.ElementType.CharNot) return true;
-            ulong lo = 0, hi = 0;
-            var nonAscii = false;
-            AccumulateCharSet(rule, offset, ref lo, ref hi, ref nonAscii, negated: false);
-            if (nonAscii) return true;
+            var slen = lengths[i];
+            if (slen == 0) continue;
+            var top = frames[offsets[i] + slen - 1];
+            if (charClasses[top >> 20][top & OffsetMask].AcceptsNonAscii) return true;
         }
         return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool MatchesCharSet(GbnfGrammar.Element[] rule, int offset, uint cp, out int nextOffset)
+    private static bool MatchesCharClassFast(GbnfGrammar.Element[] rule, int offset, in GbnfGrammar.CharClassInfo info, uint cp)
     {
-        var negated = rule[offset].Type == GbnfGrammar.ElementType.CharNot;
+        if (cp < 128u)
+        {
+            var word = cp < 64u ? info.AsciiLo : info.AsciiHi;
+            return ((word >> (int)(cp & 63u)) & 1UL) != 0UL;
+        }
+        if (!info.HasNonAsciiRanges)
+            return info.Negated;
+        return MatchesNonAsciiSlow(rule, offset, info.Negated, cp);
+    }
+
+    private static bool MatchesNonAsciiSlow(GbnfGrammar.Element[] rule, int offset, bool negated, uint cp)
+    {
         var matched = false;
         var idx = offset;
         while (idx < rule.Length)
@@ -777,25 +1114,42 @@ public sealed class GbnfState
 
             if (cp >= start && cp <= end) matched = true;
         }
-        nextOffset = idx;
         return negated ? !matched : matched;
     }
 
-    private static void Deduplicate(List<int[]> stacks)
+    internal static void DeduplicateArena(StackArena arena)
     {
+        var count = arena.StackCount;
+        var frames = arena.Frames;
+        var offsets = arena.Offsets;
+        var lengths = arena.Lengths;
+        var hashes = arena.Hashes;
         var write = 0;
-        for (var i = 0; i < stacks.Count; i++)
+
+        for (var i = 0; i < count; i++)
         {
-            var cur = stacks[i];
+            var lenI = lengths[i];
+            var hashI = hashes[i];
+            var offI = offsets[i];
             var dup = false;
             for (var j = 0; j < write; j++)
             {
-                if (cur.AsSpan().SequenceEqual(stacks[j])) { dup = true; break; }
+                if (lengths[j] == lenI && hashes[j] == hashI &&
+                    frames.AsSpan(offsets[j], lenI).SequenceEqual(frames.AsSpan(offI, lenI)))
+                {
+                    dup = true;
+                    break;
+                }
             }
-            if (!dup) stacks[write++] = cur;
+            if (!dup)
+            {
+                offsets[write] = offI;
+                lengths[write] = lenI;
+                hashes[write] = hashI;
+                write++;
+            }
         }
-        if (write < stacks.Count)
-            stacks.RemoveRange(write, stacks.Count - write);
+        arena.StackCount = write;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

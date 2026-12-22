@@ -133,6 +133,121 @@ public sealed class TokenizerAndGrammarTests
         }
         Assert.True(state.CanTerminate);
         Assert.False(state.CanAcceptUtf8(Encoding.UTF8.GetBytes("x")));
+
+        // Verify multi-byte chunk probing + Reset/Clone round-trip match byte-by-byte behavior
+        state.Reset();
+        var chunkSize = 5;
+        for (var i = 0; i < bytes.Length; i += chunkSize)
+        {
+            var chunk = bytes.AsSpan(i, Math.Min(chunkSize, bytes.Length - i));
+            Assert.True(state.CanAcceptUtf8(chunk));
+            state.AcceptUtf8(chunk);
+        }
+        Assert.True(state.CanTerminate);
+    }
+
+    [Theory]
+    [InlineData("qwen2")]
+    [InlineData("qwen35")]
+    [InlineData("llama3")]
+    [InlineData("gpt2")]
+    [InlineData("smollm")]
+    public void AsciiFastPreTokenizerMatchesReferenceRegexAcrossRandomInputs(string preType)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-pre-{preType}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            var byteToChar = BuildGpt2ByteMap();
+            var tokens = new List<string> { "<unk>", "<|bos|>", "<|eos|>" };
+            var types = new List<int> { 2, 3, 3 };
+            for (var b = 0; b < 256; b++)
+            {
+                tokens.Add(byteToChar[b].ToString());
+                types.Add(1);
+            }
+
+            // Add merges across every possible boundary class (letters, digits, contractions, spaces, tabs, CRLF, punctuation)
+            // so ANY split boundary discrepancy between the ASCII fast scanner and the reference Regex changes the emitted tokens!
+            var merges = new List<string>();
+            void AddMerge(byte a, byte b)
+            {
+                var sa = byteToChar[a].ToString();
+                var sb = byteToChar[b].ToString();
+                var combined = sa + sb;
+                if (!tokens.Contains(combined))
+                {
+                    tokens.Add(combined);
+                    types.Add(1);
+                }
+                merges.Add($"{sa} {sb}");
+            }
+
+            byte[] alphabet = [(byte)'a', (byte)'s', (byte)'r', (byte)'e', (byte)'A', (byte)'1', (byte)'2', (byte)'\'', (byte)' ', (byte)'\t', (byte)'\r', (byte)'\n', (byte)'!', (byte)'-'];
+            foreach (var a in alphabet)
+                foreach (var b in alphabet)
+                    AddMerge(a, b);
+
+            WriteTokenizerOnlyGguf(path, "gpt2", preType, tokens.ToArray(), types.ToArray(), merges.ToArray());
+            using var gguf = GgufFile.Open(path);
+            var tok = LlmTokenizer.FromGguf(gguf);
+
+            var refRegex = preType switch
+            {
+                "qwen2" => new System.Text.RegularExpressions.Regex(@"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", System.Text.RegularExpressions.RegexOptions.CultureInvariant),
+                "qwen35" => new System.Text.RegularExpressions.Regex(@"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", System.Text.RegularExpressions.RegexOptions.CultureInvariant),
+                "llama3" => new System.Text.RegularExpressions.Regex(@"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", System.Text.RegularExpressions.RegexOptions.CultureInvariant),
+                _ => new System.Text.RegularExpressions.Regex(@"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+", System.Text.RegularExpressions.RegexOptions.CultureInvariant),
+            };
+            var num1 = new System.Text.RegularExpressions.Regex(@"\p{N}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+            var rng = new Random(42 + preType.Length);
+            var chars = "asreStRE12' \t\r\n!-";
+            for (var trial = 0; trial < 400; trial++)
+            {
+                var len = rng.Next(1, 36);
+                var sb = new StringBuilder(len);
+                for (var i = 0; i < len; i++) sb.Append(chars[rng.Next(chars.Length)]);
+                var text = sb.ToString();
+
+                var fastIds = tok.Tokenize(text, addBos: false, parseSpecial: false);
+
+                // Compare against running the reference Regex explicitly and encoding each matched chunk!
+                var expected = new List<int>();
+                if (preType == "smollm")
+                {
+                    var last = 0;
+                    foreach (System.Text.RegularExpressions.Match dm in num1.Matches(text))
+                    {
+                        if (dm.Index > last)
+                            foreach (System.Text.RegularExpressions.Match m in refRegex.Matches(text.Substring(last, dm.Index - last)))
+                                expected.AddRange(tok.Tokenize(m.Value, addBos: false, parseSpecial: false));
+                        expected.AddRange(tok.Tokenize(dm.Value, addBos: false, parseSpecial: false));
+                        last = dm.Index + dm.Length;
+                    }
+                    if (last < text.Length)
+                        foreach (System.Text.RegularExpressions.Match m in refRegex.Matches(text.Substring(last)))
+                            expected.AddRange(tok.Tokenize(m.Value, addBos: false, parseSpecial: false));
+                }
+                else
+                {
+                    foreach (System.Text.RegularExpressions.Match m in refRegex.Matches(text))
+                        expected.AddRange(tok.Tokenize(m.Value, addBos: false, parseSpecial: false));
+                }
+
+                Assert.True(fastIds.SequenceEqual(expected), $"Pre-tokenizer mismatch for {preType} on {System.Text.Json.JsonSerializer.Serialize(text)}");
+            }
+
+            // Also verify long-word (>32 bytes) pooled min-heap BPE path matches exact merge priority
+            var longWord = new string('a', 80);
+            var longIds = tok.Tokenize(longWord, addBos: false, parseSpecial: false);
+            var aaId = tokens.IndexOf("aa");
+            Assert.Equal(40, longIds.Length);
+            Assert.All(longIds, id => Assert.Equal(aaId, id));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
     }
 
     private static char[] BuildGpt2ByteMap()

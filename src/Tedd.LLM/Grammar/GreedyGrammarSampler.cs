@@ -43,7 +43,32 @@ public sealed class GreedyGrammarSampler
     /// <summary>Select the exact highest-logit token accepted by the active grammar state and advance the grammar.</summary>
     public int Sample(ReadOnlySpan<float> logits)
     {
-        // Tier 1: test unconstrained global argmax (~95%+ hit rate) in a single O(1) grammar probe.
+        var vocabSize = Math.Min(logits.Length, _tokenizer.VocabSize);
+
+        // Tier 0 (Sparse Inverted-Index Fast Path): when the grammar allows <= 4096 tokens by first-byte CSR buckets
+        // (e.g., JSON structural tokens '{', '"', ':', ',', '}', digits, keywords), scan ONLY those buckets directly
+        // without touching the full 151k-float logit array!
+        if (_state.IsAligned && vocabSize > 0)
+        {
+            var asciiLo = _state.AsciiLo;
+            var asciiHi = _state.AsciiHi;
+            var acceptsNonAscii = _state.AcceptsNonAscii;
+            var canTerminate = _state.CanTerminate;
+            var candidateCount = CountAllowedCandidates(_tokenizer.SamplerBucketOffsets, asciiLo, asciiHi, acceptsNonAscii, canTerminate);
+            if (candidateCount <= 4096)
+            {
+                if (TrySampleFromBuckets(logits, vocabSize, asciiLo, asciiHi, acceptsNonAscii, canTerminate, out var bucketBest))
+                {
+                    AcceptToken(bucketBest);
+                    return bucketBest;
+                }
+                var deadFallback = SimdArgMax(logits, out _);
+                AcceptToken(deadFallback);
+                return deadFallback;
+            }
+        }
+
+        // Tier 1: test unconstrained global argmax (~95%+ hit rate on open states) in a single O(1) grammar probe.
         var bestIdx = SimdArgMax(logits, out _);
         if (IsTokenAllowed(bestIdx))
         {
@@ -64,12 +89,34 @@ public sealed class GreedyGrammarSampler
         }
 
         // Tier 3: rare full-vocabulary constrained argmax scan (zero heap allocations).
-        var vocabSize = Math.Min(logits.Length, _tokenizer.VocabSize);
+        if (_state.IsAligned && vocabSize > 0)
+        {
+            var asciiLo = _state.AsciiLo;
+            var asciiHi = _state.AsciiHi;
+            var acceptsNonAscii = _state.AcceptsNonAscii;
+            var canTerminate = _state.CanTerminate;
+            var candidateCount = CountAllowedCandidates(_tokenizer.SamplerBucketOffsets, asciiLo, asciiHi, acceptsNonAscii, canTerminate);
+            if (candidateCount < (vocabSize >> 1))
+            {
+                if (TrySampleFromBuckets(logits, vocabSize, asciiLo, asciiHi, acceptsNonAscii, canTerminate, out var bucketBest))
+                {
+                    AcceptToken(bucketBest);
+                    return bucketBest;
+                }
+                AcceptToken(bestIdx);
+                return bestIdx;
+            }
+
+            // Dense Tier 3 with AVX2 threshold skipping (skips 32 logits/iter once validBestLogit is established).
+            var denseBest = SampleDenseAligned(logits, vocabSize, bestIdx, asciiLo, asciiHi, acceptsNonAscii, canTerminate);
+            AcceptToken(denseBest);
+            return denseBest;
+        }
+
         var validBestLogit = float.NegativeInfinity;
         var validBestToken = bestIdx;
         var found = false;
         ref float logitsRef = ref MemoryMarshal.GetReference(logits);
-
         for (var i = 0; i < vocabSize; i++)
         {
             var v = Unsafe.Add(ref logitsRef, (nuint)i);
@@ -87,19 +134,240 @@ public sealed class GreedyGrammarSampler
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CountAllowedCandidates(int[] offsets, ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool canTerminate)
+    {
+        ref int off = ref MemoryMarshal.GetArrayDataReference(offsets);
+        var total = 0;
+        var bits = asciiLo;
+        while (bits != 0UL)
+        {
+            var b = (nuint)BitOperations.TrailingZeroCount(bits);
+            bits &= bits - 1UL;
+            total += Unsafe.Add(ref off, b + 1) - Unsafe.Add(ref off, b);
+        }
+        bits = asciiHi;
+        while (bits != 0UL)
+        {
+            var b = (nuint)(64 + BitOperations.TrailingZeroCount(bits));
+            bits &= bits - 1UL;
+            total += Unsafe.Add(ref off, b + 1) - Unsafe.Add(ref off, b);
+        }
+        if (acceptsNonAscii)
+            total += Unsafe.Add(ref off, 129) - Unsafe.Add(ref off, 128);
+        if (canTerminate)
+            total += Unsafe.Add(ref off, 130) - Unsafe.Add(ref off, 129);
+        return total;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TrySampleFromBuckets(
+        ReadOnlySpan<float> logits, int vocabSize,
+        ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool canTerminate,
+        out int bestToken)
+    {
+        ref float logitsRef = ref MemoryMarshal.GetReference(logits);
+        ref int offRef = ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerBucketOffsets);
+        ref int tokRef = ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerBucketTokens);
+        ref byte lenRef = ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerPieceLen);
+
+        var bestLogit = float.NegativeInfinity;
+        var bestId = 0;
+        var found = false;
+
+        // Walk allowed ASCII buckets 0..63
+        var bits = asciiLo;
+        while (bits != 0UL)
+        {
+            var b = (nuint)BitOperations.TrailingZeroCount(bits);
+            bits &= bits - 1UL;
+            var start = Unsafe.Add(ref offRef, b);
+            var end = Unsafe.Add(ref offRef, b + 1);
+            for (var k = start; k < end; k++)
+            {
+                var id = Unsafe.Add(ref tokRef, (nuint)k);
+                if ((uint)id >= (uint)vocabSize) break;
+                var v = Unsafe.Add(ref logitsRef, (nuint)id);
+                if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
+                if (Unsafe.Add(ref lenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)))
+                {
+                    bestLogit = v;
+                    bestId = id;
+                    found = true;
+                }
+            }
+        }
+
+        // Walk allowed ASCII buckets 64..127
+        bits = asciiHi;
+        while (bits != 0UL)
+        {
+            var b = (nuint)(64 + BitOperations.TrailingZeroCount(bits));
+            bits &= bits - 1UL;
+            var start = Unsafe.Add(ref offRef, b);
+            var end = Unsafe.Add(ref offRef, b + 1);
+            for (var k = start; k < end; k++)
+            {
+                var id = Unsafe.Add(ref tokRef, (nuint)k);
+                if ((uint)id >= (uint)vocabSize) break;
+                var v = Unsafe.Add(ref logitsRef, (nuint)id);
+                if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
+                if (Unsafe.Add(ref lenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)))
+                {
+                    bestLogit = v;
+                    bestId = id;
+                    found = true;
+                }
+            }
+        }
+
+        if (acceptsNonAscii)
+        {
+            var start = Unsafe.Add(ref offRef, 128);
+            var end = Unsafe.Add(ref offRef, 129);
+            for (var k = start; k < end; k++)
+            {
+                var id = Unsafe.Add(ref tokRef, (nuint)k);
+                if ((uint)id >= (uint)vocabSize) break;
+                var v = Unsafe.Add(ref logitsRef, (nuint)id);
+                if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
+                if (_state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)))
+                {
+                    bestLogit = v;
+                    bestId = id;
+                    found = true;
+                }
+            }
+        }
+
+        if (canTerminate)
+        {
+            var start = Unsafe.Add(ref offRef, 129);
+            var end = Unsafe.Add(ref offRef, 130);
+            for (var k = start; k < end; k++)
+            {
+                var id = Unsafe.Add(ref tokRef, (nuint)k);
+                if ((uint)id >= (uint)vocabSize) break;
+                var v = Unsafe.Add(ref logitsRef, (nuint)id);
+                if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
+                bestLogit = v;
+                bestId = id;
+                found = true;
+            }
+        }
+
+        bestToken = bestId;
+        return found;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SampleDenseAligned(
+        ReadOnlySpan<float> logits, int vocabSize, int fallbackIdx,
+        ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool canTerminate)
+    {
+        ref float logitsRef = ref MemoryMarshal.GetReference(logits);
+        ref byte firstByteRef = ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerFirstByte);
+        ref byte pieceLenRef = ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerPieceLen);
+
+        var validBestLogit = float.NegativeInfinity;
+        var validBestToken = fallbackIdx;
+        var found = false;
+        nuint i = 0;
+        var n = (nuint)vocabSize;
+
+        // First find any valid seed token so AVX2 threshold skipping can activate.
+        for (; i < n && !found; i++)
+        {
+            var fb = Unsafe.Add(ref firstByteRef, i);
+            if (!IsAlignedTokenAllowedFast(fb, (int)i, ref pieceLenRef, asciiLo, asciiHi, acceptsNonAscii, canTerminate)) continue;
+            validBestLogit = Unsafe.Add(ref logitsRef, i);
+            validBestToken = (int)i;
+            found = true;
+        }
+
+        if (found && Avx.IsSupported && i + 32 <= n)
+        {
+            var vBest = Vector256.Create(validBestLogit);
+            var end32 = n - 31;
+            for (; i < end32; i += 32)
+            {
+                var c0 = Avx.CompareGreaterThan(Vector256.LoadUnsafe(ref logitsRef, i), vBest);
+                var c1 = Avx.CompareGreaterThan(Vector256.LoadUnsafe(ref logitsRef, i + 8), vBest);
+                var c2 = Avx.CompareGreaterThan(Vector256.LoadUnsafe(ref logitsRef, i + 16), vBest);
+                var c3 = Avx.CompareGreaterThan(Vector256.LoadUnsafe(ref logitsRef, i + 24), vBest);
+                if (Avx.MoveMask(Avx.Or(Avx.Or(c0, c1), Avx.Or(c2, c3))) == 0) continue;
+
+                var bits = (uint)Avx.MoveMask(c0)
+                    | ((uint)Avx.MoveMask(c1) << 8)
+                    | ((uint)Avx.MoveMask(c2) << 16)
+                    | ((uint)Avx.MoveMask(c3) << 24);
+                while (bits != 0)
+                {
+                    var bit = (nuint)BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1;
+                    var pos = i + bit;
+                    var v = Unsafe.Add(ref logitsRef, pos);
+                    if (v > validBestLogit && IsAlignedTokenAllowedFast(Unsafe.Add(ref firstByteRef, pos), (int)pos, ref pieceLenRef, asciiLo, asciiHi, acceptsNonAscii, canTerminate))
+                    {
+                        validBestLogit = v;
+                        validBestToken = (int)pos;
+                        vBest = Vector256.Create(validBestLogit);
+                    }
+                }
+            }
+        }
+
+        for (; i < n; i++)
+        {
+            var v = Unsafe.Add(ref logitsRef, i);
+            if (found && v <= validBestLogit) continue;
+            if (IsAlignedTokenAllowedFast(Unsafe.Add(ref firstByteRef, i), (int)i, ref pieceLenRef, asciiLo, asciiHi, acceptsNonAscii, canTerminate))
+            {
+                validBestLogit = v;
+                validBestToken = (int)i;
+                found = true;
+            }
+        }
+
+        return validBestToken;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsAlignedTokenAllowedFast(byte fb, int id, ref byte pieceLenRef, ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool canTerminate)
+    {
+        if (fb < 128)
+        {
+            var mask = fb < 64 ? asciiLo : asciiHi;
+            if (((mask >> (fb & 63)) & 1UL) == 0UL) return false;
+            return Unsafe.Add(ref pieceLenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id));
+        }
+        if (fb == 128) return acceptsNonAscii && _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id));
+        return fb == 254 && canTerminate;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool IsTokenAllowed(int tokenId)
     {
-        if (_tokenizer.IsEndOfGeneration(tokenId))
-            return _state.CanTerminate;
+        if ((uint)tokenId >= (uint)_tokenizer.VocabSize) return false;
+        var fb = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerFirstByte), (nuint)tokenId);
+        if (fb == 254) return _state.CanTerminate;
+        if (fb == 255) return false;
 
-        // Disallow non-EOG control/unused/unknown tokens that emit empty bytes (matches llama.cpp grammar sampler).
-        var tt = _tokenizer.GetTokenType(tokenId);
-        if (tt is LlmTokenType.Control or LlmTokenType.Unused or LlmTokenType.Unknown)
-            return false;
+        if (_state.IsAligned)
+        {
+            if (fb < 128)
+            {
+                var mask = fb < 64 ? _state.AsciiLo : _state.AsciiHi;
+                if (((mask >> (fb & 63)) & 1UL) == 0UL) return false;
+                if (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_tokenizer.SamplerPieceLen), (nuint)tokenId) == 1)
+                    return true;
+            }
+            else if (!_state.AcceptsNonAscii)
+            {
+                return false;
+            }
+        }
 
-        var bytes = _tokenizer.GetTokenBytes(tokenId, includeSpecial: false);
-        if (bytes.IsEmpty) return false;
-        return _state.CanAcceptUtf8(bytes);
+        return _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(tokenId));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
