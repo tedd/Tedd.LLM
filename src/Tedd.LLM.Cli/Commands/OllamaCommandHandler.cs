@@ -70,7 +70,7 @@ public static class OllamaCommandHandler
                 Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength})");
         }
 
-        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose);
+        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose) { Lookup = opts.Lookup };
         server.Start();
 
         if (!opts.Quiet)
@@ -98,7 +98,7 @@ public static class OllamaCommandHandler
         if (args.Length == 0 || args[0] is "-h" or "--help")
         {
             Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
-            Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think,");
+            Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup,");
             Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, -n <n>, --seed <n>, --system <msg>");
             return args.Length == 0 ? 1 : 0;
         }
@@ -108,7 +108,7 @@ public static class OllamaCommandHandler
         var sampling = new SamplingParams();
         int? ctxSize = null, threads = null, gpuLayers = null;
         string systemPrompt = null;
-        bool verbose = false, insecure = false, raw = false, hideThinking = false;
+        bool verbose = false, insecure = false, raw = false, hideThinking = false, lookup = true;
         bool? think = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -121,6 +121,8 @@ public static class OllamaCommandHandler
                 case "--insecure": insecure = true; break;
                 case "--nowordwrap": break;
                 case "--raw": raw = true; break;
+                case "--lookup": lookup = true; break;
+                case "--no-lookup": lookup = false; break;
                 case "--hidethinking": case "--hide-thinking": hideThinking = true; break;
                 case "--think": think = true; break;
                 case "--no-think": think = false; break;
@@ -226,7 +228,7 @@ public static class OllamaCommandHandler
                 ? cliPrompt
                 : string.IsNullOrEmpty(cliPrompt) ? pipedStdin : $"{cliPrompt}\n{pipedStdin}";
 
-            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, effectiveSampling, raw, think, hideThinking, ct);
+            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, effectiveSampling, raw, lookup, think, hideThinking, ct);
             Console.WriteLine();
             if (verbose) PrintOllamaVerboseStats(res);
             return 0;
@@ -313,7 +315,7 @@ public static class OllamaCommandHandler
                 }
 
                 history.Add(new ChatMessage("user", input));
-                var res = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, think, hideThinking, ct);
+                var res = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, lookup, think, hideThinking, ct);
                 Console.WriteLine();
                 Console.WriteLine();
                 if (verbose) PrintOllamaVerboseStats(res);
@@ -340,6 +342,7 @@ public static class OllamaCommandHandler
         string customTemplate,
         SamplingParams sampling,
         bool raw,
+        bool lookup,
         bool? think,
         bool hideThinking,
         CancellationToken ct)
@@ -364,6 +367,7 @@ public static class OllamaCommandHandler
         {
             Prompt = prompt,
             ParseSpecial = true,
+            Lookup = lookup,
             Sampling = turnSampling
         }, chunk =>
         {
@@ -856,8 +860,8 @@ public static class OllamaCommandHandler
     private static void PrintServeHelp(bool llamaServerMode)
     {
         Console.WriteLine(llamaServerMode
-            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [--api-key <key>]"
-            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>]");
+            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [--no-lookup] [--api-key <key>]"
+            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [--no-lookup]");
         Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_CONTEXT_LENGTH, OLLAMA_ORIGINS");
     }
 

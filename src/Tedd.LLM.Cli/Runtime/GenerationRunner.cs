@@ -17,6 +17,8 @@ public sealed class GenerationRequest
     public bool IncludeSpecialInOutput { get; init; }
     public bool CachePrompt { get; init; } = true;
     public int BatchSize { get; init; } = 512;
+    /// <summary>Draft repeated text by n-gram lookup. Changes the speed only; ignored with GPU layers and for recurrent models.</summary>
+    public bool Lookup { get; init; } = true;
     public SamplingParams Sampling { get; init; } = new();
 }
 
@@ -32,6 +34,8 @@ public sealed class GenerationResult
     public long PromptEvalDurationNs { get; init; }
     public int EvalCount { get; init; }
     public long EvalDurationNs { get; init; }
+    public int DraftedCount { get; init; }
+    public int DraftAcceptedCount { get; init; }
     public long LoadDurationNs { get; init; }
     public long TotalDurationNs { get; init; }
     public int[] ContextTokens { get; init; } = [];
@@ -179,13 +183,16 @@ public static class GenerationRunner
         var generatedTokens = new List<int>(Math.Min(maxGen, 256));
         var fullOutput = new StringBuilder(256);
         var doneReason = "stop";
+        var decoder = request.Lookup && maxGen > 1 && SpeculativeDecoder.IsSupported(engine)
+            ? new SpeculativeDecoder(engine, seq, promptTokens, logits)
+            : null;
 
         var evalSw = Stopwatch.StartNew();
         for (var step = 0; step < maxGen; step++)
         {
             ct.ThrowIfCancellationRequested();
 
-            var nextTok = sampler.Sample(logits);
+            var nextTok = sampler.Sample(decoder != null ? decoder.Logits : logits);
             if (tokenizer.IsEndOfGeneration(nextTok))
             {
                 doneReason = "stop";
@@ -226,9 +233,15 @@ public static class GenerationRunner
                 break;
             }
 
+            if (decoder != null)
+            {
+                decoder.Advance(nextTok, maxGen - step - 1);
+                continue;
+            }
             singleTok[0] = nextTok;
             engine.ForwardTokensSelectedLogits(seq, singleTok, logits, sampler.AcceptedTokens()); // With a grammar, often only a few tokens are possible.
         }
+        decoder?.Finish();
 
         // Flush any pending multi-byte UTF-8 state and stop-sequence holdback characters.
         var tailChars = utf8Decoder.GetChars([], 0, 0, charBuf, 0, flush: true);
@@ -287,6 +300,8 @@ public static class GenerationRunner
             PromptEvalDurationNs = promptEvalNs,
             EvalCount = generatedTokens.Count,
             EvalDurationNs = evalNs,
+            DraftedCount = decoder?.DraftedTokens ?? 0,
+            DraftAcceptedCount = decoder?.AcceptedTokens ?? 0,
             LoadDurationNs = freshlyLoaded ? model.LoadDurationNs : 0,
             TotalDurationNs = (long)(totalSw.Elapsed.TotalSeconds * 1_000_000_000.0),
             ContextTokens = contextTokens,

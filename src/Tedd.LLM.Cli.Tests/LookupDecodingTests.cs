@@ -1,0 +1,124 @@
+// Purpose: prove that lookup decoding (speculative decoding by n-gram lookup) does not change any result of a generation.
+// Responsibilities: compare text, streamed chunks, stop reason and cached prefix with and without lookup, for all samplers and for conversations that reuse the KV prefix.
+using Tedd.LLM.Cli.Models;
+using Tedd.LLM.Cli.Runtime;
+using Tedd.LLM.Cli.Sampling;
+using Xunit;
+
+namespace Tedd.LLM.Cli.Tests;
+
+/// <summary>Tests that must own the shared CPU worker pool: a projection that finds the pool busy can use another kernel, which changes the last bits of the logits.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class WorkerPoolOwnerCollection
+{
+    public const string Name = "WorkerPoolOwner";
+}
+
+[Collection(WorkerPoolOwnerCollection.Name)]
+public sealed class LookupDecodingTests
+{
+    private const int Context = 128;
+    private const string Repetitive = "abcdefg hijk abcdefg hijk abcdefg";
+
+    private static async Task WithModelsAsync(int count, Func<LoadedModel[], Task> test)
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, $"lookup-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var models = new LoadedModel[count];
+        try
+        {
+            var path = Path.Combine(dir, "tiny.gguf");
+            TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path);
+            var entry = new ModelStore(Path.Combine(dir, "models"), discoverOllamaStore: false).Resolve(path);
+            for (var i = 0; i < count; i++) models[i] = LoadedModel.Load(entry, Context, 0, 4, 3, TimeSpan.FromMilliseconds(-1));
+            await test(models);
+        }
+        finally
+        {
+            foreach (var model in models) model?.Dispose();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static async Task<(GenerationResult Result, List<string> Chunks)> GenerateAsync(LoadedModel model, string prompt, SamplingParams sampling, bool lookup)
+    {
+        var chunks = new List<string>();
+        var result = await GenerationRunner.GenerateAsync(
+            model,
+            new GenerationRequest { Prompt = prompt, Sampling = sampling.Clone(), Lookup = lookup },
+            chunk => { chunks.Add(chunk); return Task.CompletedTask; },
+            freshlyLoaded: false,
+            CancellationToken.None);
+        return (result, chunks);
+    }
+
+    public static TheoryData<string> Samplers() => ["greedy", "penalties", "seeded", "seeded-penalties", "mirostat", "grammar", "seeded-grammar", "stop", "short", "until-full"];
+
+    private static SamplingParams CreateSampling(string name, int seed)
+    {
+        var s = new SamplingParams { Temperature = 0f, RepeatPenalty = 1f, MaxTokens = 60, Seed = seed };
+        switch (name)
+        {
+            case "penalties": s.RepeatPenalty = 1.1f; s.FrequencyPenalty = 0.1f; s.PresencePenalty = 0.1f; break;
+            case "seeded": case "stop": s.Temperature = 0.3f; break;
+            case "seeded-penalties": s.Temperature = 0.5f; s.RepeatPenalty = 1.05f; s.RepeatLastN = 16; break;
+            case "mirostat": s.Temperature = 0.5f; s.Mirostat = 2; break;
+            case "grammar": s.GrammarText = "root ::= (\"abcd\" | \"abce\" | \"fgh\")+"; break;
+            case "seeded-grammar": s.Temperature = 0.7f; s.GrammarText = "root ::= (\"abcd\" | \"abce\" | \"fgh\")+"; break;
+            case "short": s.MaxTokens = 1 + seed % 5; break;
+            case "until-full": s.MaxTokens = -1; break;
+        }
+        return s;
+    }
+
+    [Theory]
+    [MemberData(nameof(Samplers))]
+    public Task ConversationsAreIdenticalWithAndWithoutLookup(string sampler) => WithModelsAsync(2, async models =>
+    {
+        int accepted = 0, stopped = 0;
+        for (var seed = 1; seed <= 12; seed++)
+        {
+            var conversation = seed % 3 == 0 ? "a quick brown fox" : Repetitive;
+            for (var turn = 0; turn < 3; turn++)
+            {
+                var sampling = CreateSampling(sampler, seed);
+                if (sampler == "stop")
+                {
+                    // The part of the real text that occurs for the first time as late as possible, so that drafts are accepted before the stop.
+                    var text = (await GenerateAsync(models[0], conversation, sampling, lookup: false)).Result.FullText;
+                    for (var i = text.Length - 3; i >= 0 && sampling.StopSequences.Count == 0; i--)
+                        if (text.IndexOf(text.Substring(i, 3), StringComparison.Ordinal) == i) sampling.StopSequences.Add(text.Substring(i, 3));
+                    await GenerateAsync(models[1], conversation, CreateSampling(sampler, seed), lookup: false);
+                }
+
+                var (expected, expectedChunks) = await GenerateAsync(models[0], conversation, sampling, lookup: false);
+                var (actual, actualChunks) = await GenerateAsync(models[1], conversation, sampling, lookup: true);
+
+                Assert.Equal(expected.FullText, actual.FullText);
+                Assert.Equal(expected.GeneratedTokens, actual.GeneratedTokens);
+                Assert.Equal(expectedChunks, actualChunks);
+                Assert.Equal(expected.DoneReason, actual.DoneReason);
+                Assert.Equal(expected.MatchedStop, actual.MatchedStop);
+                Assert.Equal(expected.EvalCount, actual.EvalCount);
+                Assert.Equal(expected.CachedPrefixCount, actual.CachedPrefixCount);
+                Assert.Equal(expected.ContextTokens, actual.ContextTokens);
+                Assert.Equal(models[0].CachedTokens, models[1].CachedTokens);
+                Assert.Equal(models[0].CachedSequence.TokenCount, models[1].CachedSequence.TokenCount);
+                Assert.Equal(0, expected.DraftedCount);
+                accepted += actual.DraftAcceptedCount;
+                if (actual.MatchedStop != null && actual.DraftAcceptedCount > 0) stopped++;
+                conversation += actual.FullText + " abc";
+            }
+        }
+        if (sampler != "short") Assert.True(accepted > 0);
+        if (sampler == "stop") Assert.True(stopped > 0);
+    });
+
+    [Fact]
+    public void LookupIsAnOption()
+    {
+        Assert.True(LlamaCliOptions.Parse(["-m", "a.gguf"]).Lookup);
+        Assert.False(LlamaCliOptions.Parse(["-m", "a.gguf", "--no-lookup"]).Lookup);
+        Assert.True(LlamaCliOptions.Parse(["--no-lookup", "--lookup"]).Lookup);
+    }
+}

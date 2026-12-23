@@ -569,7 +569,7 @@ public sealed class TeddLlmCliTests
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }
 
-    private static void WriteSyntheticTinyLlamaGguf(string path)
+    internal static void WriteSyntheticTinyLlamaGguf(string path)
     {
         const int vocab = 32, embd = 64, ff = 128, nLayers = 2, heads = 2, kvHeads = 1, headDim = 32;
         var tokens = new string[vocab];

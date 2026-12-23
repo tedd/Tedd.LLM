@@ -36,6 +36,9 @@ public sealed class ApiServer : IAsyncDisposable
     public string BaseUrl => _http.BaseUrl;
     public int Port => _http.BoundEndPoint.Port;
 
+    /// <summary>Draft repeated text by n-gram lookup (see <see cref="GenerationRequest.Lookup"/>).</summary>
+    public bool Lookup { get; init; } = true;
+
     public ApiServer(ModelManager manager, string host, int port, string apiKey = null, bool verbose = false)
     {
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
@@ -359,6 +362,7 @@ public sealed class ApiServer : IAsyncDisposable
             AddBos = addBos,
             ParseSpecial = true,
             BatchSize = numBatch ?? 512,
+            Lookup = Lookup,
             Sampling = effectiveSampling
         };
 
@@ -492,6 +496,7 @@ public sealed class ApiServer : IAsyncDisposable
             Prompt = formattedPrompt,
             ParseSpecial = true,
             BatchSize = numBatch ?? 512,
+            Lookup = Lookup,
             Sampling = effectiveSampling
         };
 
@@ -771,7 +776,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Sampling = sampling };
+        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling };
 
         if (stream)
         {
@@ -869,7 +874,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Sampling = sampling };
+        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling };
 
         if (stream)
         {
@@ -996,6 +1001,7 @@ public sealed class ApiServer : IAsyncDisposable
             Prompt = prompt,
             ParseSpecial = true,
             CachePrompt = cachePrompt,
+            Lookup = Lookup,
             Sampling = sampling
         };
 
@@ -1060,7 +1066,7 @@ public sealed class ApiServer : IAsyncDisposable
         var sampling = ParseLlamaServerSampling(root);
 
         var prompt = $"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>";
-        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Sampling = sampling }, null, freshlyLoaded, ct);
+        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling }, null, freshlyLoaded, ct);
         await resp.SendJsonAsync(200, new
         {
             content = result.FullText,

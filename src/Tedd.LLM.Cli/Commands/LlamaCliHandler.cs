@@ -124,6 +124,7 @@ public static class LlamaCliHandler
             ParseSpecial = true,
             IncludeSpecialInOutput = opts.PrintSpecial,
             BatchSize = opts.BatchSize,
+            Lookup = opts.Lookup,
             Sampling = sampling
         }, chunk =>
         {
@@ -211,6 +212,7 @@ public static class LlamaCliHandler
             ParseSpecial = true,
             IncludeSpecialInOutput = opts.PrintSpecial,
             BatchSize = opts.BatchSize,
+            Lookup = opts.Lookup,
             Sampling = sampling
         }, chunk =>
         {
@@ -231,7 +233,8 @@ public static class LlamaCliHandler
         var ppTps = ppMs > 0 ? r.PromptEvalCount / (ppMs / 1000.0) : 0;
         var tgTps = tgMs > 0 ? r.EvalCount / (tgMs / 1000.0) : 0;
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"perf: load={r.LoadDurationNs / 1e6:F1}ms | prompt={r.PromptEvalCount} tok ({ppMs:F1}ms, {ppTps:F1} t/s) | gen={r.EvalCount} tok ({tgMs:F1}ms, {tgTps:F1} t/s)"));
+            $"perf: load={r.LoadDurationNs / 1e6:F1}ms | prompt={r.PromptEvalCount} tok ({ppMs:F1}ms, {ppTps:F1} t/s) | gen={r.EvalCount} tok ({tgMs:F1}ms, {tgTps:F1} t/s)") +
+            (r.DraftedCount > 0 ? $" | lookup={r.DraftAcceptedCount}/{r.DraftedCount} accepted" : string.Empty));
     }
 
     private static void PrintHelp()
@@ -247,6 +250,7 @@ public static class LlamaCliHandler
               -tb, --threads-batch <n>        Prompt prefill CPU threads
               -nr, --no-repack                Do not copy the CPU weights into the decode layout (less memory, slower decode; env: LLAMA_ARG_REPACK=0)
               -b,  --batch-size <n>           Prefill chunk size (default: 512)
+                   --lookup / --no-lookup     Decode repeated text several tokens at a time (same output, CPU only, default: on)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)
                    --device <cpu|none|vulkan> Select execution device
 
