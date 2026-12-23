@@ -69,14 +69,15 @@ internal static unsafe class PackedGemm
     // float D[16] | float Dmin[16] | min pairs int16 4x32 | scales int16 8x32 | u8 weights [64 steps][16 rows][4 columns].
     private const int KMins = 128, KScales = 384, KWeights = 896, KPanelBytes = KWeights + 4096;
 
-    // Q6_K panel: float D[16] | scale pairs int16 8x32 | scales int16 16x32 | u8 weights.
-    private const int K6Pairs = 64, K6Scales = 576, K6Weights = 1600, K6PanelBytes = K6Weights + 4096;
+    // Q6_K panel: float D[16] | scales int16 16x32 | u8 weights.
+    private const int K6Scales = 64, K6Weights = K6Scales + 1024, K6PanelBytes = K6Weights + 4096;
 
     // 32-column block of 16 rows: float D[16] | u8 weights [8 steps][16 rows][4 columns]. Q8_0 has two such weight planes: low nibbles, then high nibbles.
     private const int BWeights = 64, BPanelBytes = BWeights + 512, B8PanelBytes = BWeights + 1024;
 
-    // Activation metadata. K: 64 bytes per 256 columns = float D | pad | int16 sums of 32 [8] | int16 sums of 16 [16]. B: 8 bytes per 32 columns = float D | int16 negative column sums [2].
-    private const int KMetaBytes = 64, KSums32 = 16, KSums16 = 32, BMetaBytes = 8;
+    // Activation metadata. K: 96 bytes per 256 columns = float D | pad | int16 sums of 32 columns [8] | int16 column sums of 16 columns, times -32 [16][2].
+    // B: 8 bytes per 32 columns = float D | int16 negative column sums [2].
+    private const int KMetaBytes = 96, KSums32 = 16, KPairs16 = 32, BMetaBytes = 8;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsK(GgmlType type) => type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K;
@@ -400,11 +401,10 @@ internal static unsafe class PackedGemm
     // Activation quantization
     // =========================================================================
 
-    /// <summary>Q8_K quantization (same values as <see cref="GgmlQuant.QuantizeRowQ8_K"/>) into contiguous int8 columns plus 64 bytes of metadata per 256 columns.</summary>
+    /// <summary>Q8_K quantization (same values as <see cref="GgmlQuant.QuantizeRowQ8_K"/>) into contiguous int8 columns plus the metadata of each 256 columns.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void QuantizeK(float* x, sbyte* q, byte* meta, int k)
     {
-        var onesU8 = Vector256.Create((byte)1);
         for (var end = x + k; x < end; x += 256, q += 256, meta += KMetaBytes)
         {
             var lo = Avx.LoadVector256(x);
@@ -429,24 +429,39 @@ internal static unsafe class PackedGemm
             var iscale = -127f / peak;
             *(float*)meta = 1f / iscale;
             var scale = Vector256.Create(iscale);
-            Vector256<short> s0 = default, s1 = default, s2 = default, s3 = default;
-            for (var i = 0; i < 4; i++)
-            {
-                var a = Quantize32(x + i * 64, scale);
-                var b = Quantize32(x + i * 64 + 32, scale);
-                Avx.Store(q + i * 64, a);
-                Avx.Store(q + i * 64 + 32, b);
-                var pair = Avx2.HorizontalAdd(Avx2.MultiplyAddAdjacent(onesU8, a), Avx2.MultiplyAddAdjacent(onesU8, b));
-                if (i == 0) s0 = pair; else if (i == 1) s1 = pair; else if (i == 2) s2 = pair; else s3 = pair;
-            }
-            // Low lane: sums of columns 0-15 of each 32-column block. High lane: sums of columns 16-31.
-            var sums = Avx2.HorizontalAdd(Avx2.HorizontalAdd(s0, s1), Avx2.HorizontalAdd(s2, s3));
-            var first = sums.GetLower();
-            var second = sums.GetUpper();
-            Sse2.Store((short*)(meta + KSums32), Sse2.Add(first, second));
-            Sse2.Store((short*)(meta + KSums16), Sse2.UnpackLow(first, second));
-            Sse2.Store((short*)(meta + KSums16) + 8, Sse2.UnpackHigh(first, second));
+            var pairs0 = Quantize128(x, q, scale);
+            var pairs1 = Quantize128(x + 128, q + 128, scale);
+            // Low lane: 32-column sums 0, 1, 4, 5. High lane: 2, 3, 6, 7.
+            var sums = Avx2.HorizontalAdd(pairs0, pairs1);
+            sums = Avx2.HorizontalAdd(sums, sums);
+            Sse2.Store((int*)(meta + KSums32), Sse2.UnpackLow(sums.GetLower().AsInt32(), sums.GetUpper().AsInt32()));
+            Avx.Store((short*)(meta + KPairs16), Avx2.ShiftLeftLogical(Avx2.Subtract(Vector256<short>.Zero, pairs0), 5));
+            Avx.Store((short*)(meta + KPairs16) + 16, Avx2.ShiftLeftLogical(Avx2.Subtract(Vector256<short>.Zero, pairs1), 5));
         }
+    }
+
+    /// <summary>Quantize 128 columns. Result: for each 16 columns, the int16 sums of the columns (4i, 4i + 1) and of the columns (4i + 2, 4i + 3).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> Quantize128(float* x, sbyte* q, Vector256<float> scale)
+    {
+        var ones = Vector256.Create((byte)1);
+        var a = Quantize32(x, scale);
+        var b = Quantize32(x + 32, scale);
+        var c = Quantize32(x + 64, scale);
+        var d = Quantize32(x + 96, scale);
+        Avx.Store(q, a);
+        Avx.Store(q + 32, b);
+        Avx.Store(q + 64, c);
+        Avx.Store(q + 96, d);
+        var pa = Avx2.MultiplyAddAdjacent(ones, a).AsInt32();
+        var pb = Avx2.MultiplyAddAdjacent(ones, b).AsInt32();
+        var pc = Avx2.MultiplyAddAdjacent(ones, c).AsInt32();
+        var pd = Avx2.MultiplyAddAdjacent(ones, d).AsInt32();
+        var ab = Avx2.Add(Avx2.UnpackLow(pa, pb).AsInt16(), Avx2.UnpackHigh(pa, pb).AsInt16()).AsInt64();
+        var cd = Avx2.Add(Avx2.UnpackLow(pc, pd).AsInt16(), Avx2.UnpackHigh(pc, pd).AsInt16()).AsInt64();
+        var sums = Avx2.Add(Avx2.UnpackLow(ab, cd).AsInt16(), Avx2.UnpackHigh(ab, cd).AsInt16());
+        // The low lane has the first 16 columns of a, b, c and d; the high lane has the second 16 columns.
+        return Avx2.PermuteVar8x32(sums.AsInt32(), Vector256.Create(0, 4, 1, 5, 2, 6, 3, 7)).AsInt16();
     }
 
     /// <summary>Q8_0-style quantization (32-column blocks) into contiguous int8 columns plus 8 bytes of metadata per block: the scale, and the negative int16 sums of the columns (4i, 4i + 1) and (4i + 2, 4i + 3).</summary>
@@ -695,10 +710,10 @@ internal static unsafe class PackedGemm
             {
                 var wh = w + half * 8 * rowBytes;
                 Transpose4(wh + 192, rowBytes, out var s0, out var s1, out var s2, out var s3);
-                PackQ6KScales(s0, dst + K6Scales + half * 32, dst + K6Pairs + half * 32);
-                PackQ6KScales(s1, dst + K6Scales + half * 32 + 256, dst + K6Pairs + half * 32 + 128);
-                PackQ6KScales(s2, dst + K6Scales + half * 32 + 512, dst + K6Pairs + half * 32 + 256);
-                PackQ6KScales(s3, dst + K6Scales + half * 32 + 768, dst + K6Pairs + half * 32 + 384);
+                PackQ6KScales(s0, dst + K6Scales + half * 32);
+                PackQ6KScales(s1, dst + K6Scales + half * 32 + 256);
+                PackQ6KScales(s2, dst + K6Scales + half * 32 + 512);
+                PackQ6KScales(s3, dst + K6Scales + half * 32 + 768);
                 for (var n = 0; n < 2; n++)
                 {
                     for (var part = 0; part < 2; part++)
@@ -731,20 +746,15 @@ internal static unsafe class PackedGemm
         Avx.Store(o + 1024, Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), mask), Avx2.And(hHigh, bits)));
     }
 
-    /// <summary>Four int8 scales of 8 rows (one dword per row): each scale as an int16 pair (s, s), and the two pairs of neighbours (s0, s1), (s2, s3).</summary>
+    /// <summary>Four int8 scales of 8 rows (one dword per row): each scale as an int16 pair (s, s).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PackQ6KScales(Vector256<byte> v, byte* scales, byte* pairs)
+    private static void PackQ6KScales(Vector256<byte> v, byte* scales)
     {
         // Move byte i to the high half of the int16 lanes, then sign-extend with an arithmetic shift.
         for (var i = 0; i < 4; i++)
         {
             var pick = Avx2.Or(Vector256.Create(0x00800080u).AsByte(), Avx2.ShiftLeftLogical(Avx2.Add(RowDwords, Vector256.Create((uint)(i | i << 16)).AsByte()).AsUInt16(), 8).AsByte());
             Avx.Store((short*)(scales + i * 64), Avx2.ShiftRightArithmetic(Avx2.Shuffle(v, pick).AsInt16(), 8));
-        }
-        for (var i = 0; i < 2; i++)
-        {
-            var pick = Avx2.Or(Vector256.Create(0x00800080u).AsByte(), Avx2.ShiftLeftLogical(Avx2.Add(RowDwords, Vector256.Create((uint)(2 * i | (2 * i + 1) << 16)).AsByte()).AsUInt16(), 8).AsByte());
-            Avx.Store((short*)(pairs + i * 64), Avx2.ShiftRightArithmetic(Avx2.Shuffle(v, pick).AsInt16(), 8));
         }
     }
 
@@ -970,81 +980,52 @@ internal static unsafe class PackedGemm
         }
     }
 
-    /// <summary>8 columns of 8 rows for Q6_K: two products, their int16 sum, then the scale.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StepQ6K<TN>(byte* w, sbyte* q, nint q1, nint q2, nint q3, int step, Vector256<short> scale,
-        ref Vector256<int> s0, ref Vector256<int> s1, ref Vector256<int> s2, ref Vector256<int> s3)
-        where TN : struct, ITokens
-    {
-        var w0 = Avx.LoadVector256(w + step * 128);
-        var w1 = Avx.LoadVector256(w + step * 128 + 64);
-        Vector256<short> p2 = default, p3 = default;
-        var p0 = Avx2.MultiplyAddAdjacent(w0, Columns4(q + step * 8));
-        var p1 = Avx2.MultiplyAddAdjacent(w1, Columns4(q + step * 8 + 4));
-        if (TN.N > 1)
-        {
-            p2 = Avx2.MultiplyAddAdjacent(w0, Columns4(q + q1 + step * 8));
-            p3 = Avx2.MultiplyAddAdjacent(w1, Columns4(q + q1 + step * 8 + 4));
-        }
-        s0 = Avx2.Add(s0, Avx2.MultiplyAddAdjacent(Avx2.Add(p0, p1), scale));
-        if (TN.N > 1) s1 = Avx2.Add(s1, Avx2.MultiplyAddAdjacent(Avx2.Add(p2, p3), scale));
-        if (TN.N > 2)
-        {
-            p0 = Avx2.MultiplyAddAdjacent(w0, Columns4(q + q2 + step * 8));
-            p1 = Avx2.MultiplyAddAdjacent(w1, Columns4(q + q2 + step * 8 + 4));
-            if (TN.N > 3)
-            {
-                p2 = Avx2.MultiplyAddAdjacent(w0, Columns4(q + q3 + step * 8));
-                p3 = Avx2.MultiplyAddAdjacent(w1, Columns4(q + q3 + step * 8 + 4));
-            }
-            s2 = Avx2.Add(s2, Avx2.MultiplyAddAdjacent(Avx2.Add(p0, p1), scale));
-            if (TN.N > 3) s3 = Avx2.Add(s3, Avx2.MultiplyAddAdjacent(Avx2.Add(p2, p3), scale));
-        }
-    }
-
-    /// <summary>Q6_K: u6 products can be summed only twice in int16 (63 * 127 * 2 * 2 = 32004), so each 8-row half keeps its int32 sums in registers.</summary>
+    /// <summary>
+    /// Q6_K: 16 columns have one scale per row. The int16 sums start at (-32 * column sums), so they end at the exact sums of the signed weights.
+    /// Additions wrap, therefore only the end value must fit in int16: at most 32 * 127 * 2 * 4 = 32512.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelQ6K<TN>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride)
         where TN : struct, ITokens
     {
+        byte* raw = stackalloc byte[8 * 32 + 32];
+        var sum = (int*)(((nint)raw + 31) & ~31);
         nint q1 = (nint)qStride, q2 = 2 * q1, q3 = 3 * q1;
-        for (var sb = 0; sb < superBlocks; sb++, w += K6PanelBytes, meta += KMetaBytes, q += 256)
+        nint m1 = (nint)metaStride, m2 = 2 * m1, m3 = 3 * m1;
+        for (var sb = 0; sb < superBlocks; sb++, w += K6PanelBytes, meta += KMetaBytes)
         {
-            for (var half = 0; half < 2; half++)
+            var wp = w + K6Weights;
+            var sc = (short*)(w + K6Scales);
+            var start = meta + KPairs16;
+            for (var i = 0; i < 2 * TN.N; i++) Avx.Store(sum + i * 8, Vector256<int>.Zero);
+            for (var group = 16; group > 0; group--)
             {
-                var wp = w + K6Weights + half * 32;
-                var sc = (short*)(w + K6Scales + half * 32);
-                var qp = q;
-                var s0 = Vector256<int>.Zero; var s1 = s0; var s2 = s0; var s3 = s0;
-                for (var group = 16; group > 0; group--)
-                {
-                    // 16 columns with one scale per row.
-                    var scale = Avx.LoadVector256(sc);
-                    StepQ6K<TN>(wp, qp, q1, q2, q3, 0, scale, ref s0, ref s1, ref s2, ref s3);
-                    StepQ6K<TN>(wp, qp, q1, q2, q3, 1, scale, ref s0, ref s1, ref s2, ref s3);
-                    wp += 256; qp += 16; sc += 32;
-                }
-                FinishQ6K(w, half, s0, meta, acc);
-                if (TN.N > 1) FinishQ6K(w, half, s1, meta + metaStride, acc + accStride);
-                if (TN.N > 2) FinishQ6K(w, half, s2, meta + 2 * metaStride, acc + 2 * accStride);
-                if (TN.N > 3) FinishQ6K(w, half, s3, meta + 3 * metaStride, acc + 3 * accStride);
+                var a00 = Avx2.BroadcastScalarToVector256((int*)start).AsInt16(); var a01 = a00;
+                var a10 = TN.N > 1 ? Avx2.BroadcastScalarToVector256((int*)(start + m1)).AsInt16() : default; var a11 = a10;
+                var a20 = TN.N > 2 ? Avx2.BroadcastScalarToVector256((int*)(start + m2)).AsInt16() : default; var a21 = a20;
+                var a30 = TN.N > 3 ? Avx2.BroadcastScalarToVector256((int*)(start + m3)).AsInt16() : default; var a31 = a30;
+                Step<TN>(wp, q, q1, q2, q3, 0, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
+                Step<TN>(wp, q, q1, q2, q3, 1, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
+                Step<TN>(wp, q, q1, q2, q3, 2, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
+                Step<TN>(wp, q, q1, q2, q3, 3, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
+                var s0 = Avx.LoadVector256(sc);
+                var s1 = Avx.LoadVector256(sc + 16);
+                AddInt32(sum, Avx2.MultiplyAddAdjacent(a00, s0));
+                AddInt32(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
+                if (TN.N > 1) { AddInt32(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); AddInt32(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
+                if (TN.N > 2) { AddInt32(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); AddInt32(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
+                if (TN.N > 3) { AddInt32(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); AddInt32(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                wp += 256; q += 16; sc += 32; start += 4;
+            }
+
+            for (var t = 0; t < TN.N; t++)
+            {
+                var d = Avx.BroadcastScalarToVector256((float*)(meta + t * metaStride));
+                var a = acc + t * accStride;
+                Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w)), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16)), Avx.LoadVector256(a)));
+                Avx.Store(a + 8, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + 8)), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16 + 8)), Avx.LoadVector256(a + 8)));
             }
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FinishQ6K(byte* w, int half, Vector256<int> sum, byte* meta, float* acc)
-    {
-        var pairs = (short*)(w + K6Pairs + half * 32);
-        var sums = (int*)(meta + KSums16);
-        var bias = Avx2.MultiplyAddAdjacent(Avx2.BroadcastScalarToVector256(sums).AsInt16(), Avx.LoadVector256(pairs));
-        for (var i = 1; i < 8; i++)
-            bias = Avx2.Add(bias, Avx2.MultiplyAddAdjacent(Avx2.BroadcastScalarToVector256(sums + i).AsInt16(), Avx.LoadVector256(pairs + i * 32)));
-        // The weights are offset by 32, so the exact integer sum is (sum - 32 * bias).
-        var exact = Avx2.Subtract(sum, Avx2.ShiftLeftLogical(bias, 5));
-        var a = acc + half * 8;
-        var d = Avx.Multiply(Avx.BroadcastScalarToVector256((float*)meta), Avx.LoadVector256((float*)w + half * 8));
-        Avx.Store(a, Fma.MultiplyAdd(d, Avx.ConvertToVector256Single(exact), Avx.LoadVector256(a)));
     }
 
     /// <summary>
