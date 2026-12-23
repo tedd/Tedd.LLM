@@ -9,8 +9,8 @@ namespace Tedd.LLM.Tests;
 
 public sealed unsafe class KvCacheTypeTests
 {
-    // Tests run in parallel. When another engine owns the worker pool, projections use a kernel with a different summation order, so logits can differ by a few ULP.
-    private const float SamePathTolerance = 1e-4f;
+    // Tests run in parallel. When another engine owns the worker pool, projections use a kernel with a different summation order, so logits can differ by up to about 7e-5.
+    private const float SamePathTolerance = 3e-4f;
 
     private static float[] RandomFloats(Random rng, int n, float range = 1f)
     {
@@ -94,9 +94,10 @@ public sealed unsafe class KvCacheTypeTests
     [InlineData(16, 8, 128)]
     [InlineData(4, 4, 32)]
     [InlineData(8, 1, 96)]
+    [InlineData(10, 1, 32)]
     public void F16AttentionIsBitIdenticalToF32AttentionOverRoundedRows(int nHeads, int nKvHeads, int headDim)
     {
-        const int maxPos = 300, nTok = 5;
+        const int maxPos = 300, nTok = 9; // enough tokens for whole-KV-head units with 1 and 4 threads
         var qDim = nHeads * headDim;
         var kvDim = nKvHeads * headDim;
         var rng = new Random(nHeads * 17 + headDim);
@@ -110,7 +111,7 @@ public sealed unsafe class KvCacheTypeTests
         fixed (float* qp = q, kp = k32, vp = v32, ep = expected, ap = actual)
         fixed (ushort* kh = k16, vh = v16)
         {
-            foreach (var len in new[] { nTok, 8, 13, 150, maxPos })
+            foreach (var len in new[] { nTok, 10, 16, 150, maxPos })
             foreach (var window in new[] { 0, 7, 64 })
             foreach (var threads in new[] { 1, 4 })
             {

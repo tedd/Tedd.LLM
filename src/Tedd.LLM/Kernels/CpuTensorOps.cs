@@ -2519,7 +2519,7 @@ public static unsafe partial class CpuTensorOps
     }
 
     /// <summary>
-    /// Attention for up to 3 query heads that share one KV head (MEM-11/MEM-14): each K/V line is fetched once for all of them.
+    /// Attention for query heads that share one KV head (MEM-11/MEM-14): each K/V line is fetched once for all of them.
     /// Later positions are prefetched, because the per-position stride (up to one 4 KB page) defeats the hardware prefetcher.
     /// Results are bit-identical to <see cref="ComputeGqaHead"/>: same dot product and same per-lane accumulation order.
     /// FP16 rows are decoded once into an L1 buffer and then use the same arithmetic, thus F16 differs from F32 only by the rounding of K and V.
@@ -2528,8 +2528,6 @@ public static unsafe partial class CpuTensorOps
     private static void ComputeGqaSharedKv(ref GqaTask s, int h0, int heads)
     {
         const int PrefetchPositions = 6;
-        const int BlockPositions = 8;
-        var f16 = s.KvType == KvCacheType.F16;
         var headDim = s.HeadDim;
         var stride = (long)s.KvStride;
         var kvOff = (long)(h0 / s.HeadsPerKv) * headDim;
@@ -2538,81 +2536,107 @@ public static unsafe partial class CpuTensorOps
         var q0 = s.Q + (long)h0 * headDim;
         var out0 = s.AttnOut + (long)h0 * headDim;
         float* scores = stackalloc float[attendLen * heads];
-        float* decoded = stackalloc float[f16 ? BlockPositions * headDim : 1];
 
         // Pass 1: K dot products for every query head while the K row is in L1.
-        for (var i = 0; i < attendLen; i++)
+        if (s.KvType == KvCacheType.F16)
         {
-            float* kp;
-            if (f16)
+            ScoreKeysF16((ushort*)s.KCache + first, stride, attendLen, q0, headDim, heads, s.Scale, scores);
+        }
+        else
+        {
+            var kBase = (float*)s.KCache + first;
+            for (var i = 0; i < attendLen; i++)
             {
-                var kp16 = (ushort*)s.KCache + first + i * stride;
-                if (i + PrefetchPositions < attendLen)
-                {
-                    var pf = kp16 + PrefetchPositions * stride;
-                    for (var d = 0; d < headDim; d += 32) Sse.Prefetch0(pf + d);
-                }
-                GgmlQuant.DecodeFp16Row(kp16, decoded, headDim);
-                kp = decoded;
-            }
-            else
-            {
-                kp = (float*)s.KCache + first + i * stride;
+                var kp = kBase + i * stride;
                 if (i + PrefetchPositions < attendLen)
                 {
                     var pf = kp + PrefetchPositions * stride;
                     for (var d = 0; d < headDim; d += 16) Sse.Prefetch0(pf + d);
                 }
+                for (var j = 0; j < heads; j++)
+                    scores[j * attendLen + i] = GgmlQuant.VecDotF32(q0 + (long)j * headDim, kp, headDim) * s.Scale;
             }
-            for (var j = 0; j < heads; j++)
-                scores[j * attendLen + i] = GgmlQuant.VecDotF32(q0 + (long)j * headDim, kp, headDim) * s.Scale;
         }
 
         // Pass 2: softmax per head.
         for (var j = 0; j < heads; j++)
             SoftmaxInPlace(scores + j * attendLen, attendLen);
 
-        // Pass 3: V accumulation in blocks of 8 positions, so each V row is consumed while it is in L1. A full-length column
-        // sweep would alias when the stride is 4 KB (every row maps to one 8-way L1 set). Next block goes to L2 for the same reason.
-        // 32-float columns: 3 heads x 4 accumulators + 3 weights fit in 16 YMM registers.
+        // Pass 3: V accumulation.
         new Span<float>(out0, headDim * heads).Clear();
-        var rowStep = f16 ? headDim : stride;
-        var pfStep = f16 ? 0 : BlockPositions * stride;
-        for (var i0 = 0; i0 < attendLen; i0 += BlockPositions)
+        if (s.KvType == KvCacheType.F16)
+            AccumulateValuesF16((ushort*)s.VCache + first, stride, attendLen, scores, out0, headDim, heads);
+        else
+            AccumulateValues((float*)s.VCache + first, stride, ValueBlock * stride, attendLen, scores, attendLen, out0, headDim, heads);
+    }
+
+    // Positions per V block. 8 rows of one KV head stay in L1 while all their columns are read.
+    private const int ValueBlock = 8;
+
+    /// <summary>Pass 1 of <see cref="ComputeGqaSharedKv"/> for FP16 rows: each row is decoded once for all query heads.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void ScoreKeysF16(ushort* keys, long stride, int positions, float* q, int headDim, int heads, float scale, float* scores)
+    {
+        const int PrefetchPositions = 6;
+        float* row = stackalloc float[headDim];
+        for (var i = 0; i < positions; i++, keys += stride)
         {
-            var i1 = Math.Min(i0 + BlockPositions, attendLen);
-            var w0 = scores + i0;
-            var w1 = w0 + attendLen;
-            var w2 = w1 + attendLen;
-            var n = i1 - i0;
-            float* vBlock;
-            if (f16)
+            // A prefetch past the last position is harmless: a prefetch of an invalid address does not fault.
+            for (var d = 0; d < headDim; d += 32) Sse.Prefetch0(keys + PrefetchPositions * stride + d);
+            GgmlQuant.DecodeFp16Row(keys, row, headDim);
+            for (var j = 0; j < heads; j++)
+                scores[(long)j * positions + i] = GgmlQuant.VecDotF32(q + (long)j * headDim, row, headDim) * scale;
+        }
+    }
+
+    /// <summary>Pass 3 of <see cref="ComputeGqaSharedKv"/> for FP16 rows: each block is decoded once for all query heads.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void AccumulateValuesF16(ushort* values, long stride, int positions, float* scores, float* output, int headDim, int heads)
+    {
+        float* block = stackalloc float[ValueBlock * headDim];
+        for (var i0 = 0; i0 < positions; i0 += ValueBlock)
+        {
+            var n = Math.Min(ValueBlock, positions - i0);
+            for (var i = 0; i < n; i++, values += stride)
             {
-                var vp16 = (ushort*)s.VCache + first + i0 * stride;
-                for (var i = 0; i < n; i++, vp16 += stride)
-                {
-                    for (var d = 0; d < headDim; d += 32) Sse.Prefetch1(vp16 + BlockPositions * stride + d);
-                    GgmlQuant.DecodeFp16Row(vp16, decoded + (long)i * headDim, headDim);
-                }
-                vBlock = decoded;
+                for (var d = 0; d < headDim; d += 32) Sse.Prefetch1(values + ValueBlock * stride + d);
+                GgmlQuant.DecodeFp16Row(values, block + (long)i * headDim, headDim);
             }
-            else
-            {
-                vBlock = (float*)s.VCache + first + i0 * stride;
-            }
+            for (var j = 0; j < heads; j += 3)
+                AccumulateValues(block, headDim, 0, n, scores + (long)j * positions + i0, positions, output + (long)j * headDim, headDim, Math.Min(3, heads - j));
+        }
+    }
+
+    /// <summary>
+    /// output[h] += sum of weight[h][i] * value[i] over all positions, for 1 to 3 heads.
+    /// Blocks of 8 positions, so each V row is consumed while it is in L1. A full-length column sweep would alias when the stride is 4 KB
+    /// (every row maps to one 8-way L1 set). The next block goes to L2 for the same reason.
+    /// 32-float columns: 3 heads x 4 accumulators + 3 weights fit in 16 YMM registers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AccumulateValues(
+        float* values, long rowStep, long prefetchStep, int count, float* weights, int weightStride, float* output, int headDim, int heads)
+    {
+        for (var i0 = 0; i0 < count; i0 += ValueBlock)
+        {
+            var positions = Math.Min(ValueBlock, count - i0);
+            var block = values + i0 * rowStep;
+            var w0 = weights + i0;
+            var w1 = w0 + weightStride;
+            var w2 = w1 + weightStride;
             for (var d = 0; d < headDim; d += 32)
             {
-                var oa = out0 + d;
+                var oa = output + d;
                 var a0 = Avx.LoadVector256(oa); var a1 = Avx.LoadVector256(oa + 8);
                 var a2 = Avx.LoadVector256(oa + 16); var a3 = Avx.LoadVector256(oa + 24);
-                var vp = vBlock + d;
+                var vp = block + d;
                 if (heads == 1)
                 {
-                    for (var i = 0; i < n; i++, vp += rowStep)
+                    for (var i = 0; i < positions; i++, vp += rowStep)
                     {
                         // A prefetch past the last position is harmless: a prefetch of an invalid address does not fault.
-                        Sse.Prefetch1(vp + pfStep);
-                        Sse.Prefetch1(vp + pfStep + 16);
+                        Sse.Prefetch1(vp + prefetchStep);
+                        Sse.Prefetch1(vp + prefetchStep + 16);
                         var w = Vector256.Create(w0[i]);
                         a0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, a0);
                         a1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, a1);
@@ -2627,10 +2651,10 @@ public static unsafe partial class CpuTensorOps
                     var b2 = Avx.LoadVector256(ob + 16); var b3 = Avx.LoadVector256(ob + 24);
                     if (heads == 2)
                     {
-                        for (var i = 0; i < n; i++, vp += rowStep)
+                        for (var i = 0; i < positions; i++, vp += rowStep)
                         {
-                            Sse.Prefetch1(vp + pfStep);
-                            Sse.Prefetch1(vp + pfStep + 16);
+                            Sse.Prefetch1(vp + prefetchStep);
+                            Sse.Prefetch1(vp + prefetchStep + 16);
                             var v0 = Avx.LoadVector256(vp); var v1 = Avx.LoadVector256(vp + 8);
                             var v2 = Avx.LoadVector256(vp + 16); var v3 = Avx.LoadVector256(vp + 24);
                             var w = Vector256.Create(w0[i]);
@@ -2646,10 +2670,10 @@ public static unsafe partial class CpuTensorOps
                         var oc = ob + headDim;
                         var c0 = Avx.LoadVector256(oc); var c1 = Avx.LoadVector256(oc + 8);
                         var c2 = Avx.LoadVector256(oc + 16); var c3 = Avx.LoadVector256(oc + 24);
-                        for (var i = 0; i < n; i++, vp += rowStep)
+                        for (var i = 0; i < positions; i++, vp += rowStep)
                         {
-                            Sse.Prefetch1(vp + pfStep);
-                            Sse.Prefetch1(vp + pfStep + 16);
+                            Sse.Prefetch1(vp + prefetchStep);
+                            Sse.Prefetch1(vp + prefetchStep + 16);
                             var w = Vector256.Create(w0[i]);
                             a0 = Fma.MultiplyAdd(Avx.LoadVector256(vp), w, a0);
                             a1 = Fma.MultiplyAdd(Avx.LoadVector256(vp + 8), w, a1);
@@ -2896,11 +2920,12 @@ public static unsafe partial class CpuTensorOps
             KvStride = nKvHeads * headDim, StartPos = startPos, NTok = nTok,
             KvLen = kvLen, SwaWindow = swaWindow, Scale = scale, NextIdx = 0
         };
-        // Query heads of one KV head share each decoded FP16 row.
+        // Query heads of one KV head share each decoded FP16 row. Split them only when there are too few items for the threads.
         var maxAttend = swaWindow > 0 ? Math.Min(swaWindow, kvLen) : kvLen;
         if (kvType == KvCacheType.F16 && nHeads % nKvHeads == 0 && CanShareKv(headDim, maxAttend))
         {
-            task.UnitsPerKv = (task.HeadsPerKv + 2) / 3;
+            var maxHeads = nTok * nKvHeads >= 4 * threads ? 12 : 3; // 12 heads need 96 KB of stack for the scores
+            task.UnitsPerKv = (task.HeadsPerKv + maxHeads - 1) / maxHeads;
             task.ItemsPerTok = task.UnitsPerKv * nKvHeads;
         }
         CpuWorkerPool.Shared.Run(Math.Min(Math.Max(1, threads), nTok * task.ItemsPerTok), &GqaPrefillWorker, &task);
