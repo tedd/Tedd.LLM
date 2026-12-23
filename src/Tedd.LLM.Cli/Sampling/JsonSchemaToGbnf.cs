@@ -37,6 +37,7 @@ public static class JsonSchemaToGbnf
         private readonly JsonElement _root;
         private readonly Dictionary<string, string> _rules = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _refCache = new(StringComparer.Ordinal);
+        private readonly Queue<(string RuleName, JsonElement Target)> _openRefs = new(); // Not visited in place: a long chain of references would overflow the stack.
         private int _nextId;
 
         public Builder(JsonElement root) => _root = root;
@@ -45,6 +46,8 @@ public static class JsonSchemaToGbnf
         {
             var rootExpr = Visit(_root, "root");
             _rules["root"] = rootExpr;
+            while (_openRefs.TryDequeue(out var open))
+                _rules[open.RuleName] = Visit(open.Target, open.RuleName);
 
             var sb = new StringBuilder(1024);
             // Emit root first, then generated rules, then primitive helpers.
@@ -91,7 +94,7 @@ public static class JsonSchemaToGbnf
                 {
                     var ruleName = AllocRule("ref");
                     _refCache[refStr] = ruleName;
-                    _rules[ruleName] = Visit(target.Value, ruleName);
+                    _openRefs.Enqueue((ruleName, target.Value));
                     return ruleName;
                 }
             }
@@ -188,8 +191,8 @@ public static class JsonSchemaToGbnf
             {
                 var sb = new StringBuilder();
                 sb.Append("\"[\" space ").Append(itemExpr);
-                for (var i = 1; i < minItems; i++)
-                    sb.Append(" \",\" space ").Append(itemExpr);
+                if (minItems > 1)
+                    sb.Append(" ( \",\" space ").Append(itemExpr).Append(" ){").Append(minItems - 1).Append('}');
                 sb.Append(" ( \",\" space ").Append(itemExpr).Append(" )* \"]\" space");
                 _rules[ruleName] = sb.ToString();
             }
@@ -214,8 +217,8 @@ public static class JsonSchemaToGbnf
                     else
                     {
                         sb.Append(itemExpr);
-                        for (var i = 1; i < minItems; i++)
-                            sb.Append(" \",\" space ").Append(itemExpr);
+                        if (minItems > 1)
+                            sb.Append(" ( \",\" space ").Append(itemExpr).Append(" ){").Append(minItems - 1).Append('}');
                         var extra = Math.Max(0, maxItems - minItems);
                         if (extra > 0)
                             sb.Append(" ( \",\" space ").Append(itemExpr).Append(" ){0,").Append(extra).Append('}');
@@ -272,20 +275,19 @@ public static class JsonSchemaToGbnf
             else
             {
                 // All properties optional: allow empty object or any ordered subset.
-                var optChain = BuildOptionalChain(ordered, 0);
+                // The rest of the chain occurs twice, so it has its own rule. A copy would double the text for each property.
+                var optChain = ordered[^1].KvRule;
+                for (var i = ordered.Count - 2; i >= 0; i--)
+                {
+                    var rest = AllocRule(nameHint + "-rest");
+                    _rules[rest] = optChain;
+                    optChain = $"{ordered[i].KvRule} ( \",\" space {rest} )? | {rest}";
+                }
                 sb.Append("( ").Append(optChain).Append(" )?");
             }
             sb.Append(" \"}\" space");
             _rules[ruleName] = sb.ToString();
             return ruleName;
-        }
-
-        private static string BuildOptionalChain(List<(string Name, string KvRule, bool IsRequired)> items, int idx)
-        {
-            if (idx >= items.Count - 1)
-                return items[idx].KvRule;
-            var rest = BuildOptionalChain(items, idx + 1);
-            return $"{items[idx].KvRule} ( \",\" space ( {rest} ) )? | {rest}";
         }
 
         private JsonElement? ResolvePointer(string pointer)
