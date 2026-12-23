@@ -521,7 +521,7 @@ public sealed class GbnfGrammar
 }
 
 /// <summary>Mutable incremental grammar acceptance state supporting zero-allocation token probing, cloning, and reset.</summary>
-public sealed class GbnfState
+public sealed partial class GbnfState
 {
     // Each stack frame packs (RuleId << 20) | Offset into a single int for compact cache-friendly copying.
     private const int OffsetMask = (1 << 20) - 1;
@@ -729,6 +729,9 @@ public sealed class GbnfState
     private int _pendingUtf8Needed;
     private uint _pendingUtf8Codepoint;
 
+    /// <summary>Changes with each accepted input and each reset.</summary>
+    internal int Version { get; private set; }
+
     internal GbnfState(GbnfGrammar grammar)
     {
         _grammar = grammar;
@@ -777,6 +780,7 @@ public sealed class GbnfState
         _acceptsEnd = _grammar.RootAcceptsEnd;
         _pendingUtf8Needed = 0;
         _pendingUtf8Codepoint = 0;
+        Version++;
     }
 
     /// <summary>Test whether appending raw UTF-8 token bytes <paramref name="utf8"/> keeps at least one valid grammar path alive.</summary>
@@ -854,6 +858,7 @@ public sealed class GbnfState
     {
         var len = utf8.Length;
         if (len == 0) return;
+        Version++;
 
         ref byte utf8Ref = ref MemoryMarshal.GetReference(utf8);
         for (var i = 0; i < len; i++)

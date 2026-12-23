@@ -250,7 +250,7 @@ public sealed class TokenizerAndGrammarTests
         }
     }
 
-    private static char[] BuildGpt2ByteMap()
+    internal static char[] BuildGpt2ByteMap()
     {
         var list = new List<int>();
         for (var b = 33; b <= 126; b++) list.Add(b);
@@ -265,7 +265,7 @@ public sealed class TokenizerAndGrammarTests
         return map;
     }
 
-    private static void WriteTokenizerOnlyGguf(string path, string model, string pre, string[] tokens, int[] types, string[] merges)
+    internal static void WriteTokenizerOnlyGguf(string path, string model, string pre, string[] tokens, int[] types, string[] merges)
     {
         static void WriteStr(BinaryWriter bw, string s) { var b = Encoding.UTF8.GetBytes(s); bw.Write((ulong)b.Length); bw.Write(b); }
         using var ms = new MemoryStream();

@@ -21,17 +21,20 @@ public sealed class GreedyGrammarSampler
     private readonly LlmTokenizer _tokenizer;
     private readonly GbnfState _state;
     private readonly TokenCandidate[] _topK = new TokenCandidate[TopKCandidateCount];
+    private readonly GrammarTokenFilter _filter;
 
     public GreedyGrammarSampler(LlmTokenizer tokenizer, GbnfGrammar grammar)
     {
         _tokenizer = tokenizer ?? throw new ArgumentNullException(nameof(tokenizer));
         _state = (grammar ?? throw new ArgumentNullException(nameof(grammar))).CreateState();
+        _filter = new GrammarTokenFilter(_tokenizer, _state);
     }
 
     private GreedyGrammarSampler(LlmTokenizer tokenizer, GbnfState clonedState)
     {
         _tokenizer = tokenizer;
         _state = clonedState;
+        _filter = new GrammarTokenFilter(_tokenizer, _state);
     }
 
     /// <summary>Clone this sampler for an independent concurrent batch slot without reparsing the grammar.</summary>
@@ -39,6 +42,9 @@ public sealed class GreedyGrammarSampler
 
     /// <summary>Reset grammar acceptance state back to the root rule for the next turn.</summary>
     public void Reset() => _state.Reset();
+
+    /// <summary>The tokens that the grammar accepts next, when they are few. See <see cref="GrammarTokenFilter.TryGetAcceptedTokens"/>.</summary>
+    public bool TryGetAcceptedTokens(out ReadOnlySpan<int> ids) => _filter.TryGetAcceptedTokens(out ids);
 
     /// <summary>Select the exact highest-logit token accepted by the active grammar state and advance the grammar.</summary>
     public int Sample(ReadOnlySpan<float> logits)
@@ -88,7 +94,14 @@ public sealed class GreedyGrammarSampler
             }
         }
 
-        // Tier 3: rare full-vocabulary constrained argmax scan (zero heap allocations).
+        // Tier 3a: a structural state accepts few tokens, so compare only these.
+        if (_filter.TryGetAcceptedTokens(out var accepted) && TryArgMax(logits[..vocabSize], accepted, out var acceptedBest))
+        {
+            AcceptToken(acceptedBest);
+            return acceptedBest;
+        }
+
+        // Tier 3b: rare full-vocabulary constrained argmax scan (zero heap allocations).
         if (_state.IsAligned && vocabSize > 0)
         {
             var asciiLo = _state.AsciiLo;
@@ -131,6 +144,19 @@ public sealed class GreedyGrammarSampler
 
         AcceptToken(validBestToken);
         return validBestToken;
+    }
+
+    /// <summary>The token with the highest logit of a list. Equal logits: the lowest id.</summary>
+    private static bool TryArgMax(ReadOnlySpan<float> logits, ReadOnlySpan<int> ids, out int best)
+    {
+        best = -1;
+        foreach (var id in ids)
+        {
+            if ((uint)id >= (uint)logits.Length) continue;
+            var v = logits[id];
+            if (best < 0 ? !float.IsNaN(v) : v > logits[best] || (v == logits[best] && id < best)) best = id;
+        }
+        return best >= 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

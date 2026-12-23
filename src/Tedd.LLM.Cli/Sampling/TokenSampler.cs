@@ -14,6 +14,7 @@ public sealed class TokenSampler
     private readonly GbnfGrammar _grammar;
     private readonly GreedyGrammarSampler _greedyGrammar;
     private readonly GbnfState _grammarState;
+    private readonly GrammarTokenFilter _grammarFilter;
     private readonly int[] _recentRing;
     private readonly Dictionary<int, int> _tokenCounts = [];
     private int _recentCount;
@@ -45,6 +46,7 @@ public sealed class TokenSampler
         {
             _greedyGrammar = new GreedyGrammarSampler(_tokenizer, _grammar);
             _grammarState = _grammar.CreateState();
+            _grammarFilter = new GrammarTokenFilter(_tokenizer, _grammarState);
         }
     }
 
@@ -146,12 +148,18 @@ public sealed class TokenSampler
 
     private int SampleStochastic(float[] logits, int vocab)
     {
-        // Fast path: when grammar is NOT active and TopK > 0 and TopK < vocab / 4, use SIMD Top-K directly!
         int candCount;
         var useMirostat = _params.Mirostat is 1 or 2;
         var effectiveTopK = !useMirostat && _params.TopK > 0 && _params.TopK < vocab ? _params.TopK : vocab;
 
-        if (_grammarState == null && effectiveTopK < vocab && effectiveTopK <= 256)
+        if (_grammarFilter != null)
+        {
+            var best = _grammarFilter.TopCandidates(logits.AsSpan(0, vocab), effectiveTopK);
+            candCount = best.Length;
+            if (_candidates.Length < candCount) _candidates = new TokenCandidate[candCount];
+            best.CopyTo(_candidates);
+        }
+        else if (effectiveTopK < vocab && effectiveTopK <= 256)
         {
             if (_candidates.Length < effectiveTopK) _candidates = new TokenCandidate[effectiveTopK];
             candCount = GreedyGrammarSampler.SimdTopK(logits.AsSpan(0, vocab), _candidates.AsSpan(0, effectiveTopK));
@@ -159,25 +167,12 @@ public sealed class TokenSampler
         else
         {
             if (_candidates.Length < vocab) _candidates = new TokenCandidate[vocab];
-            candCount = 0;
-            for (var i = 0; i < vocab; i++)
-            {
-                var v = logits[i];
-                if (float.IsNaN(v) || float.IsNegativeInfinity(v)) continue;
-                if (_grammarState != null && !IsGrammarTokenAllowed(_grammarState, i)) continue;
-                _candidates[candCount++] = new TokenCandidate(i, v);
-            }
-
-            if (candCount == 0)
-            {
-                // Fallback if grammar rejected all tokens (should not occur for valid grammars).
-                return GreedyGrammarSampler.SimdArgMax(logits.AsSpan(0, vocab), out _);
-            }
-
-            Array.Sort(_candidates, 0, candCount, DescendingCandidateComparer.Instance);
-            if (!useMirostat && effectiveTopK < candCount)
-                candCount = effectiveTopK;
+            candCount = Math.Min(effectiveTopK, GrammarTokenFilter.SortDescending(logits.AsSpan(0, vocab), _candidates));
         }
+
+        // Fallback if grammar rejected all tokens (should not occur for valid grammars).
+        if (candCount == 0)
+            return GreedyGrammarSampler.SimdArgMax(logits.AsSpan(0, vocab), out _);
 
         if (candCount == 1)
             return _candidates[0].Id;
@@ -303,17 +298,6 @@ public sealed class TokenSampler
         return _candidates[chosenIdx].Id;
     }
 
-    private bool IsGrammarTokenAllowed(GbnfState state, int tokenId)
-    {
-        if (_tokenizer.IsEndOfGeneration(tokenId))
-            return state.CanTerminate;
-        var tt = _tokenizer.GetTokenType(tokenId);
-        if (tt is LlmTokenType.Control or LlmTokenType.Unused or LlmTokenType.Unknown)
-            return false;
-        var bytes = _tokenizer.GetTokenBytes(tokenId, includeSpecial: false);
-        return !bytes.IsEmpty && state.CanAcceptUtf8(bytes);
-    }
-
     private void AcceptGrammarToken(GbnfState state, int tokenId)
     {
         if (_tokenizer.IsEndOfGeneration(tokenId)) return;
@@ -372,15 +356,5 @@ public sealed class TokenSampler
         _rngS2 ^= t;
         _rngS3 = ulong.RotateLeft(_rngS3, 45);
         return (result >> 40) * (1.0f / (1u << 24));
-    }
-
-    private sealed class DescendingCandidateComparer : IComparer<TokenCandidate>
-    {
-        public static readonly DescendingCandidateComparer Instance = new();
-        public int Compare(TokenCandidate a, TokenCandidate b)
-        {
-            var cmp = b.Logit.CompareTo(a.Logit);
-            return cmp != 0 ? cmp : a.Id.CompareTo(b.Id);
-        }
     }
 }

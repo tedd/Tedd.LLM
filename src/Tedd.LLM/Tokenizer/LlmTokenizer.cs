@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Grammar;
 
 namespace Tedd.LLM.Tokenizer;
 
@@ -76,6 +77,11 @@ public sealed class LlmTokenizer
     internal readonly byte[] SamplerPieceLen;  // 0=empty/disallowed, 1=single-byte, 2=multi-byte
     internal readonly int[] SamplerBucketOffsets; // CSR offsets [0..127]=ASCII, [128]=non-ASCII, [129]=EOG, [130]=total
     internal readonly int[] SamplerBucketTokens;  // token IDs grouped by first byte for O(candidates) constrained sampling
+    private GrammarTokenIndex _grammarIndex;
+
+    /// <summary>The tokens in byte order. The first use with a grammar builds it.</summary>
+    internal GrammarTokenIndex GrammarIndex => _grammarIndex ??= new GrammarTokenIndex(_decodedNormalPieces, SamplerBucketOffsets, SamplerBucketTokens);
+
     private readonly Dictionary<string, int> _tokenToId;
     private readonly bool[] _isEog;
     private readonly int[] _byteTokenIds;
