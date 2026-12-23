@@ -206,6 +206,10 @@ public sealed class ApiServer : IAsyncDisposable
         {
             await resp.SendErrorAsync(400, aex.Message, ct);
         }
+        catch (FormatException fex)
+        {
+            await resp.SendErrorAsync(400, fex.Message, ct);
+        }
         catch (InvalidOperationException iex)
         {
             await resp.SendErrorAsync(400, iex.Message, ct);
@@ -377,7 +381,8 @@ public sealed class ApiServer : IAsyncDisposable
             BatchSize = numBatch ?? 512,
             Lookup = Lookup,
             SelectLogits = SelectLogits,
-            Sampling = effectiveSampling
+            Sampling = effectiveSampling,
+            Grammar = effectiveSampling.CompileGrammar()
         };
 
         if (stream)
@@ -517,7 +522,8 @@ public sealed class ApiServer : IAsyncDisposable
             BatchSize = numBatch ?? 512,
             Lookup = Lookup,
             SelectLogits = SelectLogits,
-            Sampling = effectiveSampling
+            Sampling = effectiveSampling,
+            Grammar = effectiveSampling.CompileGrammar()
         };
 
         if (stream)
@@ -799,7 +805,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt), ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
+        var genReq = new GenerationRequest { PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt), ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling, Grammar = sampling.CompileGrammar() };
 
         if (stream)
         {
@@ -898,7 +904,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt), ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
+        var genReq = new GenerationRequest { PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt), ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling, Grammar = sampling.CompileGrammar() };
 
         if (stream)
         {
@@ -1025,7 +1031,8 @@ public sealed class ApiServer : IAsyncDisposable
             CachePrompt = cachePrompt,
             Lookup = Lookup,
             SelectLogits = SelectLogits,
-            Sampling = sampling
+            Sampling = sampling,
+            Grammar = sampling.CompileGrammar()
         };
 
         if (stream)

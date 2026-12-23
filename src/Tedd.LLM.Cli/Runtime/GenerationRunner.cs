@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Text;
 using Tedd.LLM.Cli.Sampling;
 using Tedd.LLM.Cli.Templates;
+using Tedd.LLM.Grammar;
 using Tedd.LLM.Model;
 
 namespace Tedd.LLM.Cli.Runtime;
@@ -24,6 +25,8 @@ public sealed class GenerationRequest
     /// <summary>Compute only the logits that the sampler can use. Changes the speed only; ignored with GPU layers.</summary>
     public bool SelectLogits { get; init; } = true;
     public SamplingParams Sampling { get; init; } = new();
+    /// <summary>The compiled grammar of <see cref="Sampling"/>, or null when the generation must compile it. A stream needs it before the response starts, because an error cannot change the status later.</summary>
+    public GbnfGrammar Grammar { get; init; }
 }
 
 public sealed class GenerationResult
@@ -140,7 +143,7 @@ public static class GenerationRunner
         var logits = new float[weights.Params.VocabSize];
         var batchSize = Math.Max(1, request.BatchSize);
         var sampling = request.Sampling ?? new SamplingParams();
-        var sampler = new TokenSampler(tokenizer, sampling);
+        var sampler = new TokenSampler(tokenizer, sampling, request.Grammar);
         sampler.SeedHistory(promptTokens);
 
         LogitSelection Selection() => request.SelectLogits ? sampler.Selection() : LogitSelection.All;

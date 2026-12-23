@@ -56,7 +56,8 @@ public sealed class SamplingParams
         if (!string.IsNullOrWhiteSpace(JsonSchemaText))
         {
             var gbnf = JsonSchemaToGbnf.Convert(JsonSchemaText);
-            return GbnfGrammar.Parse(gbnf);
+            try { return GbnfGrammar.Parse(gbnf); }
+            catch (FormatException ex) { throw new FormatException($"The JSON schema cannot be used: {ex.Message}", ex); }
         }
 
         if (JsonFormat)
