@@ -83,7 +83,7 @@ public sealed class RecurrentStateTests
         }
 
         // From the last state to the first one, so that each rewind goes back. All states stay valid.
-        foreach (var state in saved.Reverse())
+        foreach (var state in Enumerable.Reverse(saved)) // For an array, .NET 8 selects the method that reverses in place.
         {
             var rest = tokens.AsSpan(state.TokenCount);
             using var fork = engine.ForkSequence(seq, state);
@@ -116,7 +116,7 @@ public sealed class RecurrentStateTests
         var logits = new float[expected.Length];
         var saved = engine.ForwardTokensAndSave(seq, tokens, logits, computeLogits: true, [0, 4, 20, 32, 36, 60]);
         Assert.Equal(expected, logits);
-        foreach (var state in saved.Reverse())
+        foreach (var state in Enumerable.Reverse(saved)) // For an array, .NET 8 selects the method that reverses in place.
         {
             Assert.Equal(0, state.TokenCount % LlmRecurrentState.TokenAlignment);
             engine.RewindSequence(seq, state);
