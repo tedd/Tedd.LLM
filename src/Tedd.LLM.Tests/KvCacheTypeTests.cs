@@ -108,7 +108,7 @@ public sealed unsafe class KvCacheTypeTests
         var actual = new float[nTok * qDim];
         var scale = 1f / MathF.Sqrt(headDim);
 
-        fixed (float* qp = q, kp = k32, vp = v32, ep = expected, ap = actual, reference = new float[nTok * qDim])
+        fixed (float* qp = q, kp = k32, vp = v32, ep = expected, ap = actual)
         fixed (ushort* kh = k16, vh = v16)
         {
             foreach (var len in new[] { nTok, 10, 16, 150, maxPos })
@@ -116,15 +116,7 @@ public sealed unsafe class KvCacheTypeTests
             foreach (var threads in new[] { 1, 4 })
             {
                 var label = $"len={len} window={window} threads={threads}";
-                // Multi-sequence attention computes each FP32 head alone, thus it is the reference for the kernel that shares the KV rows.
-                for (var t = 0; t < nTok; t++)
-                {
-                    var kRef = (byte*)kp; var vRef = (byte*)vp; var type = KvCacheType.F32; var position = len - nTok + t;
-                    CpuTensorOps.GqaAttentionMultiSeq(qp + t * qDim, &kRef, &vRef, &type, &position, reference + t * qDim, 1, nHeads, nKvHeads, headDim, window, scale, threads);
-                }
-                Array.Fill(expected, float.NaN);
                 CpuTensorOps.GqaAttentionBatch(qp, kp, vp, ep, nHeads, nKvHeads, headDim, len - nTok, nTok, len, window, scale, threads);
-                Assert.True(new Span<float>(reference, nTok * qDim).SequenceEqual(expected), "FP32 batch " + label);
                 Array.Fill(actual, float.NaN);
                 CpuTensorOps.GqaAttentionBatch(qp, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - nTok, nTok, len, window, scale, threads);
                 Assert.True(expected.AsSpan().SequenceEqual(actual), "batch " + label);

@@ -165,8 +165,8 @@ internal static unsafe partial class PackedGemm
         return true;
     }
 
-    /// <summary>Per-thread aligned buffers. Slot 0 holds panels, slot 1 holds activations of a caller that does not own the pool.</summary>
-    private sealed class ThreadScratch
+    /// <summary>Per-thread aligned buffers. Slot 0 holds the private data of a worker, slot 1 holds the shared data of a caller that does not own the pool.</summary>
+    internal sealed class ThreadScratch
     {
         [ThreadStatic] private static ThreadScratch t_instance;
         private readonly nint[] _ptr = new nint[2];

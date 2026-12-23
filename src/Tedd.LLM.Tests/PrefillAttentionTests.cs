@@ -1,0 +1,278 @@
+// Purpose: verify the packed prefill attention against a scalar reference and against the per-token operators.
+// Responsibilities: cover GQA shapes, tile tails, start positions, sliding windows, both KV cache types, QK-norm, both RoPE modes, and the path of a caller that does not own the worker pool.
+using System.Runtime.Intrinsics.X86;
+using Tedd.LLM.Kernels;
+using Tedd.LLM.Model;
+using Xunit;
+
+namespace Tedd.LLM.Tests;
+
+/// <summary>These tests hold the worker pool. The engine of a parallel test then uses other kernels with other rounding, so this class runs alone.</summary>
+[CollectionDefinition(nameof(PrefillAttentionTests), DisableParallelization = true)]
+public sealed class PrefillAttentionCollection;
+
+[Collection(nameof(PrefillAttentionTests))]
+public sealed unsafe class PrefillAttentionTests
+{
+    private const float Eps = 1e-6f;
+
+    private static float[] RandomFloats(Random rng, int n, float range = 1f)
+    {
+        var a = new float[n];
+        for (var i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * range;
+        return a;
+    }
+
+    private static (float[] Cos, float[] Sin) RopeTables(int positions, int half)
+    {
+        var cos = new float[positions * half];
+        var sin = new float[positions * half];
+        for (var p = 0; p < positions; p++)
+            for (var i = 0; i < half; i++)
+                (sin[p * half + i], cos[p * half + i]) = MathF.SinCos(p * MathF.Pow(10000f, -(float)i / half));
+        return (cos, sin);
+    }
+
+    /// <summary>One attention problem: the inputs of all positions, the KV caches after the old store path, and the queries after the old QK-norm and RoPE path.</summary>
+    private sealed class Case
+    {
+        public readonly int Heads, KvHeads, HeadDim, RotDim, Tokens, StartPos, Window;
+        public readonly KvCacheType Type;
+        public readonly RopeMode Mode;
+        public readonly bool NormalizeV;
+        public readonly float Scale;
+        public readonly float[] Q, K, V, NormQ, NormK, Cos, Sin, RotatedQ;
+        public readonly byte[] KCache, VCache;
+
+        public int Positions => StartPos + Tokens;
+        public int QDim => Heads * HeadDim;
+        public int KvDim => KvHeads * HeadDim;
+        public int ElementSize => Type == KvCacheType.F16 ? 2 : 4;
+
+        public Case(int heads, int kvHeads, int headDim, int tokens, int startPos, int window, KvCacheType type, RopeMode mode = RopeMode.NeoX, bool norm = false, bool normalizeV = false, int rotDim = 0, float range = 1f)
+        {
+            (Heads, KvHeads, HeadDim, Tokens, StartPos, Window, Type, Mode, NormalizeV) = (heads, kvHeads, headDim, tokens, startPos, window, type, mode, normalizeV);
+            RotDim = rotDim > 0 ? rotDim : headDim;
+            Scale = 1f / MathF.Sqrt(headDim);
+            var rng = new Random(heads * 1009 + headDim * 31 + tokens * 7 + startPos + window);
+            Q = RandomFloats(rng, tokens * QDim, range);
+            K = RandomFloats(rng, Positions * KvDim, range);
+            V = RandomFloats(rng, Positions * KvDim);
+            NormQ = norm ? RandomFloats(rng, headDim, 2f) : null;
+            NormK = norm ? RandomFloats(rng, headDim, 2f) : null;
+            (Cos, Sin) = RopeTables(Positions, RotDim / 2);
+
+            KCache = new byte[Positions * KvDim * ElementSize];
+            VCache = new byte[KCache.Length];
+            RotatedQ = (float[])Q.Clone();
+            var k = (float[])K.Clone();
+            var v = (float[])V.Clone();
+            fixed (float* q = RotatedQ, kp = k, vp = v, nq = NormQ, nk = NormK, cos = Cos, sin = Sin)
+            fixed (byte* kc = KCache, vc = VCache)
+            {
+                CpuTensorOps.ApplyQkNormRopeAndStoreKv(q, kp, vp, kc, vc, type, null, nk, normalizeV, Positions, 0, 0, kvHeads, headDim, RotDim, Eps, 0f, mode, null, 1, cos, sin);
+                CpuTensorOps.ApplyQkNormRopeAndStoreKv(q, null, null, null, null, type, nq, null, false, tokens, startPos, heads, 0, headDim, RotDim, Eps, 0f, mode, null, 1, cos, sin);
+            }
+        }
+
+        public float[] Run(int threads)
+        {
+            var output = new float[Tokens * QDim + 1];
+            Array.Fill(output, float.NaN);
+            fixed (float* q = Q, o = output, nq = NormQ, cos = Cos, sin = Sin)
+            fixed (byte* kc = KCache, vc = VCache)
+            {
+                PrefillAttention.Run(new PrefillAttentionArgs
+                {
+                    Q = q, Out = o, KCache = kc, VCache = vc, KvType = Type, QNormW = nq, Cos = cos, Sin = sin, RopeMode = Mode,
+                    Tokens = Tokens, StartPos = StartPos, Heads = Heads, KvHeads = KvHeads, HeadDim = HeadDim, RotDim = RotDim,
+                    Window = Window, Eps = Eps, Scale = Scale
+                }, threads);
+            }
+            Assert.True(float.IsNaN(output[^1]), "write past the end of the output");
+            return output[..^1];
+        }
+
+        /// <summary>The per-token operator over the same cache.</summary>
+        public float[] RunPerToken()
+        {
+            var output = new float[Tokens * QDim];
+            fixed (float* q = RotatedQ, o = output)
+            fixed (byte* kc = KCache, vc = VCache)
+                CpuTensorOps.GqaAttentionBatch(q, kc, vc, Type, o, Heads, KvHeads, HeadDim, StartPos, Tokens, Positions, Window, Scale, 1);
+            return output;
+        }
+
+        /// <summary>Scalar attention over the cache content.</summary>
+        public float[] Reference()
+        {
+            var k = Decode(KCache);
+            var v = Decode(VCache);
+            var output = new float[Tokens * QDim];
+            var weights = new double[Positions];
+            for (var t = 0; t < Tokens; t++)
+            for (var h = 0; h < Heads; h++)
+            {
+                var pos = StartPos + t;
+                var first = Window > 0 ? Math.Max(0, pos - Window + 1) : 0;
+                var kvHead = h / (Heads / KvHeads);
+                var max = double.NegativeInfinity;
+                for (var p = first; p <= pos; p++)
+                {
+                    var dot = 0.0;
+                    for (var d = 0; d < HeadDim; d++) dot += (double)RotatedQ[t * QDim + h * HeadDim + d] * k[p * KvDim + kvHead * HeadDim + d];
+                    weights[p] = dot * Scale;
+                    max = Math.Max(max, weights[p]);
+                }
+                var sum = 0.0;
+                for (var p = first; p <= pos; p++) sum += weights[p] = Math.Exp(weights[p] - max);
+                for (var d = 0; d < HeadDim; d++)
+                {
+                    var o = 0.0;
+                    for (var p = first; p <= pos; p++) o += weights[p] * v[p * KvDim + kvHead * HeadDim + d];
+                    output[t * QDim + h * HeadDim + d] = (float)(o / sum);
+                }
+            }
+            return output;
+        }
+
+        private float[] Decode(byte[] cache)
+        {
+            var values = new float[Positions * KvDim];
+            for (var i = 0; i < values.Length; i++)
+                values[i] = Type == KvCacheType.F16 ? (float)BitConverter.ToHalf(cache, i * 2) : BitConverter.ToSingle(cache, i * 4);
+            return values;
+        }
+    }
+
+    private static float MaxError(float[] expected, float[] actual)
+    {
+        var max = 0f;
+        for (var i = 0; i < expected.Length; i++) max = MathF.Max(max, MathF.Abs(expected[i] - actual[i]));
+        return max;
+    }
+
+    private static void AssertClose(float[] expected, float[] actual, string label, float tolerance = 3e-6f)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (var i = 0; i < expected.Length; i++)
+            Assert.True(MathF.Abs(expected[i] - actual[i]) <= tolerance, $"{label} at {i}: {expected[i]} vs {actual[i]}");
+    }
+
+    [Theory]
+    [InlineData(15, 5, 64)]
+    [InlineData(14, 2, 64)]
+    [InlineData(16, 8, 128)]
+    [InlineData(8, 2, 256)]
+    public void MatchesTheScalarReference(int heads, int kvHeads, int headDim)
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        Assert.True(PrefillAttention.Supports(heads, kvHeads, headDim));
+        foreach (var tokens in new[] { 8, 15, 16, 17, 33, 128 })
+        foreach (var startPos in new[] { 0, 50 })
+        foreach (var window in new[] { 0, 5, 16, 40 })
+        foreach (var type in new[] { KvCacheType.F32, KvCacheType.F16 })
+        {
+            var c = new Case(heads, kvHeads, headDim, tokens, startPos, window, type);
+            var label = $"tokens={tokens} start={startPos} window={window} {type}";
+            var expected = c.Reference();
+            var single = c.Run(threads: 1);
+            AssertClose(expected, single, label);
+            // The result does not depend on the worker that computes a unit.
+            Assert.True(single.AsSpan().SequenceEqual(c.Run(threads: 6)), "threads " + label);
+        }
+    }
+
+    [Theory]
+    [InlineData(RopeMode.Normal, false, 64)]
+    [InlineData(RopeMode.Normal, true, 64)]
+    [InlineData(RopeMode.NeoX, true, 64)]
+    [InlineData(RopeMode.NeoX, true, 32)]   // partial RoPE (Qwen3.5)
+    public void NormalizesAndRotatesAsThePerTokenOperators(RopeMode mode, bool norm, int rotDim)
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        foreach (var type in new[] { KvCacheType.F32, KvCacheType.F16 })
+        {
+            var c = new Case(6, 2, 64, 37, 11, 0, type, mode, norm, normalizeV: norm, rotDim);
+            AssertClose(c.Reference(), c.Run(threads: 3), $"{mode} norm={norm} rot={rotDim} {type}");
+        }
+    }
+
+    [Fact]
+    public void LargeScoresAndLongRangesMatchTheScalarReference()
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        // Scores up to several hundred: most weights underflow, and one ULP of a score is a relative weight error of 3e-5.
+        // The limit is therefore relative to the error of the per-token operator. A lane adds all products of a head in sequence, but the per-token
+        // dot product adds 32 short chains, so a somewhat larger rounding error is normal. 700 positions use several value blocks.
+        var c = new Case(4, 2, 32, 40, 660, 0, KvCacheType.F32, range: 20f);
+        var expected = c.Reference();
+        var (packed, perToken) = (MaxError(expected, c.Run(threads: 4)), MaxError(expected, c.RunPerToken()));
+        Assert.True(packed <= 3f * perToken, $"packed {packed}, per token {perToken}");
+        c = new Case(4, 2, 32, 40, 660, 300, KvCacheType.F16);
+        AssertClose(c.Reference(), c.Run(threads: 4), "long window");
+    }
+
+    [Fact]
+    public void CallerWithoutTheWorkerPoolGetsTheSameResult()
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        var c = new Case(15, 5, 64, 33, 20, 0, KvCacheType.F32);
+        var expected = c.Run(threads: 4);
+        var spin = new SpinWait();
+        while (!CpuWorkerPool.Shared.TryAcquire()) spin.SpinOnce();
+        try { Assert.True(expected.AsSpan().SequenceEqual(c.Run(threads: 4))); }
+        finally { CpuWorkerPool.Shared.Release(); }
+    }
+
+    [Fact]
+    public void UnsuitableShapesAreRejected()
+    {
+        Assert.False(PrefillAttention.Supports(4, 2, 24));
+        Assert.False(PrefillAttention.Supports(5, 2, 64));
+    }
+
+    [Theory]
+    [InlineData("llama")]
+    [InlineData("qwen2")]
+    [InlineData("qwen3")]
+    [InlineData("qwen35")]
+    [InlineData("lfm2")]
+    [InlineData("gemma4")]
+    public void EnginePrefillInChunksMatchesTokenByTokenEvaluation(string arch)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-attn-{arch}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch);
+            using var weights = LlmWeights.Load(path);
+            var vocab = weights.Params.VocabSize;
+            var prompt = new int[45];
+            for (var i = 0; i < prompt.Length; i++) prompt[i] = 4 + i * 5 % 12;
+            foreach (var type in new[] { KvCacheType.F32, KvCacheType.F16 })
+            {
+                using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 1, BatchThreads = 4, KvCacheType = type });
+                var expected = new float[vocab];
+                using (var s = engine.CreateSequence())
+                    foreach (var token in prompt) engine.ForwardTokens(s, [token], expected, computeLogits: true);
+
+                foreach (var chunks in new int[][] { [45], [20, 25], [3, 8, 34] })
+                {
+                    var actual = new float[vocab];
+                    using var s = engine.CreateSequence();
+                    var done = 0;
+                    foreach (var n in chunks)
+                    {
+                        engine.ForwardTokens(s, prompt.AsSpan(done, n), actual, computeLogits: true);
+                        done += n;
+                    }
+                    AssertClose(expected, actual, $"{arch} {type} chunks={string.Join('+', chunks)}", 2e-2f);
+                }
+            }
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+}

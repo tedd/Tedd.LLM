@@ -2,7 +2,6 @@
 // Responsibilities: prove that each dispatched worker runs exactly once for any sequence of thread counts, and that grouped query heads give the same bits as the per-head kernel.
 // Design intent: uses non-idempotent work items, so a duplicated or lost worker run changes the result.
 using Tedd.LLM.Kernels;
-using Tedd.LLM.Model;
 using Xunit;
 
 namespace Tedd.LLM.Tests;
@@ -127,9 +126,8 @@ public sealed unsafe class CpuDecodeParallelTests
             foreach (var window in new[] { 0, 5, 64 })
             foreach (var threads in new[] { 1, 4 })
             {
-                // Multi-sequence attention uses the per-head kernel.
-                var kRef = (byte*)kp; var vRef = (byte*)vp; var type = KvCacheType.F32; var position = len - 1;
-                CpuTensorOps.GqaAttentionMultiSeq(qp + qDim, &kRef, &vRef, &type, &position, ep + qDim, 1, nHeads, nKvHeads, headDim, window, scale, threads);
+                // Two-token batches use the per-head kernel; their last token attends to the same positions as the single-token call.
+                CpuTensorOps.GqaAttentionBatch(qp, kp, vp, ep, nHeads, nKvHeads, headDim, len - 2, 2, len, window, scale, threads);
                 Array.Fill(actual, float.NaN);
                 CpuTensorOps.GqaAttentionSingle(qp + qDim, kp, vp, ap, nHeads, nKvHeads, headDim, len - 1, len, window, scale, threads);
                 Assert.True(expected.AsSpan(qDim).SequenceEqual(actual), $"len={len} window={window} threads={threads}");

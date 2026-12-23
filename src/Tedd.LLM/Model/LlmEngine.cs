@@ -557,6 +557,9 @@ public sealed unsafe class LlmEngine : IDisposable
         var scale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
         var swaWindow = isSwa ? _hp.SlidingWindow : 0;
 
+        // The packed attention prepares the queries itself. The last layer keeps the per-token path, because only one token has an output there.
+        var packed = firstOut == 0 && nTok >= PrefillAttention.MinTokens && PrefillAttention.Supports(nHeads, nKvHeads, headDim);
+
         // 1 & 2. Q, K, V projections + cached-table RoPE (single barrier & single activation quant for all own-KV attention!).
         var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
         EnsureRopeTables(isSwa, startPos + nTok, out var cosArr, out var sinArr);
@@ -603,7 +606,7 @@ public sealed unsafe class LlmEngine : IDisposable
                     CpuTensorOps.ApplyQkNormRopeAndStoreKv(
                         qPtr, kPtr, vPtr, kCachePtr, vCachePtr, kvLayer.Type,
                         qNormW, kNormW, isGemma4,
-                        nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
+                        nTok, startPos, packed ? 0 : nHeads, nKvHeads, headDim, rotDim,
                         _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
                         cosPtr, sinPtr);
                 }
@@ -614,7 +617,7 @@ public sealed unsafe class LlmEngine : IDisposable
                 prologue.RunAll(normPtr, _hp.EmbeddingLength, nTok, threads);
                 CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, nTok, threads, qBias);
                 var half = rotDim / 2;
-                for (var t = 0; t < nTok; t++)
+                for (var t = 0; t < nTok && !packed; t++)
                 {
                     var qT = qPtr + (long)t * qDim;
                     if (qNormW != null)
@@ -622,6 +625,21 @@ public sealed unsafe class LlmEngine : IDisposable
                             CpuTensorOps.RmsNorm(qT + h * headDim, qNormW, qT + h * headDim, headDim, _hp.RmsNormEps);
                     var ropeOff = (long)(startPos + t) * half;
                     CpuTensorOps.ApplyRoPEWithTables(qT, nHeads, headDim, half, _hp.RopeMode, cosPtr + ropeOff, sinPtr + ropeOff);
+                }
+            }
+
+            if (packed)
+            {
+                fixed (byte* kCachePtr = &kvLayer.KData)
+                fixed (byte* vCachePtr = &kvLayer.VData)
+                {
+                    PrefillAttention.Run(new PrefillAttentionArgs
+                    {
+                        Q = qPtr, Out = attnOutPtr, KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type,
+                        QNormW = qNormW, Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode,
+                        Tokens = nTok, StartPos = startPos, Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim,
+                        Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
+                    }, threads);
                 }
             }
         }
@@ -639,23 +657,26 @@ public sealed unsafe class LlmEngine : IDisposable
         }
 
         // 3. Causal GQA/SWA Attention (single-barrier across all tokens and heads during prefill!)
-        fixed (byte* kCachePtr = &kvLayer.KData)
-        fixed (byte* vCachePtr = &kvLayer.VData)
+        if (!packed)
         {
-            var kvLen = startPos + nTok;
-            if (nTok < PackedGemm.MinTokens)
+            fixed (byte* kCachePtr = &kvLayer.KData)
+            fixed (byte* vCachePtr = &kvLayer.VData)
             {
-                // A small batch has the bits of single-token decode, thus it uses the attention of single-token decode.
-                for (var t = 0; t < nTok; t++)
-                    CpuTensorOps.GqaAttentionSingle(
-                        qPtr + (long)t * qDim, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr + (long)t * qDim,
-                        nHeads, nKvHeads, headDim, startPos + t, kvLen, swaWindow, scale, threads);
-            }
-            else
-            {
-                CpuTensorOps.GqaAttentionBatch(
-                    qPtr, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr,
-                    nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
+                var kvLen = startPos + nTok;
+                if (nTok < PackedGemm.MinTokens)
+                {
+                    // A small batch has the bits of single-token decode, thus it uses the attention of single-token decode.
+                    for (var t = 0; t < nTok; t++)
+                        CpuTensorOps.GqaAttentionSingle(
+                            qPtr + (long)t * qDim, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr + (long)t * qDim,
+                            nHeads, nKvHeads, headDim, startPos + t, kvLen, swaWindow, scale, threads);
+                }
+                else
+                {
+                    CpuTensorOps.GqaAttentionBatch(
+                        qPtr, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr,
+                        nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
+                }
             }
         }
 
