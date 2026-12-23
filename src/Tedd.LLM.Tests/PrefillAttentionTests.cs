@@ -227,6 +227,63 @@ public sealed unsafe class PrefillAttentionTests
         }
     }
 
+    /// <summary>The store of a batch without attention, for example in the last layer. The sleep makes workers late, so that the caller computes their tokens again.</summary>
+    [Theory]
+    [InlineData(KvCacheType.F32, true)]
+    [InlineData(KvCacheType.F32, false)]
+    [InlineData(KvCacheType.F16, true)]
+    [InlineData(KvCacheType.F16, false)]
+    public void TheParallelStoreHasTheBitsOfTheSerialStore(KvCacheType type, bool cachedTables)
+    {
+        const int heads = 6, kvHeads = 2, headDim = 64, rotDim = 32, startPos = 59;
+        var layout = new KvLayout(kvHeads, headDim, KvLayout.EngineChunkShift);
+        var rng = new Random(11);
+        float[] normQ = RandomFloats(rng, headDim, 2f), normK = RandomFloats(rng, headDim, 2f);
+        var (cos, sin) = RopeTables(128, rotDim / 2);
+
+        (float[] Q, byte[] K, byte[] V) Store(float[] q, float[] k, float[] v, int tokens, int firstQuery, int threads)
+        {
+            (q, k, v) = ((float[])q.Clone(), (float[])k.Clone(), (float[])v.Clone());
+            var kCache = new byte[layout.Elements(startPos + tokens) * (type == KvCacheType.F16 ? 2 : 4)];
+            var vCache = new byte[kCache.Length];
+            fixed (float* pq = q, pk = k, pv = v, nq = normQ, nk = normK, pCos = cos, pSin = sin)
+            fixed (byte* kc = kCache, vc = vCache)
+                CpuTensorOps.ApplyQkNormRopeAndStoreKv(pq, pk, pv, kc, vc, type, nq, nk, true, tokens, startPos, heads, kvHeads, headDim, rotDim, Eps, 10000f, RopeMode.NeoX, null, threads,
+                    cachedTables ? pCos : null, cachedTables ? pSin : null, layout, firstQuery, [q, k, v, normQ, normK, cos, sin]);
+            return (q, kCache, vCache);
+        }
+
+        var pool = CpuWorkerPool.Shared;
+        var repeated = pool.RepeatedUnits;
+        try
+        {
+            // The caller can be so fast that no worker gets a unit in one round.
+            for (var round = 0; round < 200 && pool.RepeatedUnits == repeated; round++)
+            foreach (var tokens in new[] { 8, 9, 35 })
+            foreach (var firstQuery in new[] { 0, 5, tokens - 1, tokens })
+            {
+                float[] q = RandomFloats(rng, tokens * heads * headDim), k = RandomFloats(rng, tokens * kvHeads * headDim), v = RandomFloats(rng, k.Length);
+                pool.SleepEveryNthUnit = 0;
+                var expected = Store(q, k, v, tokens, firstQuery, threads: 1);
+                Assert.Equal(q[..(firstQuery * heads * headDim)], expected.Q[..(firstQuery * heads * headDim)]);
+                foreach (var sleep in new[] { 0, 1 })
+                {
+                    pool.SleepEveryNthUnit = sleep;
+                    var actual = Store(q, k, v, tokens, firstQuery, threads: 4);
+                    var label = $"tokens={tokens} firstQuery={firstQuery} sleep={sleep}";
+                    Assert.True(expected.Q.AsSpan().SequenceEqual(actual.Q), "queries " + label);
+                    Assert.True(expected.K.AsSpan().SequenceEqual(actual.K), "K cache " + label);
+                    Assert.True(expected.V.AsSpan().SequenceEqual(actual.V), "V cache " + label);
+                }
+            }
+        }
+        finally
+        {
+            pool.SleepEveryNthUnit = 0;
+        }
+        Assert.True(pool.RepeatedUnits > repeated);
+    }
+
     [Theory]
     [InlineData(KvCacheType.F32)]
     [InlineData(KvCacheType.F16)]

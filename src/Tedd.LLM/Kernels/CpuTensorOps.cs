@@ -850,18 +850,23 @@ public static unsafe partial class CpuTensorOps
     }
 
     /// <summary>Parallel quantized matrix-matrix multiply for prefill/batched decode: out[T x M] = X[T x K] * W^T[M x K].</summary>
+    public static void MatMul(GgufTensorInfo weight, float* xBatch, float* outputBatch, int tokenCount, int threads, float* bias = null) =>
+        MatMul(weight, xBatch, outputBatch, tokenCount, threads, bias, default, default);
+
+    /// <summary>The same with a prologue that computes <paramref name="xBatch"/>. For <paramref name="inputs"/> see <see cref="PackedGemm.TryRun"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static void MatMul(GgufTensorInfo weight, float* xBatch, float* outputBatch, int tokenCount, int threads, float* bias = null)
+    internal static void MatMul(GgufTensorInfo weight, float* xBatch, float* outputBatch, int tokenCount, int threads, float* bias, GemmPrologue prologue, ReadOnlySpan<Array> inputs)
     {
+        var k = checked((int)weight.Ne0);
+        if (PackedGemm.TryRun([GemmProjection.From(weight, outputBatch, bias)], xBatch, k, tokenCount, threads, prologue: prologue, inputs: inputs))
+            return;
+        prologue.RunAll(xBatch, k, tokenCount, threads);
         if (tokenCount < PackedGemm.MinTokens)
         {
             MatMulSmallBatch(weight, xBatch, outputBatch, tokenCount, threads, bias);
             return;
         }
 
-        var k = checked((int)weight.Ne0);
-        if (PackedGemm.TryRun([GemmProjection.From(weight, outputBatch, bias)], xBatch, k, tokenCount, threads))
-            return;
         var m = checked((int)weight.Ne1);
         var type = weight.Type;
         var needsQ8K = NeedsQ8K(type, k);
@@ -984,14 +989,14 @@ public static unsafe partial class CpuTensorOps
         float* xBatch, float* outQ, float* outK, float* outV,
         int tokenCount, int threads,
         float* biasQ = null, float* biasK = null, float* biasV = null) =>
-        MatMulQkv(wQ, wK, wV, xBatch, outQ, outK, outV, tokenCount, threads, biasQ, biasK, biasV, default);
+        MatMulQkv(wQ, wK, wV, xBatch, outQ, outK, outV, tokenCount, threads, biasQ, biasK, biasV, default, default);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void MatMulQkv(
         GgufTensorInfo wQ, GgufTensorInfo wK, GgufTensorInfo wV,
         float* xBatch, float* outQ, float* outK, float* outV,
         int tokenCount, int threads,
-        float* biasQ, float* biasK, float* biasV, GemmPrologue prologue)
+        float* biasQ, float* biasK, float* biasV, GemmPrologue prologue, ReadOnlySpan<Array> inputs)
     {
         var k = checked((int)wQ.Ne0);
         var mQ = checked((int)wQ.Ne1);
@@ -1001,8 +1006,8 @@ public static unsafe partial class CpuTensorOps
         var q = GemmProjection.From(wQ, outQ, biasQ);
         var kp = GemmProjection.From(wK, outK, biasK);
         if (wV != null
-            ? PackedGemm.TryRun([q, kp, GemmProjection.From(wV, outV, biasV)], xBatch, k, tokenCount, threads, prologue: prologue)
-            : PackedGemm.TryRun([q, kp], xBatch, k, tokenCount, threads, prologue: prologue))
+            ? PackedGemm.TryRun([q, kp, GemmProjection.From(wV, outV, biasV)], xBatch, k, tokenCount, threads, prologue: prologue, inputs: inputs)
+            : PackedGemm.TryRun([q, kp], xBatch, k, tokenCount, threads, prologue: prologue, inputs: inputs))
             return;
         prologue.RunAll(xBatch, k, tokenCount, threads);
 
@@ -1132,7 +1137,7 @@ public static unsafe partial class CpuTensorOps
     internal static void MatMul4(
         GgufTensorInfo w0, GgufTensorInfo w1, GgufTensorInfo w2, GgufTensorInfo w3,
         float* xBatch, float* out0, float* out1, float* out2, float* out3,
-        int tokenCount, int threads, GemmPrologue prologue = default)
+        int tokenCount, int threads, GemmPrologue prologue = default, ReadOnlySpan<Array> inputs = default)
     {
         var k = checked((int)w0.Ne0);
         var m0 = checked((int)w0.Ne1);
@@ -1144,9 +1149,9 @@ public static unsafe partial class CpuTensorOps
         {
             // The two large matrices share one job. The small ones join it when their type permits.
             if (PackedGemm.Supports(w2.Type, k) && PackedGemm.Supports(w3.Type, k)
-                && PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1), GemmProjection.From(w2, out2), GemmProjection.From(w3, out3)], xBatch, k, tokenCount, threads, prologue: prologue))
+                && PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1), GemmProjection.From(w2, out2), GemmProjection.From(w3, out3)], xBatch, k, tokenCount, threads, prologue: prologue, inputs: inputs))
                 return;
-            if (PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1)], xBatch, k, tokenCount, threads, prologue: prologue))
+            if (PackedGemm.TryRun([GemmProjection.From(w0, out0), GemmProjection.From(w1, out1)], xBatch, k, tokenCount, threads, prologue: prologue with { DropsX = false }, inputs: inputs))
             {
                 MatMul(w2, xBatch, out2, tokenCount, threads);
                 MatMul(w3, xBatch, out3, tokenCount, threads);
@@ -1661,17 +1666,17 @@ public static unsafe partial class CpuTensorOps
         GgufTensorInfo wGate, GgufTensorInfo wUp,
         float* xBatch, float* outAct,
         int tokenCount, bool isGelu, int threads) =>
-        MatMulFusedGateUpAct(wGate, wUp, xBatch, outAct, tokenCount, isGelu, threads, default);
+        MatMulFusedGateUpAct(wGate, wUp, xBatch, outAct, tokenCount, isGelu, threads, default, default);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void MatMulFusedGateUpAct(
         GgufTensorInfo wGate, GgufTensorInfo wUp,
         float* xBatch, float* outAct,
-        int tokenCount, bool isGelu, int threads, GemmPrologue prologue)
+        int tokenCount, bool isGelu, int threads, GemmPrologue prologue, ReadOnlySpan<Array> inputs)
     {
         var k = checked((int)wGate.Ne0);
         var m = checked((int)wGate.Ne1);
-        if (PackedGemm.TryRun([GemmProjection.From(wGate, outAct), GemmProjection.From(wUp, null)], xBatch, k, tokenCount, threads, isGelu ? GemmActivation.GeGlu : GemmActivation.SwiGlu, prologue))
+        if (PackedGemm.TryRun([GemmProjection.From(wGate, outAct), GemmProjection.From(wUp, null)], xBatch, k, tokenCount, threads, isGelu ? GemmActivation.GeGlu : GemmActivation.SwiGlu, prologue, inputs))
             return;
         prologue.RunAll(xBatch, k, tokenCount, threads);
         var needsQ8K = NeedsQ8K(wGate.Type, k) || NeedsQ8K(wUp.Type, k);
@@ -1818,16 +1823,19 @@ public static unsafe partial class CpuTensorOps
         for (; i < n; i++) vec[i] *= scale;
     }
 
+    public static void AddInPlace(float* dst, float* src, int n) => Add(dst, src, dst, n);
+
+    /// <summary>dst = a + b.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static void AddInPlace(float* dst, float* src, int n)
+    internal static void Add(float* a, float* b, float* dst, int n)
     {
         var i = 0;
         if (Avx.IsSupported && n >= 8)
         {
             for (; i <= n - 8; i += 8)
-                Avx.Store(dst + i, Avx.Add(Avx.LoadVector256(dst + i), Avx.LoadVector256(src + i)));
+                Avx.Store(dst + i, Avx.Add(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)));
         }
-        for (; i < n; i++) dst[i] += src[i];
+        for (; i < n; i++) dst[i] = a[i] + b[i];
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2142,15 +2150,19 @@ public static unsafe partial class CpuTensorOps
         public float* Q, K, V, QNormW, KNormW, FreqFactors, CachedCos, CachedSin;
         public byte* KCache, VCache;
         public KvCacheType KvType;
-        public int NTok, StartPos, NHeads, NKvHeads, HeadDim, RotDim;
+        public int NTok, FirstQuery, StartPos, NHeads, NKvHeads, HeadDim, RotDim;
         public float Eps, FreqBase, ThetaScale;
         public RopeMode Mode;
         public bool NormalizeV;
         public KvLayout Layout;
     }
 
+    // Tokens of one unit of the parallel version
+    private const int KvStoreTokens = 4;
+
+    /// <summary>QK-norm and RoPE of the tokens [t0, t1) in place. The pointers are the rows of token t0.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void ComputeQkNormRopeKvRange(ref QkNormRopeKvTask s, int t0, int t1)
+    private static void NormalizeAndRotateQk(ref QkNormRopeKvTask s, int t0, int t1, float* q, float* k, float* v)
     {
         var half = s.RotDim / 2;
         var hasCached = s.CachedCos != null && s.CachedSin != null;
@@ -2193,14 +2205,17 @@ public static unsafe partial class CpuTensorOps
                 sPtr = sinBuf;
             }
 
-            var qT = s.Q + (long)t * qDim;
-            if (s.QNormW != null)
-                for (var h = 0; h < nHeads; h++)
-                    RmsNorm(qT + h * headDim, s.QNormW, qT + h * headDim, headDim, s.Eps);
-            ApplyRoPEWithTables(qT, nHeads, headDim, half, s.Mode, cPtr, sPtr);
+            if (t >= s.FirstQuery)
+            {
+                var qT = q + (long)(t - t0) * qDim;
+                if (s.QNormW != null)
+                    for (var h = 0; h < nHeads; h++)
+                        RmsNorm(qT + h * headDim, s.QNormW, qT + h * headDim, headDim, s.Eps);
+                ApplyRoPEWithTables(qT, nHeads, headDim, half, s.Mode, cPtr, sPtr);
+            }
 
-            var kT = s.K + (long)t * kvDim;
-            var vT = s.V + (long)t * kvDim;
+            var kT = k + (long)(t - t0) * kvDim;
+            var vT = v + (long)(t - t0) * kvDim;
             if (s.KNormW != null)
                 for (var h = 0; h < nKvHeads; h++)
                     RmsNorm(kT + h * headDim, s.KNormW, kT + h * headDim, headDim, s.Eps);
@@ -2208,14 +2223,19 @@ public static unsafe partial class CpuTensorOps
                 for (var h = 0; h < nKvHeads; h++)
                     RmsNorm(vT + h * headDim, null, vT + h * headDim, headDim, s.Eps);
             ApplyRoPEWithTables(kT, nKvHeads, headDim, half, s.Mode, cPtr, sPtr);
-
-            for (var h = 0; h < nKvHeads; h++)
-            {
-                var offset = s.Layout.Offset(pos, h);
-                StoreKvRow(kT + h * headDim, s.KCache, s.KvType, offset, headDim);
-                StoreKvRow(vT + h * headDim, s.VCache, s.KvType, offset, headDim);
-            }
         }
+    }
+
+    /// <summary>Store the K and V rows of the tokens [t0, t1) in the KV cache.</summary>
+    private static void StoreKvRows(ref QkNormRopeKvTask s, int t0, int t1, float* k, float* v)
+    {
+        for (var t = t0; t < t1; t++)
+            for (var h = 0; h < s.NKvHeads; h++, k += s.HeadDim, v += s.HeadDim)
+            {
+                var offset = s.Layout.Offset(s.StartPos + t, h);
+                StoreKvRow(k, s.KCache, s.KvType, offset, s.HeadDim);
+                StoreKvRow(v, s.VCache, s.KvType, offset, s.HeadDim);
+            }
     }
 
     /// <summary>
@@ -2235,27 +2255,63 @@ public static unsafe partial class CpuTensorOps
         Buffer.MemoryCopy(row, (float*)cache + offset, bytes, bytes);
     }
 
-    private static void QkNormRopeKvWorker(int tid, int nThreads, void* state)
+    /// <summary>The tokens of a unit, and its private rows: K, then V, then the queries.</summary>
+    private static void LocateKvStoreUnit(ref QkNormRopeKvTask s, int unit, byte* memory, out int t0, out int t1, out float* k, out float* v, out float* q)
     {
-        ref var s = ref *(QkNormRopeKvTask*)state;
-        var per = (s.NTok + nThreads - 1) / nThreads;
-        var t0 = tid * per;
-        if (t0 >= s.NTok) return;
-        var t1 = Math.Min(s.NTok, t0 + per);
-        ComputeQkNormRopeKvRange(ref s, t0, t1);
+        t0 = unit * KvStoreTokens;
+        t1 = Math.Min(s.NTok, t0 + KvStoreTokens);
+        var floats = KvStoreTokens * s.NKvHeads * s.HeadDim;
+        k = (float*)memory;
+        v = k + floats;
+        q = v + floats;
     }
 
-    /// <summary>Fused single-barrier QK-Norm + shared-table RoPE(Q &amp; K) + KV cache store across all tokens.</summary>
+    private static void ComputeKvStoreUnit(void* task, int unit, byte* memory)
+    {
+        ref var s = ref *(QkNormRopeKvTask*)task;
+        LocateKvStoreUnit(ref s, unit, memory, out var t0, out var t1, out var k, out var v, out var q);
+        var kvDim = (long)s.NKvHeads * s.HeadDim;
+        var kvBytes = (t1 - t0) * kvDim * sizeof(float);
+        Buffer.MemoryCopy(s.K + t0 * kvDim, k, kvBytes, kvBytes);
+        Buffer.MemoryCopy(s.V + t0 * kvDim, v, kvBytes, kvBytes);
+        CopyQueries(ref s, t0, t1, s.Q + (long)t0 * s.NHeads * s.HeadDim, q);
+        NormalizeAndRotateQk(ref s, t0, t1, q, k, v);
+    }
+
+    private static void CommitKvStoreUnit(void* task, int unit, byte* memory)
+    {
+        ref var s = ref *(QkNormRopeKvTask*)task;
+        LocateKvStoreUnit(ref s, unit, memory, out var t0, out var t1, out var k, out var v, out var q);
+        StoreKvRows(ref s, t0, t1, k, v);
+        CopyQueries(ref s, t0, t1, q, s.Q + (long)t0 * s.NHeads * s.HeadDim);
+    }
+
+    /// <summary>Copy the queries of the tokens [t0, t1) that have an output. The pointers are the rows of token t0.</summary>
+    private static void CopyQueries(ref QkNormRopeKvTask s, int t0, int t1, float* source, float* target)
+    {
+        var first = Math.Max(t0, s.FirstQuery);
+        if (first >= t1) return;
+        var qDim = (long)s.NHeads * s.HeadDim;
+        var offset = (first - t0) * qDim;
+        var bytes = (t1 - first) * qDim * sizeof(float);
+        Buffer.MemoryCopy(source + offset, target + offset, bytes, bytes);
+    }
+
+    /// <summary>
+    /// Fused single-barrier QK-Norm + shared-table RoPE(Q &amp; K) + KV cache store across all tokens. The queries of the tokens before <paramref name="firstQuery"/> are not used, and stay as they
+    /// are. <paramref name="inputs"/>: the managed arrays of q, k, v and the RoPE tables. Without them, the caller waits for each late worker.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void ApplyQkNormRopeAndStoreKv(
         float* q, float* k, float* v, byte* kCache, byte* vCache, KvCacheType kvType,
         float* qNormW, float* kNormW, bool normalizeV,
         int nTok, int startPos, int nHeads, int nKvHeads, int headDim, int rotDim,
         float eps, float freqBase, RopeMode mode, float* freqFactors, int threads,
-        float* cachedCos = null, float* cachedSin = null, KvLayout layout = default)
+        float* cachedCos = null, float* cachedSin = null, KvLayout layout = default, int firstQuery = 0, ReadOnlySpan<Array> inputs = default)
     {
         var task = new QkNormRopeKvTask
         {
+            FirstQuery = firstQuery,
             Layout = layout.OrPlainRows(nKvHeads, headDim),
             Q = q, K = k, V = v, KCache = kCache, VCache = vCache, KvType = kvType,
             QNormW = qNormW, KNormW = kNormW, FreqFactors = freqFactors,
@@ -2265,10 +2321,26 @@ public static unsafe partial class CpuTensorOps
             ThetaScale = cachedCos == null ? MathF.Pow(freqBase, -2f / rotDim) : 0f,
             Mode = mode, NormalizeV = normalizeV
         };
-        if (nTok < 8 || threads <= 1)
-            ComputeQkNormRopeKvRange(ref task, 0, nTok);
-        else
-            CpuWorkerPool.Shared.Run(Math.Min(threads, nTok), &QkNormRopeKvWorker, &task);
+        var pool = CpuWorkerPool.Shared;
+        if (nTok >= 8 && threads > 1 && pool.TryAcquire())
+        {
+            try
+            {
+                pool.RunUnitsOwned(threads, (nTok + KvStoreTokens - 1) / KvStoreTokens, &ComputeKvStoreUnit, &CommitKvStoreUnit, ref task, canRepeat: !inputs.IsEmpty, inputs,
+                    resultBytes: (long)KvStoreTokens * (2 * nKvHeads + nHeads) * headDim * sizeof(float));
+            }
+            finally
+            {
+                pool.Release();
+            }
+            return;
+        }
+        for (var t = 0; t < nTok; t++)
+        {
+            float* kT = k + (long)t * nKvHeads * headDim, vT = v + (long)t * nKvHeads * headDim;
+            NormalizeAndRotateQk(ref task, t, t + 1, q + (long)t * nHeads * headDim, kT, vT);
+            StoreKvRows(ref task, t, t + 1, kT, vT);
+        }
     }
 
     // =========================================================================
@@ -2486,10 +2558,19 @@ public static unsafe partial class CpuTensorOps
         public float* QkvBatch, ConvState, ConvWeight; // Input of the fused convolution. ConvWeight is null when ConvOutBatch holds the convolved rows.
         public int NKHeads, NVHeads, HeadDim, NTok;
         public float RmsEps, Scale;
-        public RecurrentSavePoint* SavePoints; // In ascending order. The head workers copy the matrices; the caller has copied the Conv1D history.
+        public RecurrentSavePoint* SavePoints; // In ascending order. The head workers copy the matrices; the caller has copied the Conv1D history. Null: UnitSavePoints.
         public int SavePointCount;
+        public SavePointList UnitSavePoints; // For units that a late worker can still read after the dispatch
         private fixed long _pad[8];
         public long ClaimedHeads;
+    }
+
+    private const int MaxUnitSavePoints = 8;
+
+    [InlineArray(MaxUnitSavePoints)]
+    private struct SavePointList
+    {
+        private RecurrentSavePoint _first;
     }
 
     /// <summary>
@@ -3066,11 +3147,13 @@ public static unsafe partial class CpuTensorOps
 
     /// <summary>
     /// One V head for all tokens: L2Norm of q and k, recurrence, and gated RMSNorm, in chunks that stay in the private caches of the worker. With ConvWeight
-    /// set, the causal Conv1D of the q, k and v channels of the head runs here too, so its output does not move to another core.
+    /// set, the causal Conv1D of the q, k and v channels of the head runs here too, so its output does not move to another core. Without <paramref name="unit"/>, this
+    /// changes the recurrent states of the head in place. Else <paramref name="unit"/> is the memory of a pool unit, and the new states stay there for
+    /// <see cref="CommitGdnHeadUnit"/>.
     /// </summary>
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void ComputeGdnAndNormHeadBatch(ref GdnBatchTask s, int hv)
+    private static void ComputeGdnAndNormHeadBatch(ref GdnBatchTask s, int hv, byte* unit = null)
     {
         var headDim = s.HeadDim;
         var nTok = s.NTok;
@@ -3115,13 +3198,18 @@ public static unsafe partial class CpuTensorOps
         }
 
         var stateBytes = (long)headDim * headDim * sizeof(float);
-        var save = s.SavePoints;
+        if (unit != null)
+        {
+            Buffer.MemoryCopy(m, unit, stateBytes, stateBytes);
+            m = (float*)unit;
+        }
+        var save = s.SavePoints != null ? s.SavePoints : (RecurrentSavePoint*)Unsafe.AsPointer(ref s.UnitSavePoints);
         var saveEnd = save + s.SavePointCount;
         int tc;
         for (var t0 = 0; t0 < nTok; t0 += tc)
         {
             // A chunk ends where the state must be saved.
-            for (; save < saveEnd && save->Token == t0; save++) Buffer.MemoryCopy(m, save->Ssm + (long)hv * headDim * headDim, stateBytes, stateBytes);
+            if (save < saveEnd && save->Token == t0 && !SaveGdnState(m, hv, stateBytes, t0, ref save, saveEnd, unit)) return;
             tc = Math.Min(maxChunk, (save < saveEnd ? save->Token : nTok) - t0);
 
             // Batches below the packed GEMM limit run token by token, so that they keep the bits of single-token decode.
@@ -3178,16 +3266,48 @@ public static unsafe partial class CpuTensorOps
             }
 
             // 4. Gated RMSNorm: attnOut = RMSNorm(out, ssmNormW) * SiLU(z) inside the SAME barrier!
+            if (unit != null && !CpuWorkerPool.TryBeginPartialCommit(unit)) return;
             for (var lt = 0; lt < tc; lt++)
             {
                 var off = (long)(t0 + lt) * valDim + hv * headDim;
                 GatedRmsNorm(outChunk + lt * headDim, s.SsmNormW, s.ZBatch + off, s.AttnOutBatch + off, headDim, rmsEps);
             }
+            if (unit != null) CpuWorkerPool.EndPartialCommit(unit);
         }
-        for (; save < saveEnd; save++) Buffer.MemoryCopy(m, save->Ssm + (long)hv * headDim * headDim, stateBytes, stateBytes);
+        if (save < saveEnd && !SaveGdnState(m, hv, stateBytes, nTok, ref save, saveEnd, unit)) return;
 
         if (fused)
-            for (var i = 0; i < 3; i++) Interleave3(hist + i * 3, s.ConvState + segments[i] * 3, headDim);
+            for (var i = 0; i < 3; i++) Interleave3(hist + i * 3, unit == null ? s.ConvState + segments[i] * 3 : (float*)(unit + stateBytes) + i * 3 * headDim, headDim);
+    }
+
+    /// <summary>Copy the matrix of a head to all save points at <paramref name="token"/>. False if the caller has taken the unit of this worker.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool SaveGdnState(float* m, int hv, long stateBytes, int token, ref RecurrentSavePoint* save, RecurrentSavePoint* saveEnd, byte* unit)
+    {
+        if (unit != null && !CpuWorkerPool.TryBeginPartialCommit(unit)) return false;
+        for (; save < saveEnd && save->Token == token; save++) Buffer.MemoryCopy(m, (byte*)save->Ssm + hv * stateBytes, stateBytes, stateBytes);
+        if (unit != null) CpuWorkerPool.EndPartialCommit(unit);
+        return true;
+    }
+
+    // The caller of the dispatch computes its heads in place: nobody takes a unit from it, and a worker does not change the states before its commit.
+    private static void ComputeGdnHeadUnit(void* task, int hv, byte* memory) =>
+        ComputeGdnAndNormHeadBatch(ref *(GdnBatchTask*)task, hv, CpuWorkerPool.IsCallerBuffer(memory) ? null : memory);
+
+    private static void CommitGdnHeadUnit(void* task, int hv, byte* memory)
+    {
+        if (CpuWorkerPool.IsCallerBuffer(memory)) return;
+        ref var s = ref *(GdnBatchTask*)task;
+        var stateBytes = (long)s.HeadDim * s.HeadDim * sizeof(float);
+        Buffer.MemoryCopy(memory, (byte*)s.SsmState + hv * stateBytes, stateBytes, stateBytes);
+        if (s.ConvWeight == null) return;
+        var history = memory + stateBytes;
+        var bytes = 3L * s.HeadDim * sizeof(float);
+        var keys = (long)s.NKHeads * s.HeadDim;
+        var hk = (long)(hv % s.NKHeads) * s.HeadDim;
+        Buffer.MemoryCopy(history, s.ConvState + 3 * hk, bytes, bytes);
+        Buffer.MemoryCopy(history + bytes, s.ConvState + 3 * (keys + hk), bytes, bytes);
+        Buffer.MemoryCopy(history + 2 * bytes, s.ConvState + 3 * (2 * keys + (long)hv * s.HeadDim), bytes, bytes);
     }
 
     /// <summary>The recurrent states of one sequence of a lockstep step.</summary>
@@ -3277,14 +3397,15 @@ public static unsafe partial class CpuTensorOps
 
     /// <summary>
     /// Causal Conv1D + SiLU of q, k and v, L2Norm, Gated DeltaNet, and gated RMSNorm for successive tokens of one sequence. <paramref name="savePoints"/>, in
-    /// ascending order, get the state between two tokens.
+    /// ascending order, get the state between two tokens. <paramref name="inputs"/>: the managed arrays that hold the projections and the recurrent states. Without them,
+    /// the caller waits for each late worker.
     /// </summary>
     internal static void ConvGatedDeltaNetAndNormBatch(
         float* qkvBatch, float* convState, float* convWeight, float* convOutBatch, int kernelSize,
         float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
         int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads,
-        RecurrentSavePoint* savePoints = null, int savePointCount = 0)
+        RecurrentSavePoint* savePoints = null, int savePointCount = 0, ReadOnlySpan<Array> inputs = default)
     {
         var channels = (2 * nKHeads + nVHeads) * headDim;
         for (var i = 0; i < savePointCount; i++) SaveConvState(qkvBatch, convState, channels, kernelSize, savePoints[i].Token, savePoints[i].Conv);
@@ -3293,7 +3414,7 @@ public static unsafe partial class CpuTensorOps
         {
             CausalConv1DBatch(qkvBatch, convState, convWeight, convOutBatch, channels, kernelSize, nTok, applySilu: true, threads);
             GatedDeltaNetAndNormBatch(convOutBatch, zBatch, alphaBatch, betaBatch, ssmA, dtBias, ssmNormW, ssmState, attnOutBatch,
-                nKHeads, nVHeads, headDim, nTok, rmsEps, threads, savePoints, savePointCount);
+                nKHeads, nVHeads, headDim, nTok, rmsEps, threads, savePoints, savePointCount, inputs);
             return;
         }
         var task = new GdnBatchTask
@@ -3304,7 +3425,7 @@ public static unsafe partial class CpuTensorOps
             RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
             SavePoints = savePoints, SavePointCount = savePointCount
         };
-        RunGdnBatch(&task, threads);
+        RunGdnBatch(&task, threads, inputs);
     }
 
     /// <summary>Single-barrier head-parallel L2Norm + L1-resident Gated DeltaNet + AVX2 Gated RMSNorm across all tokens.</summary>
@@ -3312,7 +3433,7 @@ public static unsafe partial class CpuTensorOps
         float* convOutBatch, float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
         int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads,
-        RecurrentSavePoint* savePoints = null, int savePointCount = 0)
+        RecurrentSavePoint* savePoints = null, int savePointCount = 0, ReadOnlySpan<Array> inputs = default)
     {
         var task = new GdnBatchTask
         {
@@ -3322,20 +3443,39 @@ public static unsafe partial class CpuTensorOps
             RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
             SavePoints = savePoints, SavePointCount = savePointCount
         };
-        RunGdnBatch(&task, threads);
+        RunGdnBatch(&task, threads, inputs);
     }
 
+    // With fewer tokens, the private copy of the matrix is a large part of the work.
+    private const int GdnMinUnitTokens = 32;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void RunGdnBatch(GdnBatchTask* task, int threads)
+    private static void RunGdnBatch(GdnBatchTask* task, int threads, ReadOnlySpan<Array> inputs)
     {
         var nVHeads = task->NVHeads;
         if (threads <= 1 || nVHeads <= 1)
         {
             for (var hv = 0; hv < nVHeads; hv++) ComputeGdnAndNormHeadBatch(ref *task, hv);
+            return;
         }
-        else
+        var pool = CpuWorkerPool.Shared;
+        if (inputs.IsEmpty || task->NTok < GdnMinUnitTokens || task->SavePointCount > MaxUnitSavePoints || !pool.TryAcquire())
         {
-            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, task, workSharing: nVHeads <= 64);
+            pool.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, task, workSharing: nVHeads <= 64);
+            return;
+        }
+        try
+        {
+            new ReadOnlySpan<RecurrentSavePoint>(task->SavePoints, task->SavePointCount).CopyTo(task->UnitSavePoints);
+            task->SavePoints = null;
+            // Each unit needs its private states: the matrix, and 3 rows of history for 3 segments. Also a slow core computes 2 matrix elements per nanosecond.
+            var elements = (long)task->HeadDim * task->HeadDim;
+            pool.RunUnitsOwned(threads, nVHeads, &ComputeGdnHeadUnit, &CommitGdnHeadUnit, ref *task, canRepeat: true, inputs,
+                resultBytes: (elements + 9L * task->HeadDim) * sizeof(float), maxLateMicroseconds: (int)Math.Clamp(task->NTok * elements / 2_000, 100, 10_000));
+        }
+        finally
+        {
+            pool.Release();
         }
     }
 

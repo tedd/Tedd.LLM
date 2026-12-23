@@ -13,6 +13,9 @@ namespace Tedd.LLM.Kernels;
 /// <summary>One weight matrix of a packed GEMM job: Out[t, r] = X[t] * W[r] (+ Bias[r]).</summary>
 internal unsafe struct GemmProjection(GgmlType type, byte* w, long rowBytes, int m, float* output, float* bias = null)
 {
+    /// <summary>Add the result to Out instead of replacing it. Not for jobs with an activation function.</summary>
+    public bool Adds;
+
     public byte* W = w;
     public long RowBytes = rowBytes;
     public GgmlType Type = type;
@@ -24,8 +27,14 @@ internal unsafe struct GemmProjection(GgmlType type, byte* w, long rowBytes, int
     public byte* Panels;
     public long PanelBytes;
 
+    /// <summary>The weights are native memory that stays allocated until <see cref="CpuWorkerPool.WaitForLateWorkers"/> has returned.</summary>
+    public bool OutlivesWorkers;
+
     public static GemmProjection From(GgufTensorInfo w, float* output, float* bias = null) =>
-        new(w.Type, w.DataPointer, w.RowBytes, checked((int)w.Ne1), output, bias) { Panels = w.Interleaved, PanelBytes = w.InterleavedRowBytes * InterleavedMatVec.Rows };
+        new(w.Type, w.DataPointer, w.RowBytes, checked((int)w.Ne1), output, bias)
+        {
+            Panels = w.Interleaved, PanelBytes = w.InterleavedRowBytes * InterleavedMatVec.Rows, OutlivesWorkers = true
+        };
 
     /// <summary>The two interleaved panels of the 16-row group at <paramref name="row"/>, or null when the group must use the GGUF rows.</summary>
     public readonly byte* PanelsOf(int row) => Panels != null && row + PackedGemm.Rows <= M ? Panels + row / InterleavedMatVec.Rows * PanelBytes : null;
@@ -36,6 +45,7 @@ internal enum GemmActivation { None, SwiGlu, GeGlu }
 /// <summary>
 /// Work that prepares the activations of a GEMM: State[t] += Residual[t] (optional), then X[t] = RmsNorm(State[t], Weight).
 /// The GEMM runs it per token in its quantize phase, which removes one dispatch and keeps the token in L1 between the steps.
+/// The weight must outlive the late workers, see <see cref="GemmProjection.OutlivesWorkers"/>.
 /// </summary>
 internal unsafe struct GemmPrologue(float* state, float* residual, float* weight, float eps)
 {
@@ -44,11 +54,19 @@ internal unsafe struct GemmPrologue(float* state, float* residual, float* weight
     public float* Weight = weight;
     public float Eps = eps;
 
-    public readonly void RunToken(int t, float* x, int k)
+    /// <summary>Nobody reads X after the packed GEMM, so it does not write X.</summary>
+    public bool DropsX;
+
+    /// <summary>x = the prepared activations of token t. With a residual, <paramref name="state"/> receives the new state of the token. No shared memory changes.</summary>
+    public readonly void RunToken(int t, float* x, float* state, int k)
     {
-        var off = (long)t * k;
-        if (Residual != null) CpuTensorOps.AddInPlace(State + off, Residual + off, k);
-        CpuTensorOps.RmsNorm(State + off, Weight, x + off, k, Eps);
+        var source = State + (long)t * k;
+        if (Residual != null)
+        {
+            CpuTensorOps.Add(source, Residual + (long)t * k, state, k);
+            source = state;
+        }
+        CpuTensorOps.RmsNorm(source, Weight, x, k, Eps);
     }
 
     /// <summary>Run the prologue as a separate step, for callers that cannot use the packed GEMM.</summary>
@@ -97,31 +115,36 @@ internal static unsafe partial class PackedGemm
     // Job dispatch
     // =========================================================================
 
+    // Tokens of one unit of the preparation, and largest number of tokens of one unit of the multiplication.
+    private const int PrepareTokens = 2, MaxTileTokens = 256;
+
+    // Private memory of a unit: a weight panel, then the sums of up to 2 projections [token][16 rows].
+    // Private memory of a unit of the preparation, per token: x and the state (only with a prologue), then the quantized activations and their metadata for each kind of weights.
+    private const int PanelBytes = BlockCols / 32 * B8PanelBytes;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Job
     {
         public GemmProjection P0, P1, P2, P3;
-        public int Count, K, Tokens, Groups;
+        public int Count, K, Tokens, TileTokens, Groups, Units, Threads;
         public GemmActivation Act;
         public GemmPrologue Prologue;
         public float* X;
         public sbyte* QK, QB;
         public byte* MetaK, MetaB;
         public long QStride, MetaKStride, MetaBStride;
-        private fixed long _pad0[8];
-        public int NextToken;
-        private fixed long _pad1[8];
-        public int QuantizedTokens;
-        private fixed long _pad2[8];
-        public int NextGroup;
-        private fixed long _pad3[8];
+        public long PreparedK, PreparedB, PreparedStride; // Offsets in the private memory of a token, and its size
     }
 
     /// <summary>
     /// Run up to 4 projections of the same activations in one dispatch. With an activation function, projection 0 is the gate, projection 1 is the up
     /// projection, and only projection 0 has an output. Returns false when the batch or a weight type is not suitable; the caller then uses its own path.
+    /// <paramref name="inputs"/>: the managed arrays of <paramref name="x"/>, or those of the state and the residual of the prologue. Without them, the caller waits for a
+    /// worker that is late while it prepares the activations.
     /// </summary>
-    internal static bool TryRun(ReadOnlySpan<GemmProjection> projections, float* x, int k, int tokens, int threads, GemmActivation act = GemmActivation.None, GemmPrologue prologue = default)
+    internal static bool TryRun(
+        ReadOnlySpan<GemmProjection> projections, float* x, int k, int tokens, int threads, GemmActivation act = GemmActivation.None, GemmPrologue prologue = default,
+        ReadOnlySpan<Array> inputs = default)
     {
         if (tokens < MinTokens) return false;
         bool needK = false, needB = false;
@@ -135,11 +158,21 @@ internal static unsafe partial class PackedGemm
         job.Count = projections.Length;
         job.K = k; job.Tokens = tokens; job.Act = act; job.X = x; job.Prologue = prologue;
         var dst = &job.P0;
+        var canRepeat = true;
         for (var i = 0; i < projections.Length; i++)
         {
             dst[i] = projections[i];
+            canRepeat &= projections[i].OutlivesWorkers;
             if (act == GemmActivation.None || i == 0) job.Groups += (projections[i].M + Rows - 1) / Rows;
         }
+
+        // A unit is 16 rows times a tile of tokens. Smaller units end the job more evenly and make a second computation short.
+        var tiles = (tokens + MaxTileTokens - 1) / MaxTileTokens;
+        job.TileTokens = ((tokens + tiles - 1) / tiles + 3) & ~3;
+        job.Units = job.Groups * tiles;
+        job.Threads = Math.Max(1, threads);
+        var resultBytes = PanelBytes + (act == GemmActivation.None ? 1L : 2L) * job.TileTokens * Rows * sizeof(float);
+        var prepareUnits = (tokens + PrepareTokens - 1) / PrepareTokens;
 
         // The extra 64 bytes per token keep equal columns of successive tokens in different L1 sets.
         job.QStride = ((k + 63) & ~63) + 64;
@@ -147,6 +180,10 @@ internal static unsafe partial class PackedGemm
         job.MetaBStride = (k / 32 * BMetaBytes + 63) & ~63;
         var bytesK = needK ? (job.QStride + job.MetaKStride) * tokens : 0;
         var bytesB = needB ? (job.QStride + job.MetaBStride) * tokens : 0;
+        job.PreparedK = prologue.State != null ? 2L * k * sizeof(float) : 0;
+        job.PreparedB = job.PreparedK + (needK ? job.QStride + job.MetaKStride : 0);
+        job.PreparedStride = job.PreparedB + (needB ? job.QStride + job.MetaBStride : 0);
+        resultBytes = Math.Max(resultBytes, PrepareTokens * job.PreparedStride);
 
         var pool = CpuWorkerPool.Shared;
         var acquired = pool.TryAcquire();
@@ -155,8 +192,27 @@ internal static unsafe partial class PackedGemm
             var buf = acquired ? pool.GetAlignedScratchA((nuint)(bytesK + bytesB)) : ThreadScratch.Get(1, bytesK + bytesB);
             if (needK) { job.QK = (sbyte*)buf; job.MetaK = buf + job.QStride * tokens; }
             if (needB) { job.QB = (sbyte*)(buf + bytesK); job.MetaB = buf + bytesK + job.QStride * tokens; }
-            if (acquired) pool.RunOwned(Math.Min(Math.Max(1, threads), Math.Max(job.Groups, 1)), &Worker, &job, workSharing: true);
-            else Worker(0, 1, &job);
+            if (acquired)
+            {
+                // Also a slow core with a busy second thread computes 10 products per nanosecond.
+                var slowest = (long)k * job.TileTokens * Rows * (act == GemmActivation.None ? 1 : 2) / 10_000;
+                pool.RunUnitsOwned(threads, job.Units, &ComputeUnit, &CommitUnit, ref job, canRepeat, inputs, resultBytes: resultBytes, maxLateMicroseconds: (int)Math.Clamp(slowest, 100, 10_000),
+                    prepare: &PrepareUnit, commitPrepared: &CommitPrepared, prepareUnits: prepareUnits, canRepeatPrepare: canRepeat && !inputs.IsEmpty);
+            }
+            else
+            {
+                var memory = ThreadScratch.Get(0, resultBytes);
+                for (var u = 0; u < prepareUnits; u++)
+                {
+                    PrepareUnit(&job, u, memory);
+                    CommitPrepared(&job, u, memory);
+                }
+                for (var u = 0; u < job.Units; u++)
+                {
+                    ComputeUnit(&job, u, memory);
+                    CommitUnit(&job, u, memory);
+                }
+            }
         }
         finally
         {
@@ -192,72 +248,96 @@ internal static unsafe partial class PackedGemm
         }
     }
 
-    private static void Worker(int tid, int nThreads, void* state)
+    /// <summary>Prepare and quantize the activations of a few tokens. No unit of the multiplication starts before all tokens are complete.</summary>
+    private static void PrepareUnit(void* task, int unit, byte* memory)
     {
-        ref var j = ref *(Job*)state;
-
-        // Phase 1: prepare and quantize the activations. No worker reads the result before all tokens are complete.
-        const int TokenChunk = 2;
-        var quantized = 0;
-        while (true)
+        ref var j = ref *(Job*)task;
+        for (var t = unit * PrepareTokens; t < Math.Min(j.Tokens, (unit + 1) * PrepareTokens); t++, memory += j.PreparedStride)
         {
-            var t0 = Interlocked.Add(ref j.NextToken, TokenChunk) - TokenChunk;
-            if (t0 >= j.Tokens) break;
-            for (var t = t0; t < Math.Min(j.Tokens, t0 + TokenChunk); t++, quantized++)
+            var x = j.X + (long)t * j.K;
+            if (j.Prologue.State != null)
             {
-                var xt = j.X + (long)t * j.K;
-                if (j.Prologue.State != null) j.Prologue.RunToken(t, j.X, j.K);
-                if (j.QK != null) QuantizeK(xt, j.QK + t * j.QStride, j.MetaK + t * j.MetaKStride, j.K);
-                if (j.QB != null) QuantizeB(xt, j.QB + t * j.QStride, (float*)(j.MetaB + t * j.MetaBStride), j.K);
+                x = (float*)memory;
+                j.Prologue.RunToken(t, x, x + j.K, j.K);
+            }
+            if (j.QK != null) QuantizeK(x, (sbyte*)memory + j.PreparedK, memory + j.PreparedK + j.QStride, j.K);
+            if (j.QB != null) QuantizeB(x, (sbyte*)memory + j.PreparedB, (float*)(memory + j.PreparedB + j.QStride), j.K);
+        }
+    }
+
+    private static void CommitPrepared(void* task, int unit, byte* memory)
+    {
+        ref var j = ref *(Job*)task;
+        var rowBytes = (long)j.K * sizeof(float);
+        for (var t = unit * PrepareTokens; t < Math.Min(j.Tokens, (unit + 1) * PrepareTokens); t++, memory += j.PreparedStride)
+        {
+            if (j.Prologue.State != null)
+            {
+                if (!j.Prologue.DropsX) Copy(memory, j.X + (long)t * j.K, rowBytes);
+                if (j.Prologue.Residual != null) Copy(memory + rowBytes, j.Prologue.State + (long)t * j.K, rowBytes);
+            }
+            if (j.QK != null)
+            {
+                Copy(memory + j.PreparedK, j.QK + t * j.QStride, j.K);
+                Copy(memory + j.PreparedK + j.QStride, j.MetaK + t * j.MetaKStride, j.MetaKStride);
+            }
+            if (j.QB != null)
+            {
+                Copy(memory + j.PreparedB, j.QB + t * j.QStride, j.K);
+                Copy(memory + j.PreparedB + j.QStride, j.MetaB + t * j.MetaBStride, j.MetaBStride);
             }
         }
-        if (nThreads > 1)
-        {
-            if (quantized > 0) Interlocked.Add(ref j.QuantizedTokens, quantized);
-            var spins = 0;
-            while (Volatile.Read(ref j.QuantizedTokens) != j.Tokens)
-            {
-                if (spins++ < 2_000) X86Base.Pause(); else Thread.Yield();
-            }
-        }
 
-        // Phase 2: 16-row groups, claimed one at a time.
-        const long PanelBytes = BlockCols / 32 * B8PanelBytes;
-        var tmpBytes = (long)j.Tokens * Rows * sizeof(float);
-        var scratch = ThreadScratch.Get(0, PanelBytes + 2 * tmpBytes);
-        var tmp0 = (float*)(scratch + PanelBytes);
-        var tmp1 = tmp0 + (long)j.Tokens * Rows;
-        var projections = (GemmProjection*)Unsafe.AsPointer(ref j.P0);
+        static void Copy(byte* source, void* target, long bytes) => Buffer.MemoryCopy(source, target, bytes, bytes);
+    }
+
+    /// <summary>Multiply 16 rows with a tile of tokens. Reads only the quantized activations and the weights, and writes only to <paramref name="memory"/>.</summary>
+    private static void ComputeUnit(void* task, int unit, byte* memory)
+    {
+        ref var j = ref *(Job*)task;
+        var projections = (GemmProjection*)task;
         var gated = j.Act != GemmActivation.None;
-        var claimed = -1;
-        var warm = false;
-        while (true)
+        var tile = GetTile(ref j, unit, out var g);
+        Locate(projections, g, gated, out var p, out var r0);
+        var sums = (float*)(memory + PanelBytes);
+        var target = p->Out + (long)tile.Start * p->M + r0;
+
+        // The workers claim the units in turn, so the next unit of this worker is about one round ahead. Its weights arrive from DRAM while the kernels of this unit run.
+        GemmProjection* nextP = null;
+        var nextRow = 0;
+        if (unit + j.Threads < j.Units) Locate(projections, (unit + j.Threads) % j.Groups, gated, out nextP, out nextRow);
+        if (gated)
         {
-            var g = claimed >= 0 ? claimed : Interlocked.Increment(ref j.NextGroup) - 1;
-            if (g >= j.Groups) return;
-
-            // Claim the next group early, so that its weights arrive from DRAM while the kernels of this group run. Not near the end:
-            // there, a claimed group that waits for its worker would delay the whole job.
-            claimed = g + 2 * nThreads < j.Groups ? Interlocked.Increment(ref j.NextGroup) - 1 : -1;
-            GemmProjection* nextP = null;
-            var nextRow = 0;
-            if (claimed >= 0 && claimed < j.Groups) Locate(projections, claimed, gated, out nextP, out nextRow);
-
-            if (gated)
-            {
-                RunGroup(ref j, projections, g * Rows, tmp0, Rows, scratch, warm, projections + 1, g * Rows, null, 0);
-                RunGroup(ref j, projections + 1, g * Rows, tmp1, Rows, scratch, true, nextP, nextRow, projections->Out + g * Rows, projections->M);
-                warm = nextP != null;
-                ApplyActivation(tmp0, tmp1, projections->Out + g * Rows, projections->M, j.Tokens, Math.Min(Rows, projections->M - g * Rows), j.Act == GemmActivation.GeGlu);
-                continue;
-            }
-
-            Locate(projections, g, false, out var p, out var r0);
-            var rows = Math.Min(Rows, p->M - r0);
-            RunGroup(ref j, p, r0, tmp0, Rows, scratch, warm, nextP, nextRow, p->Out + r0, p->M);
-            warm = nextP != null;
-            CopyGroup(tmp0, p->Out + r0, p->M, p->Bias == null ? null : p->Bias + r0, rows, j.Tokens);
+            RunGroup(ref j, tile, p, r0, sums, memory, p + 1, r0, null, 0);
+            RunGroup(ref j, tile, p + 1, r0, sums + (long)j.TileTokens * Rows, memory, nextP, nextRow, target, p->M);
         }
+        else
+        {
+            RunGroup(ref j, tile, p, r0, sums, memory, nextP, nextRow, target, p->M);
+        }
+    }
+
+    private static void CommitUnit(void* task, int unit, byte* memory)
+    {
+        ref var j = ref *(Job*)task;
+        var gated = j.Act != GemmActivation.None;
+        var tile = GetTile(ref j, unit, out var g);
+        Locate((GemmProjection*)task, g, gated, out var p, out var r0);
+        var sums = (float*)(memory + PanelBytes);
+        var target = p->Out + (long)tile.Start * p->M + r0;
+        var rows = Math.Min(Rows, p->M - r0);
+        if (gated) ApplyActivation(sums, sums + (long)j.TileTokens * Rows, target, p->M, tile.Count, rows, j.Act == GemmActivation.GeGlu);
+        else CopyGroup(sums, target, p->M, p->Bias == null ? null : p->Bias + r0, rows, tile.Count, p->Adds);
+    }
+
+    /// <summary>The tokens and the group of a unit. The units of one tile are consecutive, so that a worker keeps the activations of the tile in its L2 cache.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static (int Start, int Count) GetTile(ref Job j, int unit, out int group)
+    {
+        var (tile, g) = Math.DivRem(unit, j.Groups);
+        group = g;
+        var start = tile * j.TileTokens;
+        return (start, Math.Min(j.TileTokens, j.Tokens - start));
     }
 
     /// <summary>Map a group index of the job to its projection and its first row. With an activation, a group covers the same rows of projections 0 and 1.</summary>
@@ -269,8 +349,8 @@ internal static unsafe partial class PackedGemm
         row = g * Rows;
     }
 
-    /// <summary>Copy a finished group into the output matrix. Each output line is written once: managed output arrays are not 64-byte aligned, so neighbouring groups share lines.</summary>
-    private static void CopyGroup(float* src, float* dst, long stride, float* bias, int rows, int tokens)
+    /// <summary>Copy a finished group into the output matrix, or add it. Each output line is written once: outputs that are not 64-byte aligned share lines between neighbouring groups.</summary>
+    private static void CopyGroup(float* src, float* dst, long stride, float* bias, int rows, int tokens, bool add)
     {
         for (var t = 0; t < tokens; t++, src += Rows, dst += stride)
         {
@@ -283,12 +363,21 @@ internal static unsafe partial class PackedGemm
                     v0 = Avx.Add(v0, Avx.LoadVector256(bias));
                     v1 = Avx.Add(v1, Avx.LoadVector256(bias + 8));
                 }
+                if (add)
+                {
+                    v0 = Avx.Add(Avx.LoadVector256(dst), v0);
+                    v1 = Avx.Add(Avx.LoadVector256(dst + 8), v1);
+                }
                 Avx.Store(dst, v0);
                 Avx.Store(dst + 8, v1);
             }
             else
             {
-                for (var r = 0; r < rows; r++) dst[r] = src[r] + (bias != null ? bias[r] : 0f);
+                for (var r = 0; r < rows; r++)
+                {
+                    var v = src[r] + (bias != null ? bias[r] : 0f);
+                    dst[r] = add ? dst[r] + v : v;
+                }
             }
         }
     }
@@ -306,36 +395,33 @@ internal static unsafe partial class PackedGemm
         }
     }
 
-    /// <summary>acc[t, 0..15] = X[t] * W[r0..r0+15] for all tokens. Rows past the end of the matrix are computed as zero.</summary>
-    private static void RunGroup(ref Job j, GemmProjection* p, int r0, float* acc, long accStride, byte* panel, bool warm, GemmProjection* nextP, int nextRow, float* output, long outputStride)
+    /// <summary>acc[t][0..15] = X[t] * W[r0..r0+15] for all tokens of a tile. Rows past the end of the matrix are computed as zero.</summary>
+    private static void RunGroup(ref Job j, (int Start, int Count) tile, GemmProjection* p, int r0, float* acc, byte* panel, GemmProjection* nextP, int nextRow, float* output, long outputStride)
     {
         // The 16 rows of a panel are 16 short streams, which the hardware prefetcher does not follow. Without software prefetch, packing waits for
         // DRAM for most of its time. Between kernel calls, fetch the weights of the next block into L2, a few lines at a time.
-        var kernelCalls = (j.Tokens + 3) / 4;
-        if (!warm) new WeightPrefetch(p, r0, j.K, 0).Advance(int.MaxValue);
+        var tokens = tile.Count;
+        var kernelCalls = (tokens + 3) / 4;
+        new WeightPrefetch(p, r0, j.K, 0).Advance(int.MaxValue); // Cheap when an earlier unit has fetched these weights
         var rows = Math.Min(Rows, p->M - r0);
         var w = p->W + r0 * p->RowBytes;
         var panels = p->PanelsOf(r0);
         var isK = IsK(p->Type);
-        for (var t = 0; t < j.Tokens; t++)
-        {
-            Avx.Store(acc + t * accStride, Vector256<float>.Zero);
-            Avx.Store(acc + t * accStride + 8, Vector256<float>.Zero);
-        }
+        new Span<float>(acc, tokens * Rows).Clear();
 
         for (var c = 0; c < j.K; c += BlockCols)
         {
             var cols = Math.Min(BlockCols, j.K - c);
             if (panels != null) PackInterleaved(p->Type, panels, p->PanelBytes, j.K, c, cols, panel);
             else Pack(p->Type, w, p->RowBytes, rows, c, cols, panel);
-            var q = (isK ? j.QK : j.QB) + c;
-            var meta = isK ? j.MetaK + c / 256 * KMetaBytes : j.MetaB + c / 32 * BMetaBytes;
             var metaStride = isK ? j.MetaKStride : j.MetaBStride;
+            var q = (isK ? j.QK : j.QB) + tile.Start * j.QStride + c;
+            var meta = (isK ? j.MetaK + c / 256 * KMetaBytes : j.MetaB + c / 32 * BMetaBytes) + tile.Start * metaStride;
             var next = c + BlockCols < j.K ? new WeightPrefetch(p, r0, j.K, c + BlockCols)
                 : nextP != null ? new WeightPrefetch(nextP, nextRow, j.K, 0) : default;
             var linesPerCall = next.Lines / kernelCalls + 1;
             var t = 0;
-            for (; t <= j.Tokens - 4; t += 4)
+            for (; t <= tokens - 4; t += 4)
             {
                 next.Advance(linesPerCall);
                 if (output != null && c + BlockCols >= j.K)
@@ -347,14 +433,14 @@ internal static unsafe partial class PackedGemm
                         Sse.Prefetch0(output + (t + i) * outputStride + Rows - 1);
                     }
                 }
-                Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride);
+                Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows);
             }
             next.Advance(int.MaxValue);
-            switch (j.Tokens - t)
+            switch (tokens - t)
             {
-                case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride); break;
-                case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride); break;
-                case 1: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride); break;
+                case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                case 1: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
             }
         }
     }

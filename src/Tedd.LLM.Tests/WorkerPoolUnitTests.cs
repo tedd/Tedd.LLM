@@ -1,10 +1,13 @@
 // Purpose: verify the unit dispatch of the CPU worker pool, in which the caller completes the units of workers that lost their processor.
-// Responsibilities: prove that each unit is committed exactly once, that a late worker neither delays the caller nor writes a result, and that the pool stays usable.
+// Responsibilities: prove that each unit is committed exactly once and after the whole preparation, that a late worker neither delays the caller nor writes a result, that the
+// model has the same bits with late workers, and that the pool stays usable.
 // Design intent: the tests hold a worker inside a unit until the dispatch has returned, so that the late case occurs in each run and not only on a loaded computer.
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Tedd.LLM.Gguf;
 using Tedd.LLM.Kernels;
+using Tedd.LLM.Model;
 using Xunit;
 
 namespace Tedd.LLM.Tests;
@@ -211,6 +214,253 @@ public sealed unsafe class WorkerPoolUnitTests : IDisposable
             barriers++;
             for (var w = 0; w < Threads; w++) Assert.Equal(barriers, counters[w * 16]);
         }
+    }
+
+    private const int PhaseResultBytes = 40_000; // More than the default size
+
+    private struct PhaseTask
+    {
+        public int* Prepared; // Commits of each unit of the preparation, and then their sum
+        public int* Commits;
+        public int PrepareUnits;
+        public int Early; // Units that started before the end of the preparation
+        public int Damaged; // Units whose private memory had another content at the commit
+        public Place ThrowIn;
+        public int ThrowAt, Delay; // This unit fails, on a worker after some milliseconds.
+        public bool OnlyOnWorkers; // The unit does not fail on the caller.
+        public PhaseTask* Self;
+
+        public readonly void ThrowIfHere(Place place, int unit, byte* result)
+        {
+            if (place != ThrowIn || unit != ThrowAt) return;
+            if (!CpuWorkerPool.IsCallerBuffer(result)) Thread.Sleep(Delay); // In the meantime, the caller can take the unit.
+            else if (OnlyOnWorkers) return;
+            throw new InvalidOperationException(place.ToString());
+        }
+    }
+
+    private enum Place { Prepare, CommitPrepared, Compute, Commit }
+
+    private static void PreparePhase(void* task, int unit, byte* result)
+    {
+        ref var t = ref *(PhaseTask*)task;
+        if (unit % 5 == 1) Thread.Sleep(unit % 2);
+        t.ThrowIfHere(Place.Prepare, unit, result);
+        new Span<byte>(result, PhaseResultBytes).Fill((byte)(unit * 5 + 2));
+    }
+
+    private static void CommitPrepared(void* task, int unit, byte* result)
+    {
+        ref var t = ref *(PhaseTask*)task;
+        t.ThrowIfHere(Place.CommitPrepared, unit, result);
+        if (new ReadOnlySpan<byte>(result, PhaseResultBytes).IndexOfAnyExcept((byte)(unit * 5 + 2)) >= 0) Interlocked.Increment(ref t.Self->Damaged);
+        Interlocked.Increment(ref t.Prepared[unit]);
+        Interlocked.Increment(ref t.Prepared[t.PrepareUnits]);
+    }
+
+    private static void ComputePhase(void* task, int unit, byte* result)
+    {
+        ref var t = ref *(PhaseTask*)task;
+        if (Volatile.Read(ref t.Prepared[t.PrepareUnits]) != t.PrepareUnits) Interlocked.Increment(ref t.Self->Early);
+        t.ThrowIfHere(Place.Compute, unit, result);
+        new Span<byte>(result, PhaseResultBytes).Fill((byte)(unit * 7 + 1));
+    }
+
+    private static void CommitPhase(void* task, int unit, byte* result)
+    {
+        ref var t = ref *(PhaseTask*)task;
+        t.ThrowIfHere(Place.Commit, unit, result);
+        Interlocked.Increment(ref t.Commits[unit]);
+        if (new ReadOnlySpan<byte>(result, PhaseResultBytes).IndexOfAnyExcept((byte)(unit * 7 + 1)) >= 0) Interlocked.Increment(ref t.Self->Damaged);
+    }
+
+    [Theory]
+    [InlineData(1, 6, 4, 1, true)]
+    [InlineData(8, 40, 1, 1, true)]
+    [InlineData(8, 3, 64, 1, true)] // Fewer units than workers
+    [InlineData(8, 60, 30, 5, true)]
+    [InlineData(8, 60, 30, 5, false)]
+    [InlineData(3, 32, 64, 32, true)] // More ranges than workers
+    public void EachUnitStartsAfterTheWholePreparation(int threads, int units, int prepareUnits, int ranges, bool canRepeatPrepare)
+    {
+        // Native memory, because the caller does not wait for late workers.
+        var prepared = (int*)NativeMemory.AllocZeroed((nuint)prepareUnits + 1, sizeof(int));
+        var commits = (int*)NativeMemory.AllocZeroed((nuint)units, sizeof(int));
+        var task = (PhaseTask*)NativeMemory.AllocZeroed((nuint)sizeof(PhaseTask));
+        try
+        {
+            for (var round = 1; round <= 30; round++)
+            {
+                _pool.SleepEveryNthUnit = round % 3 == 0 ? 7 : round % 3 == 1 ? 2 : 0;
+                _pool.SleepBeforeTaking = round % 3 == 1; // A late worker can go on from the preparation to another unit before the caller takes its unit.
+                prepared[prepareUnits] = 0;
+                *task = new PhaseTask { Prepared = prepared, Commits = commits, PrepareUnits = prepareUnits, ThrowAt = -1, Self = task };
+                _pool.RunUnitsOwned(threads, units, &ComputePhase, &CommitPhase, ref *task, canRepeat: true, resultBytes: PhaseResultBytes,
+                    prepare: &PreparePhase, commitPrepared: &CommitPrepared, prepareUnits: prepareUnits, canRepeatPrepare: canRepeatPrepare, ranges: ranges);
+                for (var u = 0; u < units; u++) Assert.Equal(round, commits[u]);
+                for (var u = 0; u < prepareUnits; u++) Assert.Equal(round, prepared[u]);
+                _pool.WaitForLateWorkers();
+                Assert.Equal(0, task->Early);
+                Assert.Equal(0, task->Damaged);
+            }
+        }
+        finally
+        {
+            _pool.SleepEveryNthUnit = 0;
+            _pool.SleepBeforeTaking = false;
+            _pool.WaitForLateWorkers();
+            NativeMemory.Free(prepared);
+            NativeMemory.Free(commits);
+            NativeMemory.Free(task);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AnExceptionBelongsToItsDispatch(bool canRepeat, bool onlyOnWorkers)
+    {
+        const int Units = 40, PrepareUnits = 30;
+        // The memory of the failed dispatch, and of the correct dispatches while its late workers still run
+        var prepared = (int*)NativeMemory.AllocZeroed(2 * (PrepareUnits + 1), sizeof(int));
+        var commits = (int*)NativeMemory.AllocZeroed(2 * Units, sizeof(int));
+        var tasks = (PhaseTask*)NativeMemory.AllocZeroed(2, (nuint)sizeof(PhaseTask));
+
+        Exception RunPhases(int memory, PhaseTask task, bool canRepeat)
+        {
+            task.Prepared = prepared + memory * (PrepareUnits + 1);
+            task.Commits = commits + memory * Units;
+            task.PrepareUnits = PrepareUnits;
+            task.Self = tasks + memory;
+            new Span<int>(task.Prepared, PrepareUnits + 1).Clear();
+            new Span<int>(task.Commits, Units).Clear();
+            tasks[memory] = task;
+            try
+            {
+                _pool.RunUnitsOwned(Threads, Units, &ComputePhase, &CommitPhase, ref tasks[memory], canRepeat, resultBytes: PhaseResultBytes,
+                    prepare: &PreparePhase, commitPrepared: &CommitPrepared, prepareUnits: PrepareUnits, canRepeatPrepare: canRepeat);
+            }
+            catch (Exception ex)
+            {
+                return ex is AggregateException ? ex.InnerException : ex; // From a worker, or from the caller
+            }
+            Assert.Equal(-1, new ReadOnlySpan<int>(task.Prepared, PrepareUnits).IndexOfAnyExcept(1));
+            Assert.Equal(-1, new ReadOnlySpan<int>(task.Commits, Units).IndexOfAnyExcept(1));
+            Assert.Equal(0, tasks[memory].Early);
+            return null;
+        }
+
+        try
+        {
+            for (var i = 0; i < 80; i++)
+            {
+                var failure = RunPhases(0, new PhaseTask { ThrowIn = (Place)(i % 4), ThrowAt = i / 4, Delay = i % 3, OnlyOnWorkers = onlyOnWorkers }, canRepeat);
+                if (failure != null || !onlyOnWorkers) Assert.IsType<InvalidOperationException>(failure);
+                for (var k = 0; k < 3; k++) Assert.Null(RunPhases(1, new PhaseTask { ThrowAt = -1 }, canRepeat: false));
+                _pool.WaitForLateWorkers();
+            }
+        }
+        finally
+        {
+            _pool.WaitForLateWorkers();
+            NativeMemory.Free(prepared);
+            NativeMemory.Free(commits);
+            NativeMemory.Free(tasks);
+        }
+    }
+
+    private const int Parts = 5;
+
+    private struct PartTask
+    {
+        public int* Output; // [unit][part]
+        public int* Finished;
+        public int Seed, SleepAt; // In the units that a worker computes: the part before which it sleeps, modulo the units
+    }
+
+    private static void ComputeParts(void* task, int unit, byte* result)
+    {
+        ref var t = ref *(PartTask*)task;
+        for (var part = 0; part < Parts; part++)
+        {
+            if (!CpuWorkerPool.IsCallerBuffer(result) && unit % 3 == 0 && part == (t.SleepAt + unit) % Parts) Thread.Sleep(2);
+            if (!CpuWorkerPool.TryBeginPartialCommit(result)) return;
+            t.Output[unit * Parts + part] = t.Seed + unit * Parts + part;
+            CpuWorkerPool.EndPartialCommit(result);
+        }
+        *(int*)result = unit;
+    }
+
+    private static void CommitParts(void* task, int unit, byte* result) => Interlocked.Add(ref ((PartTask*)task)->Finished[unit], *(int*)result == unit ? 1 : 100);
+
+    [Fact]
+    public void ALateWorkerDoesNotWriteAPartOfItsResult()
+    {
+        const int Units = 30;
+        var output = stackalloc int[Units * Parts];
+        var finished = stackalloc int[Units];
+        var repeated = _pool.RepeatedUnits;
+        for (var round = 1; round <= 25; round++)
+        {
+            var task = new PartTask { Output = output, Finished = finished, Seed = round * 1000, SleepAt = round };
+            _pool.RunUnitsOwned(Threads, Units, &ComputeParts, &CommitParts, ref task, canRepeat: true);
+            for (var i = 0; i < Units * Parts; i++)
+            {
+                Assert.Equal(round * 1000 + i, output[i]);
+                output[i] = -1;
+            }
+            _pool.WaitForLateWorkers();
+            for (var i = 0; i < Units * Parts; i++) Assert.Equal(-1, output[i]);
+            for (var u = 0; u < Units; u++) Assert.Equal(round, finished[u]);
+        }
+        Assert.True(_pool.RepeatedUnits > repeated, "the caller took no unit");
+    }
+
+    [Theory]
+    [InlineData("llama", GgmlType.Q4_K)]
+    [InlineData("qwen3", GgmlType.Q8_0)]
+    [InlineData("qwen35", GgmlType.Q4_K)]
+    [InlineData("lfm2", GgmlType.Q6_K)]
+    [InlineData("gemma4", GgmlType.Q4_K)]
+    public void LateWorkersDoNotChangeTheBitsOfAModel(string arch, GgmlType type)
+    {
+        _pool.Release(); // The engine must get the pool.
+        var path = Path.Combine(AppContext.BaseDirectory, $"late-{arch}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type, repeats: arch == "gemma4" ? 1 : 2);
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, maxContextTokens: 512, decodeThreads: Threads, batchThreads: Threads);
+            var rng = new Random(11);
+            int[][] passes = [.. new[] { 300, 20, 1, 1, 9, 3 }.Select(n => Enumerable.Range(0, n).Select(_ => rng.Next(3, weights.Params.VocabSize)).ToArray())];
+            using var expected = engine.CreateSequence();
+            var expectedLogits = passes.Select(p => Logits(engine, expected, p)).ToArray();
+
+            var repeated = _pool.RepeatedUnits;
+            foreach (var every in new[] { 3, 7 })
+            {
+                _pool.SleepEveryNthUnit = every;
+                using var actual = engine.CreateSequence();
+                for (var i = 0; i < passes.Length; i++)
+                    Assert.True(MemoryMarshal.AsBytes<float>(expectedLogits[i]).SequenceEqual(MemoryMarshal.AsBytes<float>(Logits(engine, actual, passes[i]))), $"{arch} {type}: pass {i} with every {every}");
+                SmallBatchDecodeTests.AssertSameState(expected, actual, $"{arch} {type} with every {every}");
+            }
+            Assert.True(_pool.RepeatedUnits > repeated, "the caller completed no unit of a worker");
+        }
+        finally
+        {
+            _pool.SleepEveryNthUnit = 0;
+            File.Delete(path);
+            Assert.True(SpinWait.SpinUntil(_pool.TryAcquire, s_limit));
+        }
+    }
+
+    private static float[] Logits(LlmEngine engine, LlmSequenceState sequence, int[] tokens)
+    {
+        var logits = new float[engine.Weights.Params.VocabSize];
+        engine.ForwardTokens(sequence, tokens, logits);
+        return logits;
     }
 
     [Fact]

@@ -2,6 +2,7 @@
 // Responsibilities: execute chunked prompt prefill, single-token decode, and lockstep multi-sequence batched decode across CPU (and optional Vulkan GPU offload).
 // Design intent: exact mathematical parity with upstream llama.cpp graph builders while minimizing scratch allocations through reusable activation buffers.
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Kernels;
 
@@ -36,22 +37,8 @@ public sealed unsafe class LlmEngine : IDisposable
     private bool _disposed;
 
     // Reusable CPU activation scratch buffers (grown lazily to max batch size).
-    private float[] _x = [];
-    private float[] _norm = [];
-    private float[] _q = [];
-    private float[] _k = [];
-    private float[] _v = [];
-    private float[] _gate = [];
-    private float[] _attnOut = [];
-    private float[] _proj = [];
-    private float[] _ffnGate = [];
-    private float[] _ffnUp = [];
-    private float[] _ffnAct = [];
-    private float[] _ssmQkv = [];
-    private float[] _ssmConvOut = [];
-    private float[] _ssmZ = [];
-    private float[] _ssmAlpha = [];
-    private float[] _ssmBeta = [];
+    private WorkBuffer _x, _norm, _q, _k, _v, _gate, _attnOut, _proj, _ffnAct;
+    private WorkBuffer _ssmQkv, _ssmConvOut, _ssmZ, _ssmAlpha, _ssmBeta;
     private float[] _batchLogits = [];
     private float[] _ropeCos = [];
     private float[] _ropeSin = [];
@@ -59,13 +46,8 @@ public sealed unsafe class LlmEngine : IDisposable
     private float[] _ropeCosSwa = [];
     private float[] _ropeSinSwa = [];
     private int _ropeFilledPosSwa;
-    private float[] _pleAll = [];
-    private float[] _pleTok = [];
-    private float[] _pleGate = [];
-    private float[] _pleProjOut = [];
-    private float[] _bcx = [];
-    private float[] _bx = [];
-    private float[] _convOut = [];
+    private WorkBuffer _pleAll, _pleTok, _pleGate, _pleProjOut;
+    private WorkBuffer _bcx, _bx, _convOut;
     private LlmRecurrentState[] _saved = []; // States that the running pass must fill.
 
     public LlmWeights Weights => _weights;
@@ -370,109 +352,108 @@ public sealed unsafe class LlmEngine : IDisposable
         var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
         var embdScale = isGemma4 ? MathF.Sqrt(embd) : 1f;
 
-        fixed (float* xPtr = _x)
-        fixed (float* normPtr = _norm)
-        fixed (float* qPtr = _q)
-        fixed (float* kPtr = _k)
-        fixed (float* vPtr = _v)
-        fixed (float* gatePtr = _gate)
-        fixed (float* attnOutPtr = _attnOut)
-        fixed (float* projPtr = _proj)
-        fixed (float* ffnGatePtr = _ffnGate)
-        fixed (float* ffnUpPtr = _ffnUp)
-        fixed (float* ffnActPtr = _ffnAct)
+        var xPtr = _x.Pointer;
+        var normPtr = _norm.Pointer;
+        var qPtr = _q.Pointer;
+        var kPtr = _k.Pointer;
+        var vPtr = _v.Pointer;
+        var gatePtr = _gate.Pointer;
+        var attnOutPtr = _attnOut.Pointer;
+        var projPtr = _proj.Pointer;
+        var ffnActPtr = _ffnAct.Pointer;
+
+        // 1. Token embeddings lookup (+ sqrt(embd) scaling for Gemma 4).
+        for (var t = 0; t < nTok; t++)
         {
-            // 1. Token embeddings lookup (+ sqrt(embd) scaling for Gemma 4).
-            for (var t = 0; t < nTok; t++)
+            var tokId = tokens[t];
+            var xt = xPtr + (long)t * embd;
+            GgmlQuant.DequantizeRow(_weights.TokenEmbd.Type, _weights.TokenEmbd.GetRowPointer(tokId), xt, embd);
+            if (isGemma4)
+                CpuTensorOps.ScaleInPlace(xt, embd, embdScale);
+        }
+
+        // 2. Gemma 4 Per-Layer Embeddings (PLE): compute once up front from initial scaled embeddings.
+        if (isGemma4 && _weights.PerLayerTokenEmbd != null)
+            ComputeGemma4Ple(tokens, xPtr, nTok, threads);
+
+        // 3. Transformer / Hybrid layers.
+        // The last projection of each block adds its result to x, or leaves a residual to the first projection of the next block. That one also runs the RMSNorm in
+        // its quantize phase. Thus these steps have no dispatch of their own.
+        float* residual = null;
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            var layer = _weights.Layers[il];
+            var attnPrologue = Prologue(xPtr, residual, layer.AttnNorm);
+            residual = null;
+
+            // Only the logits from firstLogit leave this function. After the last layer has updated its KV or recurrent state,
+            // the tokens before firstLogit have no further use.
+            var firstOut = il == _hp.BlockCount - 1 && !isGemma4 ? firstLogit : 0;
+
+            if (_hp.IsRecurrentLayer[il])
             {
-                var tokId = tokens[t];
-                var xt = xPtr + (long)t * embd;
-                GgmlQuant.DequantizeRow(_weights.TokenEmbd.Type, _weights.TokenEmbd.GetRowPointer(tokId), xt, embd);
-                if (isGemma4)
-                    CpuTensorOps.ScaleInPlace(xt, embd, embdScale);
+                if (_hp.Architecture == LlmArchitectureKind.Qwen35)
+                    residual = RunQwen35DeltaNetCpu(seq, layer, normPtr, projPtr, nTok, threads, attnPrologue, firstOut);
+                else if (_hp.Architecture == LlmArchitectureKind.Lfm2)
+                    residual = RunLfm2ShortConvCpu(seq, layer, normPtr, projPtr, nTok, threads, attnPrologue, firstOut);
+            }
+            else
+            {
+                residual = RunAttentionCpu(seq, layer, normPtr, qPtr, kPtr, vPtr, gatePtr, attnOutPtr, projPtr, startPos, nTok, threads, attnPrologue, firstOut);
             }
 
-            // 2. Gemma 4 Per-Layer Embeddings (PLE): compute once up front from initial scaled embeddings.
-            if (isGemma4 && _weights.PerLayerTokenEmbd != null)
-                ComputeGemma4Ple(tokens, xPtr, nTok, threads);
-
-            // 3. Transformer / Hybrid layers.
-            // The first projection of each block runs the residual add and the RMSNorm in its quantize phase, so these steps have no dispatch of their own.
-            float* pendingResidual = null;
-            for (var il = 0; il < _hp.BlockCount; il++)
+            if (firstOut > 0)
             {
-                var layer = _weights.Layers[il];
-                var attnPrologue = new GemmPrologue(xPtr, pendingResidual, (float*)layer.AttnNorm.DataPointer, _hp.RmsNormEps);
-                pendingResidual = null;
-
-                // Only the logits from firstLogit leave this function. After the last layer has updated its KV or recurrent state,
-                // the tokens before firstLogit have no further use.
-                var firstOut = il == _hp.BlockCount - 1 && !isGemma4 ? firstLogit : 0;
-
-                if (_hp.IsRecurrentLayer[il])
+                if (firstOut < nTok)
                 {
-                    if (_hp.Architecture == LlmArchitectureKind.Qwen35)
-                        RunQwen35DeltaNetCpu(seq, layer, normPtr, projPtr, nTok, threads, attnPrologue, firstOut);
-                    else if (_hp.Architecture == LlmArchitectureKind.Lfm2)
-                        RunLfm2ShortConvCpu(seq, layer, normPtr, projPtr, nTok, threads, attnPrologue, firstOut);
+                    var off = (long)firstOut * embd;
+                    residual = RunFfnCpu(layer, xPtr + off, residual, projPtr + off, normPtr, ffnActPtr, nTok - firstOut, threads);
+                    if (residual != null)
+                        CpuTensorOps.AddInPlace(xPtr + off, residual, (nTok - firstOut) * embd);
+                    if (layer.LayerOutputScale != null)
+                        CpuTensorOps.ScaleInPlace(xPtr + off, (nTok - firstOut) * embd, *(float*)layer.LayerOutputScale.DataPointer);
                 }
-                else
-                {
-                    RunAttentionCpu(seq, layer, normPtr, qPtr, kPtr, vPtr, gatePtr, attnOutPtr, projPtr, startPos, nTok, threads, attnPrologue, firstOut);
-                }
-
-                if (firstOut > 0)
-                {
-                    if (firstOut < nTok)
-                    {
-                        var off = (long)firstOut * embd;
-                        RunFfnCpu(layer, xPtr + off, projPtr + off, normPtr, ffnActPtr, nTok - firstOut, threads);
-                        CpuTensorOps.AddInPlace(xPtr + off, projPtr + off, (nTok - firstOut) * embd);
-                        if (layer.LayerOutputScale != null)
-                            CpuTensorOps.ScaleInPlace(xPtr + off, (nTok - firstOut) * embd, *(float*)layer.LayerOutputScale.DataPointer);
-                    }
-                    break;
-                }
-
-                // Post-attention norm (Gemma 4 only; Qwen3.5's post_attention_norm is pre-FFN!)
-                if (isGemma4 && layer.AttnPostNorm != null)
-                    CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.AttnPostNorm.DataPointer, projPtr, nTok, embd, _hp.RmsNormEps, threads);
-
-                RunFfnCpu(layer, xPtr, projPtr, normPtr, ffnActPtr, nTok, threads);
-
-                if (isGemma4 && layer.FfnPostNorm != null)
-                    CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.FfnPostNorm.DataPointer, projPtr, nTok, embd, _hp.RmsNormEps, threads);
-
-                // FFN residual: x += proj. The next layer adds it together with its RMSNorm when nothing reads x before that.
-                if (!isGemma4 && layer.LayerOutputScale == null && il < _hp.BlockCount - 1)
-                {
-                    pendingResidual = projPtr;
-                    continue;
-                }
-                CpuTensorOps.AddAndRmsNormBatch(xPtr, projPtr, null, null, nTok, embd, _hp.RmsNormEps, threads);
-
-                // Gemma 4 Per-Layer Embedding residual + layer output scale
-                if (isGemma4 && layer.PleInpGate != null)
-                    ApplyGemma4PleLayer(layer, il, xPtr, nTok, threads);
-
-                if (layer.LayerOutputScale != null)
-                {
-                    var scale = *((float*)layer.LayerOutputScale.DataPointer);
-                    CpuTensorOps.ScaleInPlace(xPtr, nTok * embd, scale);
-                }
+                break;
             }
 
-            seq.TokenCount = startPos + nTok;
+            // Post-attention norm (Gemma 4 only; Qwen3.5's post_attention_norm is pre-FFN!)
+            if (isGemma4 && layer.AttnPostNorm != null)
+                CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.AttnPostNorm.DataPointer, projPtr, nTok, embd, _hp.RmsNormEps, threads);
 
-            // 4. Final norm + LM head for the requested tokens only.
-            var nLogits = nTok - firstLogit;
-            if (nLogits > 0)
+            residual = RunFfnCpu(layer, xPtr, residual, projPtr, normPtr, ffnActPtr, nTok, threads);
+
+            if (isGemma4 && layer.FfnPostNorm != null)
+                CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.FfnPostNorm.DataPointer, projPtr, nTok, embd, _hp.RmsNormEps, threads);
+
+            // The next layer adds the residual when nothing reads x before that.
+            if (residual != null && (isGemma4 || layer.LayerOutputScale != null || il == _hp.BlockCount - 1))
             {
-                CpuTensorOps.RmsNormBatch(xPtr + (long)firstLogit * embd, (float*)_weights.OutputNorm.DataPointer, normPtr, nLogits, embd, _hp.RmsNormEps, threads);
-                fixed (float* logitsPtr = outLogits)
-                    ComputeLogits(tokens[firstLogit..], normPtr, logitsPtr, threads, selections);
+                CpuTensorOps.AddAndRmsNormBatch(xPtr, residual, null, null, nTok, embd, _hp.RmsNormEps, threads);
+                residual = null;
+            }
+
+            // Gemma 4 Per-Layer Embedding residual + layer output scale
+            if (isGemma4 && layer.PleInpGate != null)
+                ApplyGemma4PleLayer(layer, il, xPtr, nTok, threads);
+
+            if (layer.LayerOutputScale != null)
+            {
+                var scale = *((float*)layer.LayerOutputScale.DataPointer);
+                CpuTensorOps.ScaleInPlace(xPtr, nTok * embd, scale);
             }
         }
+
+        seq.TokenCount = startPos + nTok;
+
+        // 4. Final norm + LM head for the requested tokens only.
+        var nLogits = nTok - firstLogit;
+        if (nLogits > 0)
+        {
+            CpuTensorOps.RmsNormBatch(xPtr + (long)firstLogit * embd, (float*)_weights.OutputNorm.DataPointer, normPtr, nLogits, embd, _hp.RmsNormEps, threads);
+            fixed (float* logitsPtr = outLogits)
+                ComputeLogits(tokens[firstLogit..], normPtr, logitsPtr, threads, selections);
+        }
+        GC.KeepAlive(this); // Its work buffers must stay allocated until the pass is complete.
     }
 
     /// <summary>
@@ -521,18 +502,36 @@ public sealed unsafe class LlmEngine : IDisposable
 
     private void ComputeAllLogits(float* norm, float* logits, int count, int threads)
     {
-        CpuTensorOps.MatMul(_weights.OutputWeight, norm, logits, count, threads);
+        CpuTensorOps.MatMul(_weights.OutputWeight, norm, logits, count, threads, null, default, [_norm.Array]);
         if (_hp.FinalLogitSoftcapping > 0f)
             CpuTensorOps.SoftcapInPlace(logits, count * _hp.VocabSize, _hp.FinalLogitSoftcapping, threads);
     }
 
-    /// <summary>x += proj (attention residual); proj = FFN(RmsNorm(x)). The caller adds the FFN residual.</summary>
-    private void RunFfnCpu(LlmLayerWeights layer, float* xPtr, float* projPtr, float* normPtr, float* ffnActPtr, int nTok, int threads)
+    /// <summary>x += residual, then x += FFN(RmsNorm(x)). For <paramref name="residual"/> and the result see <see cref="AddProjection"/>.</summary>
+    private float* RunFfnCpu(LlmLayerWeights layer, float* xPtr, float* residual, float* projPtr, float* normPtr, float* ffnActPtr, int nTok, int threads)
     {
-        var prologue = new GemmPrologue(xPtr, projPtr, (float*)layer.FfnNorm.DataPointer, _hp.RmsNormEps);
-        CpuTensorOps.MatMulFusedGateUpAct(layer.FfnGate, layer.FfnUp, normPtr, ffnActPtr, nTok, _hp.Architecture == LlmArchitectureKind.Gemma4, threads, prologue);
-        CpuTensorOps.MatMul(layer.FfnDown, ffnActPtr, projPtr, nTok, threads);
+        var prologue = Prologue(xPtr, residual, layer.FfnNorm);
+        CpuTensorOps.MatMulFusedGateUpAct(layer.FfnGate, layer.FfnUp, normPtr, ffnActPtr, nTok, _hp.Architecture == LlmArchitectureKind.Gemma4, threads, prologue, [_x.Array, _proj.Array]);
+        return AddProjection(layer.FfnDown, ffnActPtr, _ffnAct.Array, xPtr, projPtr, nTok, threads);
     }
+
+    /// <summary>
+    /// The last projection of a block: x += input * W. The packed GEMM adds each result directly to x, which saves one pass through memory. Then the method returns null.
+    /// Otherwise the result is in <paramref name="projPtr"/>, and the caller must add the returned residual to x. The next prologue can do this. No <paramref name="xPtr"/>:
+    /// always a residual.
+    /// </summary>
+    private float* AddProjection(GgufTensorInfo w, float* input, Array inputArray, float* xPtr, float* projPtr, int nTok, int threads)
+    {
+        // Gemma 4 normalizes the projection before the addition.
+        var addsDirectly = _hp.Architecture != LlmArchitectureKind.Gemma4;
+        if (addsDirectly && xPtr != null && PackedGemm.TryRun([GemmProjection.From(w, xPtr) with { Adds = true }], input, checked((int)w.Ne0), nTok, threads, inputs: [inputArray])) return null;
+        CpuTensorOps.MatMul(w, input, projPtr, nTok, threads, null, default, [inputArray]);
+        return projPtr;
+    }
+
+    /// <summary>x += residual (if there is one), then the RMSNorm for the first projection of a block. Only that projection reads the normalized state.</summary>
+    private GemmPrologue Prologue(float* xPtr, float* residual, GgufTensorInfo norm) =>
+        new(xPtr, residual, (float*)norm.DataPointer, _hp.RmsNormEps) { DropsX = true };
 
     // Lockstep CPU multi-sequence decode: runs every linear projection as a batch-B MatMul!
     private void ForwardCpuBatchSingleToken(IReadOnlyList<LlmSequenceState> seqs, ReadOnlySpan<int> tokens, float[][] outLogits, ReadOnlySpan<LogitSelection> selections)
@@ -551,92 +550,91 @@ public sealed unsafe class LlmEngine : IDisposable
         var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
         var embdScale = isGemma4 ? MathF.Sqrt(embd) : 1f;
 
-        fixed (float* xPtr = _x)
-        fixed (float* normPtr = _norm)
-        fixed (float* qPtr = _q)
-        fixed (float* kPtr = _k)
-        fixed (float* vPtr = _v)
-        fixed (float* attnOutPtr = _attnOut)
-        fixed (float* projPtr = _proj)
-        fixed (float* ffnGatePtr = _ffnGate)
-        fixed (float* ffnUpPtr = _ffnUp)
-        fixed (float* ffnActPtr = _ffnAct)
+        var xPtr = _x.Pointer;
+        var normPtr = _norm.Pointer;
+        var qPtr = _q.Pointer;
+        var kPtr = _k.Pointer;
+        var vPtr = _v.Pointer;
+        var attnOutPtr = _attnOut.Pointer;
+        var projPtr = _proj.Pointer;
+        var ffnActPtr = _ffnAct.Pointer;
+
+        for (var b = 0; b < bCount; b++)
         {
-            for (var b = 0; b < bCount; b++)
-            {
-                var xb = xPtr + (long)b * embd;
-                GgmlQuant.DequantizeRow(_weights.TokenEmbd.Type, _weights.TokenEmbd.GetRowPointer(tokens[b]), xb, embd);
-                if (isGemma4) CpuTensorOps.ScaleInPlace(xb, embd, embdScale);
-            }
-
-            if (isGemma4 && _weights.PerLayerTokenEmbd != null)
-                ComputeGemma4Ple(tokens, xPtr, bCount, threads);
-
-            // As in ForwardCpuTokens, the first projection of each block runs the residual add and the RMSNorm.
-            float* pendingResidual = null;
-            for (var il = 0; il < _hp.BlockCount; il++)
-            {
-                var layer = _weights.Layers[il];
-                var attnPrologue = new GemmPrologue(xPtr, pendingResidual, (float*)layer.AttnNorm.DataPointer, _hp.RmsNormEps);
-                pendingResidual = null;
-
-                if (_hp.IsRecurrentLayer[il])
-                {
-                    if (_hp.Architecture == LlmArchitectureKind.Qwen35)
-                    {
-                        RunQwen35DeltaNetBatchCpu(seqs, layer, normPtr, projPtr, bCount, threads, attnPrologue);
-                    }
-                    else if (_hp.Architecture == LlmArchitectureKind.Lfm2)
-                    {
-                        attnPrologue.RunAll(normPtr, embd, bCount, threads);
-                        for (var b = 0; b < bCount; b++)
-                            RunLfm2ShortConvCpu(seqs[b], layer, normPtr + (long)b * embd, projPtr + (long)b * embd, 1, threads);
-                    }
-                }
-                else
-                {
-                    RunAttentionBatchCpu(seqs, positions, layer, normPtr, qPtr, kPtr, vPtr, attnOutPtr, projPtr, bCount, threads, attnPrologue);
-                }
-
-                if (isGemma4 && layer.AttnPostNorm != null)
-                    CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.AttnPostNorm.DataPointer, projPtr, bCount, embd, _hp.RmsNormEps, threads);
-
-                RunFfnCpu(layer, xPtr, projPtr, normPtr, ffnActPtr, bCount, threads);
-
-                if (isGemma4 && layer.FfnPostNorm != null)
-                    CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.FfnPostNorm.DataPointer, projPtr, bCount, embd, _hp.RmsNormEps, threads);
-
-                if (!isGemma4 && layer.LayerOutputScale == null && il < _hp.BlockCount - 1)
-                {
-                    pendingResidual = projPtr;
-                    continue;
-                }
-                CpuTensorOps.AddAndRmsNormBatch(xPtr, projPtr, null, null, bCount, embd, _hp.RmsNormEps, threads);
-
-                if (isGemma4 && layer.PleInpGate != null)
-                    ApplyGemma4PleLayer(layer, il, xPtr, bCount, threads);
-
-                if (layer.LayerOutputScale != null)
-                {
-                    var scale = *((float*)layer.LayerOutputScale.DataPointer);
-                    CpuTensorOps.ScaleInPlace(xPtr, bCount * embd, scale);
-                }
-            }
-
-            for (var b = 0; b < bCount; b++)
-                seqs[b].TokenCount = positions[b] + 1;
-            CpuTensorOps.RmsNormBatch(xPtr, (float*)_weights.OutputNorm.DataPointer, normPtr, bCount, embd, _hp.RmsNormEps, threads);
-
-            // Batched LM head across all B sequences using reusable _batchLogits scratch (zero LOH allocs!).
-            EnsureSize(ref _batchLogits, bCount * _hp.VocabSize);
-            fixed (float* flatPtr = _batchLogits)
-                ComputeLogits(tokens[..bCount], normPtr, flatPtr, threads, selections);
-            for (var b = 0; b < bCount; b++)
-                Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
+            var xb = xPtr + (long)b * embd;
+            GgmlQuant.DequantizeRow(_weights.TokenEmbd.Type, _weights.TokenEmbd.GetRowPointer(tokens[b]), xb, embd);
+            if (isGemma4) CpuTensorOps.ScaleInPlace(xb, embd, embdScale);
         }
+
+        if (isGemma4 && _weights.PerLayerTokenEmbd != null)
+            ComputeGemma4Ple(tokens, xPtr, bCount, threads);
+
+        // The residuals are as in ForwardCpuTokens.
+        float* residual = null;
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            var layer = _weights.Layers[il];
+            var attnPrologue = Prologue(xPtr, residual, layer.AttnNorm);
+            residual = null;
+
+            if (_hp.IsRecurrentLayer[il])
+            {
+                if (_hp.Architecture == LlmArchitectureKind.Qwen35)
+                {
+                    residual = RunQwen35DeltaNetBatchCpu(seqs, layer, normPtr, projPtr, bCount, threads, attnPrologue);
+                }
+                else if (_hp.Architecture == LlmArchitectureKind.Lfm2)
+                {
+                    attnPrologue.RunAll(normPtr, embd, bCount, threads);
+                    for (var b = 0; b < bCount; b++)
+                        RunLfm2ShortConvCpu(seqs[b], layer, normPtr + (long)b * embd, projPtr + (long)b * embd, 1, threads);
+                    residual = projPtr;
+                }
+            }
+            else
+            {
+                residual = RunAttentionBatchCpu(seqs, positions, layer, normPtr, qPtr, kPtr, vPtr, attnOutPtr, projPtr, bCount, threads, attnPrologue);
+            }
+
+            if (isGemma4 && layer.AttnPostNorm != null)
+                CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.AttnPostNorm.DataPointer, projPtr, bCount, embd, _hp.RmsNormEps, threads);
+
+            residual = RunFfnCpu(layer, xPtr, residual, projPtr, normPtr, ffnActPtr, bCount, threads);
+
+            if (isGemma4 && layer.FfnPostNorm != null)
+                CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.FfnPostNorm.DataPointer, projPtr, bCount, embd, _hp.RmsNormEps, threads);
+
+            if (residual != null && (isGemma4 || layer.LayerOutputScale != null || il == _hp.BlockCount - 1))
+            {
+                CpuTensorOps.AddAndRmsNormBatch(xPtr, residual, null, null, bCount, embd, _hp.RmsNormEps, threads);
+                residual = null;
+            }
+
+            if (isGemma4 && layer.PleInpGate != null)
+                ApplyGemma4PleLayer(layer, il, xPtr, bCount, threads);
+
+            if (layer.LayerOutputScale != null)
+            {
+                var scale = *((float*)layer.LayerOutputScale.DataPointer);
+                CpuTensorOps.ScaleInPlace(xPtr, bCount * embd, scale);
+            }
+        }
+
+        for (var b = 0; b < bCount; b++)
+            seqs[b].TokenCount = positions[b] + 1;
+        CpuTensorOps.RmsNormBatch(xPtr, (float*)_weights.OutputNorm.DataPointer, normPtr, bCount, embd, _hp.RmsNormEps, threads);
+
+        // Batched LM head across all B sequences using reusable _batchLogits scratch (zero LOH allocs!).
+        EnsureSize(ref _batchLogits, bCount * _hp.VocabSize);
+        fixed (float* flatPtr = _batchLogits)
+            ComputeLogits(tokens[..bCount], normPtr, flatPtr, threads, selections);
+        for (var b = 0; b < bCount; b++)
+            Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
+        GC.KeepAlive(this); // As in ForwardCpuTokens
     }
 
-    private void RunAttentionCpu(
+    // Each function of a block returns the residual that the caller must add to x, or null. See AddProjection.
+    private float* RunAttentionCpu(
         LlmSequenceState seq,
         LlmLayerWeights layer,
         float* normPtr,
@@ -675,9 +673,9 @@ public sealed unsafe class LlmEngine : IDisposable
         // 1 & 2. Q, K, V projections + cached-table RoPE (single barrier & single activation quant for all own-KV attention!).
         var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
         EnsureRopeTables(isSwa, startPos + nTok, out var cosArr, out var sinArr);
+        var qgPtr = _ssmQkv.Pointer;
         fixed (float* cosPtr = cosArr)
         fixed (float* sinPtr = sinArr)
-        fixed (float* qgPtr = _ssmQkv)
         {
             if (hasOwnKv)
             {
@@ -687,9 +685,9 @@ public sealed unsafe class LlmEngine : IDisposable
 
                 if (isQwen35)
                 {
-                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue);
+                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue, [_x.Array, _proj.Array]);
                     var headBytes = headDim * 4L;
-                    for (var t = 0; t < nTok && !packed; t++)
+                    for (var t = firstOut; t < nTok && !packed; t++)
                     {
                         var srcT = qgPtr + (long)t * (2 * qDim);
                         var qT = qPtr + (long)t * qDim;
@@ -703,7 +701,7 @@ public sealed unsafe class LlmEngine : IDisposable
                 }
                 else
                 {
-                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue);
+                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue, [_x.Array, _proj.Array]);
                 }
 
                 if (layer.AttnV == null)
@@ -712,8 +710,7 @@ public sealed unsafe class LlmEngine : IDisposable
             else
             {
                 var qBias = layer.AttnQBias != null ? (float*)layer.AttnQBias.DataPointer : null;
-                prologue.RunAll(normPtr, _hp.EmbeddingLength, nTok, threads);
-                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, nTok, threads, qBias);
+                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, nTok, threads, qBias, prologue, [_x.Array, _proj.Array]);
             }
 
             var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
@@ -729,7 +726,7 @@ public sealed unsafe class LlmEngine : IDisposable
                         QNormW = qNormW, KNormW = kNormW, NormalizeV = isGemma4, Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode,
                         Tokens = nTok, StartPos = startPos, Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim,
                         Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
-                    }, threads);
+                    }, threads, isQwen35 ? _ssmQkv.Array : _q.Array, _k.Array, _v.Array, kvLayer.KArray, kvLayer.VArray, cosArr, sinArr);
                 }
                 else if (hasOwnKv)
                 {
@@ -738,7 +735,7 @@ public sealed unsafe class LlmEngine : IDisposable
                         qNormW, kNormW, isGemma4,
                         nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
                         _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
-                        cosPtr, sinPtr, kvLayer.Layout);
+                        cosPtr, sinPtr, kvLayer.Layout, firstOut, [_q.Array, _k.Array, _v.Array, cosArr, sinArr]);
                 }
                 else
                 {
@@ -757,7 +754,7 @@ public sealed unsafe class LlmEngine : IDisposable
         }
 
         // The KV cache is complete. Continue only with the tokens whose output is needed.
-        if (firstOut >= nTok) return;
+        if (firstOut >= nTok) return null;
         if (firstOut > 0)
         {
             qPtr += (long)firstOut * qDim;
@@ -785,10 +782,10 @@ public sealed unsafe class LlmEngine : IDisposable
             CpuTensorOps.SigmoidMulInPlace(attnOutPtr, gatePtr, nTok * qDim);
 
         // 4. Output projection
-        CpuTensorOps.MatMul(layer.AttnO, attnOutPtr, projPtr, nTok, threads);
+        return AddProjection(layer.AttnO, attnOutPtr, _attnOut.Array, prologue.State + (long)firstOut * _hp.EmbeddingLength, projPtr, nTok, threads);
     }
 
-    private void RunAttentionBatchCpu(
+    private float* RunAttentionBatchCpu(
         IReadOnlyList<LlmSequenceState> seqs,
         ReadOnlySpan<int> positions,
         LlmLayerWeights layer,
@@ -826,21 +823,20 @@ public sealed unsafe class LlmEngine : IDisposable
         var kBias = layer.AttnKBias != null ? (float*)layer.AttnKBias.DataPointer : null;
         var vBias = layer.AttnVBias != null ? (float*)layer.AttnVBias.DataPointer : null;
 
+        var qgPtr = _ssmQkv.Pointer;
         fixed (float* cosPtr = cosArr)
         fixed (float* sinPtr = sinArr)
         fixed (int* posPtr = positions)
-        fixed (float* qgPtr = _ssmQkv)
         {
             // Qwen3.5 projects [q | output gate] per head.
             var qOut = isQwen35 ? qgPtr : qPtr;
             if (hasOwnKv)
             {
-                CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qOut, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue);
+                CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qOut, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue, [_x.Array, _proj.Array]);
             }
             else
             {
-                prologue.RunAll(normPtr, _hp.EmbeddingLength, bCount, threads);
-                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qOut, bCount, threads, qBias);
+                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qOut, bCount, threads, qBias, prologue, [_x.Array, _proj.Array]);
             }
 
             const int MaxPinChunk = CpuTensorOps.MaxKvSources;
@@ -863,7 +859,7 @@ public sealed unsafe class LlmEngine : IDisposable
             }
         }
 
-        CpuTensorOps.MatMul(layer.AttnO, attnOutPtr, projPtr, bCount, threads);
+        return AddProjection(layer.AttnO, attnOutPtr, _attnOut.Array, prologue.State, projPtr, bCount, threads);
     }
 
     [InlineArray(2 * CpuTensorOps.MaxKvSources)]
@@ -893,7 +889,7 @@ public sealed unsafe class LlmEngine : IDisposable
         }
     }
 
-    private void RunQwen35DeltaNetBatchCpu(IReadOnlyList<LlmSequenceState> seqs, LlmLayerWeights layer, float* normPtr, float* projPtr, int bCount, int threads, GemmPrologue prologue)
+    private float* RunQwen35DeltaNetBatchCpu(IReadOnlyList<LlmSequenceState> seqs, LlmLayerWeights layer, float* normPtr, float* projPtr, int bCount, int threads, GemmPrologue prologue)
     {
         var il = layer.Index;
         var headDim = _hp.SsmStateSize;
@@ -909,47 +905,46 @@ public sealed unsafe class LlmEngine : IDisposable
         var ssmDtBias = (float*)layer.SsmDtBias.DataPointer;
         var ssmNormW = (float*)layer.SsmNorm.DataPointer;
 
-        fixed (float* qkvPtr = _ssmQkv)
-        fixed (float* convOutPtr = _ssmConvOut)
-        fixed (float* zPtr = _ssmZ)
-        fixed (float* alphaPtr = _ssmAlpha)
-        fixed (float* betaPtr = _ssmBeta)
-        fixed (float* attnOutPtr = _attnOut)
+        var qkvPtr = _ssmQkv.Pointer;
+        var convOutPtr = _ssmConvOut.Pointer;
+        var zPtr = _ssmZ.Pointer;
+        var alphaPtr = _ssmAlpha.Pointer;
+        var betaPtr = _ssmBeta.Pointer;
+        var attnOutPtr = _attnOut.Pointer;
+
+        // Share all 4 input projections across B sequences in ONE batched MatMul4!
+        CpuTensorOps.MatMul4(
+            layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
+            normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, bCount, threads, prologue, [_x.Array, _proj.Array]);
+
+        var fused = CpuTensorOps.FusesDeltaNetConv(nKHeads, nVHeads, headDim, kernel);
+        if (fused)
         {
-            // Share all 4 input projections across B sequences in ONE batched MatMul4!
-            CpuTensorOps.MatMul4(
-                layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
-                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, bCount, threads, prologue);
-
-            var fused = CpuTensorOps.FusesDeltaNetConv(nKHeads, nVHeads, headDim, kernel);
-            if (fused)
+            const int MaxPinChunk = 32;
+            var states = stackalloc CpuTensorOps.DeltaNetState[MaxPinChunk];
+            for (var b0 = 0; b0 < bCount; b0 += MaxPinChunk)
             {
-                const int MaxPinChunk = 32;
-                var states = stackalloc CpuTensorOps.DeltaNetState[MaxPinChunk];
-                for (var b0 = 0; b0 < bCount; b0 += MaxPinChunk)
-                {
-                    RunDeltaNetMultiSeqPinned(seqs, il, b0, 0, Math.Min(MaxPinChunk, bCount - b0), states,
-                        qkvPtr + (long)b0 * convDim, convWeight, zPtr + (long)b0 * valDim, alphaPtr + (long)b0 * nVHeads, betaPtr + (long)b0 * nVHeads,
-                        ssmA, ssmDtBias, ssmNormW, attnOutPtr + (long)b0 * valDim, nKHeads, nVHeads, headDim, threads);
-                }
+                RunDeltaNetMultiSeqPinned(seqs, il, b0, 0, Math.Min(MaxPinChunk, bCount - b0), states,
+                    qkvPtr + (long)b0 * convDim, convWeight, zPtr + (long)b0 * valDim, alphaPtr + (long)b0 * nVHeads, betaPtr + (long)b0 * nVHeads,
+                    ssmA, ssmDtBias, ssmNormW, attnOutPtr + (long)b0 * valDim, nKHeads, nVHeads, headDim, threads);
             }
-
-            for (var b = 0; b < bCount && !fused; b++)
-            {
-                fixed (float* convStatePtr = seqs[b].ConvStates[il])
-                fixed (float* ssmStatePtr = seqs[b].SsmStates[il])
-                {
-                    CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
-                        qkvPtr + (long)b * convDim, convStatePtr, convWeight, convOutPtr, kernel, zPtr + (long)b * valDim,
-                        alphaPtr + (long)b * nVHeads, betaPtr + (long)b * nVHeads,
-                        ssmA, ssmDtBias, ssmNormW, ssmStatePtr, attnOutPtr + (long)b * valDim,
-                        nKHeads, nVHeads, headDim, 1, _hp.RmsNormEps, threads);
-                }
-            }
-
-            // Share output projection across all B sequences in ONE batched MatMul!
-            CpuTensorOps.MatMul(layer.SsmOut, attnOutPtr, projPtr, bCount, threads);
         }
+
+        for (var b = 0; b < bCount && !fused; b++)
+        {
+            fixed (float* convStatePtr = seqs[b].ConvStates[il])
+            fixed (float* ssmStatePtr = seqs[b].SsmStates[il])
+            {
+                CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
+                    qkvPtr + (long)b * convDim, convStatePtr, convWeight, convOutPtr, kernel, zPtr + (long)b * valDim,
+                    alphaPtr + (long)b * nVHeads, betaPtr + (long)b * nVHeads,
+                    ssmA, ssmDtBias, ssmNormW, ssmStatePtr, attnOutPtr + (long)b * valDim,
+                    nKHeads, nVHeads, headDim, 1, _hp.RmsNormEps, threads);
+            }
+        }
+
+        // Share output projection across all B sequences in ONE batched MatMul!
+        return AddProjection(layer.SsmOut, attnOutPtr, _attnOut.Array, prologue.State, projPtr, bCount, threads);
     }
 
     // Pins the recurrent states of all sequences, then runs their heads in one dispatch.
@@ -1032,7 +1027,7 @@ public sealed unsafe class LlmEngine : IDisposable
         sinArr = sin;
     }
 
-    private void RunQwen35DeltaNetCpu(LlmSequenceState seq, LlmLayerWeights layer, float* normPtr, float* projPtr, int nTok, int threads, GemmPrologue prologue, int firstOut)
+    private float* RunQwen35DeltaNetCpu(LlmSequenceState seq, LlmLayerWeights layer, float* normPtr, float* projPtr, int nTok, int threads, GemmPrologue prologue, int firstOut)
     {
         var il = layer.Index;
         var headDim = _hp.SsmStateSize;
@@ -1048,19 +1043,19 @@ public sealed unsafe class LlmEngine : IDisposable
         var ssmDtBias = (float*)layer.SsmDtBias.DataPointer;
         var ssmNormW = (float*)layer.SsmNorm.DataPointer;
 
-        fixed (float* qkvPtr = _ssmQkv)
-        fixed (float* convOutPtr = _ssmConvOut)
-        fixed (float* zPtr = _ssmZ)
-        fixed (float* alphaPtr = _ssmAlpha)
-        fixed (float* betaPtr = _ssmBeta)
-        fixed (float* attnOutPtr = _attnOut)
+        var qkvPtr = _ssmQkv.Pointer;
+        var convOutPtr = _ssmConvOut.Pointer;
+        var zPtr = _ssmZ.Pointer;
+        var alphaPtr = _ssmAlpha.Pointer;
+        var betaPtr = _ssmBeta.Pointer;
+        var attnOutPtr = _attnOut.Pointer;
         fixed (float* convStatePtr = seq.ConvStates[il])
         fixed (float* ssmStatePtr = seq.SsmStates[il])
         {
             // Fused single-barrier 4-projection MatMul (quantizes normPtr ONCE instead of 4x!)
             CpuTensorOps.MatMul4(
                 layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
-                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, nTok, threads, prologue);
+                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, nTok, threads, prologue, [_x.Array, _proj.Array]);
 
             // Single-barrier head-parallel causal Conv1D + SiLU, L2Norm, L1-resident row-outer Gated DeltaNet, and AVX2 Gated RMSNorm!
             var savePoints = stackalloc RecurrentSavePoint[_saved.Length];
@@ -1068,27 +1063,28 @@ public sealed unsafe class LlmEngine : IDisposable
                 savePoints[i] = new RecurrentSavePoint { Token = _saved[i].TokenCount - seq.TokenCount, Conv = _saved[i].Conv(il), Ssm = _saved[i].Ssm(il) };
             CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
                 qkvPtr, convStatePtr, convWeight, convOutPtr, kernel, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW,
-                ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads, savePoints, _saved.Length);
+                ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads, savePoints, _saved.Length,
+                [_ssmQkv.Array, _ssmConvOut.Array, _ssmZ.Array, _ssmAlpha.Array, _ssmBeta.Array, seq.ConvStates[il], seq.SsmStates[il]]);
 
-            if (firstOut < nTok)
-                CpuTensorOps.MatMul(layer.SsmOut, attnOutPtr + (long)firstOut * valDim, projPtr + (long)firstOut * _hp.EmbeddingLength, nTok - firstOut, threads);
         }
+        if (firstOut >= nTok) return null;
+        var firstX = (long)firstOut * _hp.EmbeddingLength;
+        return AddProjection(layer.SsmOut, attnOutPtr + (long)firstOut * valDim, _attnOut.Array, prologue.State + firstX, projPtr + firstX, nTok - firstOut, threads);
     }
 
-    private void RunLfm2ShortConvCpu(LlmSequenceState seq, LlmLayerWeights layer, float* normPtr, float* projPtr, int nTok, int threads, GemmPrologue prologue = default, int firstOut = 0)
+    private float* RunLfm2ShortConvCpu(LlmSequenceState seq, LlmLayerWeights layer, float* normPtr, float* projPtr, int nTok, int threads, GemmPrologue prologue = default, int firstOut = 0)
     {
         var il = layer.Index;
         var embd = _hp.EmbeddingLength;
         var kernel = _hp.ShortConvLCache;
         var convWeight = (float*)layer.ShortConvConv.DataPointer;
 
-        fixed (float* bcxPtr = _bcx)
-        fixed (float* bxPtr = _bx)
-        fixed (float* convOutPtr = _convOut)
+        var bcxPtr = _bcx.Pointer;
+        var bxPtr = _bx.Pointer;
+        var convOutPtr = _convOut.Pointer;
         fixed (float* convStatePtr = seq.ConvStates[il])
         {
-            prologue.RunAll(normPtr, embd, nTok, threads);
-            CpuTensorOps.MatMul(layer.ShortConvInProj, normPtr, bcxPtr, nTok, threads);
+            CpuTensorOps.MatMul(layer.ShortConvInProj, normPtr, bcxPtr, nTok, threads, null, prologue, [_x.Array, _proj.Array, _norm.Array]);
 
             var save = 0;
             for (var t = 0; t <= nTok; t++)
@@ -1106,9 +1102,10 @@ public sealed unsafe class LlmEngine : IDisposable
                 CpuTensorOps.MulInPlace(outT, cT, embd);
             }
 
-            if (firstOut < nTok)
-                CpuTensorOps.MatMul(layer.ShortConvOutProj, convOutPtr + (long)firstOut * embd, projPtr + (long)firstOut * embd, nTok - firstOut, threads);
         }
+        if (firstOut >= nTok) return null;
+        var firstX = (long)firstOut * embd;
+        return AddProjection(layer.ShortConvOutProj, convOutPtr + firstX, _convOut.Array, prologue.State == null ? null : prologue.State + firstX, projPtr + firstX, nTok - firstOut, threads);
     }
 
     private void ComputeGemma4Ple(ReadOnlySpan<int> tokens, float* scaledEmbPtr, int nTok, int threads)
@@ -1121,26 +1118,25 @@ public sealed unsafe class LlmEngine : IDisposable
         var projEps = _hp.RmsNormEps * _hp.EmbeddingLength;
         var projNormW = (float*)_weights.PerLayerProjNorm.DataPointer;
 
-        fixed (float* pleAllPtr = _pleAll)
-        fixed (float* pleTokPtr = _pleTok)
+        var pleAllPtr = _pleAll.Pointer;
+        var pleTokPtr = _pleTok.Pointer;
+
+        // Model projection: per_layer_model_proj * scaledEmbPtr -> [nTok, nLayers * pleDim]
+        CpuTensorOps.MatMul(_weights.PerLayerModelProj, scaledEmbPtr, pleAllPtr, nTok, threads, null, default, [_x.Array]);
+
+        for (var t = 0; t < nTok; t++)
         {
-            // Model projection: per_layer_model_proj * scaledEmbPtr -> [nTok, nLayers * pleDim]
-            CpuTensorOps.MatMul(_weights.PerLayerModelProj, scaledEmbPtr, pleAllPtr, nTok, threads);
+            GgmlQuant.DequantizeRow(_weights.PerLayerTokenEmbd.Type, _weights.PerLayerTokenEmbd.GetRowPointer(tokens[t]), pleTokPtr, totalPlePerTok);
+            CpuTensorOps.ScaleInPlace(pleTokPtr, totalPlePerTok, tokScale);
 
-            for (var t = 0; t < nTok; t++)
+            var projT = pleAllPtr + (long)t * totalPlePerTok;
+            for (var il = 0; il < nLayers; il++)
             {
-                GgmlQuant.DequantizeRow(_weights.PerLayerTokenEmbd.Type, _weights.PerLayerTokenEmbd.GetRowPointer(tokens[t]), pleTokPtr, totalPlePerTok);
-                CpuTensorOps.ScaleInPlace(pleTokPtr, totalPlePerTok, tokScale);
-
-                var projT = pleAllPtr + (long)t * totalPlePerTok;
-                for (var il = 0; il < nLayers; il++)
-                {
-                    var pSlice = projT + il * pleDim;
-                    var tSlice = pleTokPtr + il * pleDim;
-                    CpuTensorOps.RmsNorm(pSlice, projNormW, pSlice, pleDim, projEps);
-                    CpuTensorOps.ScaleInPlace(pSlice, pleDim, invSqrt2);
-                    CpuTensorOps.AddInPlace(pSlice, tSlice, pleDim);
-                }
+                var pSlice = projT + il * pleDim;
+                var tSlice = pleTokPtr + il * pleDim;
+                CpuTensorOps.RmsNorm(pSlice, projNormW, pSlice, pleDim, projEps);
+                CpuTensorOps.ScaleInPlace(pSlice, pleDim, invSqrt2);
+                CpuTensorOps.AddInPlace(pSlice, tSlice, pleDim);
             }
         }
     }
@@ -1152,26 +1148,25 @@ public sealed unsafe class LlmEngine : IDisposable
         var totalPlePerTok = _hp.BlockCount * pleDim;
         var postNormW = (float*)layer.PlePostNorm.DataPointer;
 
-        fixed (float* pleAllPtr = _pleAll)
-        fixed (float* pleGatePtr = _pleGate)
-        fixed (float* pleProjOutPtr = _pleProjOut)
+        var pleAllPtr = _pleAll.Pointer;
+        var pleGatePtr = _pleGate.Pointer;
+        var pleProjOutPtr = _pleProjOut.Pointer;
+
+        CpuTensorOps.MatMul(layer.PleInpGate, xPtr, pleGatePtr, nTok, threads, null, default, [_x.Array]);
+        CpuTensorOps.GeluInPlace(pleGatePtr, nTok * pleDim);
+
+        for (var t = 0; t < nTok; t++)
         {
-            CpuTensorOps.MatMul(layer.PleInpGate, xPtr, pleGatePtr, nTok, threads);
-            CpuTensorOps.GeluInPlace(pleGatePtr, nTok * pleDim);
-
-            for (var t = 0; t < nTok; t++)
-            {
-                var gSlice = pleGatePtr + (long)t * pleDim;
-                var pleSlice = pleAllPtr + (long)t * totalPlePerTok + il * pleDim;
-                CpuTensorOps.MulInPlace(gSlice, pleSlice, pleDim);
-            }
-
-            CpuTensorOps.MatMul(layer.PleProj, pleGatePtr, pleProjOutPtr, nTok, threads);
-            for (var t = 0; t < nTok; t++)
-                CpuTensorOps.RmsNorm(pleProjOutPtr + (long)t * embd, postNormW, pleProjOutPtr + (long)t * embd, embd, _hp.RmsNormEps);
-
-            CpuTensorOps.AddInPlace(xPtr, pleProjOutPtr, nTok * embd);
+            var gSlice = pleGatePtr + (long)t * pleDim;
+            var pleSlice = pleAllPtr + (long)t * totalPlePerTok + il * pleDim;
+            CpuTensorOps.MulInPlace(gSlice, pleSlice, pleDim);
         }
+
+        CpuTensorOps.MatMul(layer.PleProj, pleGatePtr, pleProjOutPtr, nTok, threads, null, default, [_pleGate.Array]);
+        for (var t = 0; t < nTok; t++)
+            CpuTensorOps.RmsNorm(pleProjOutPtr + (long)t * embd, postNormW, pleProjOutPtr + (long)t * embd, embd, _hp.RmsNormEps);
+
+        CpuTensorOps.AddInPlace(xPtr, pleProjOutPtr, nTok * embd);
     }
 
     private void EnsureScratch(int nTok)
@@ -1185,16 +1180,13 @@ public sealed unsafe class LlmEngine : IDisposable
         var maxFf = 0;
         for (var i = 0; i < _hp.BlockCount; i++) maxFf = Math.Max(maxFf, _hp.FeedForwardLength(i));
 
-        EnsureSize(ref _x, nTok * embd);
-        EnsureSize(ref _norm, nTok * embd);
-        EnsureSize(ref _q, nTok * maxQDim);
-        EnsureSize(ref _k, nTok * maxKvDim);
-        EnsureSize(ref _v, nTok * maxKvDim);
-        EnsureSize(ref _gate, nTok * maxQDim);
-        EnsureSize(ref _proj, nTok * embd);
-        EnsureSize(ref _ffnGate, nTok * maxFf);
-        EnsureSize(ref _ffnUp, nTok * maxFf);
-        EnsureSize(ref _ffnAct, nTok * maxFf);
+        WorkBuffer.Ensure(ref _x, nTok * embd);
+        WorkBuffer.Ensure(ref _norm, nTok * embd);
+        WorkBuffer.Ensure(ref _q, nTok * maxQDim);
+        WorkBuffer.Ensure(ref _k, nTok * maxKvDim);
+        WorkBuffer.Ensure(ref _v, nTok * maxKvDim);
+        WorkBuffer.Ensure(ref _proj, nTok * embd);
+        WorkBuffer.Ensure(ref _ffnAct, nTok * maxFf);
 
         var attnDim = maxQDim;
         if (_hp.Architecture == LlmArchitectureKind.Qwen35)
@@ -1203,36 +1195,65 @@ public sealed unsafe class LlmEngine : IDisposable
             var valDim = _hp.SsmStateSize * _hp.SsmTimeStepRank;
             var convDim = keyDim * 2 + valDim;
             attnDim = Math.Max(attnDim, valDim);
-            EnsureSize(ref _ssmQkv, nTok * Math.Max(convDim, 2 * maxQDim));
+            WorkBuffer.Ensure(ref _ssmQkv, nTok * Math.Max(convDim, 2 * maxQDim));
+            WorkBuffer.Ensure(ref _gate, nTok * maxQDim);
             if (!CpuTensorOps.FusesDeltaNetConv(_hp.SsmGroupCount, _hp.SsmTimeStepRank, _hp.SsmStateSize, _hp.SsmConvKernel))
-                EnsureSize(ref _ssmConvOut, nTok * convDim);
-            EnsureSize(ref _ssmZ, nTok * valDim);
-            EnsureSize(ref _ssmAlpha, nTok * _hp.SsmTimeStepRank);
-            EnsureSize(ref _ssmBeta, nTok * _hp.SsmTimeStepRank);
+                WorkBuffer.Ensure(ref _ssmConvOut, nTok * convDim);
+            WorkBuffer.Ensure(ref _ssmZ, nTok * valDim);
+            WorkBuffer.Ensure(ref _ssmAlpha, nTok * _hp.SsmTimeStepRank);
+            WorkBuffer.Ensure(ref _ssmBeta, nTok * _hp.SsmTimeStepRank);
         }
-        EnsureSize(ref _attnOut, nTok * attnDim);
+        WorkBuffer.Ensure(ref _attnOut, nTok * attnDim);
 
         if (_hp.Architecture == LlmArchitectureKind.Lfm2)
         {
-            EnsureSize(ref _bcx, nTok * 3 * embd);
-            EnsureSize(ref _bx, embd);
-            EnsureSize(ref _convOut, nTok * embd);
+            WorkBuffer.Ensure(ref _bcx, nTok * 3 * embd);
+            WorkBuffer.Ensure(ref _bx, embd);
+            WorkBuffer.Ensure(ref _convOut, nTok * embd);
         }
 
         if (_hp.Architecture == LlmArchitectureKind.Gemma4 && _hp.EmbeddingLengthPerLayer > 0)
         {
             var pleTotal = _hp.BlockCount * _hp.EmbeddingLengthPerLayer;
-            EnsureSize(ref _pleAll, nTok * pleTotal);
-            EnsureSize(ref _pleTok, pleTotal);
-            EnsureSize(ref _pleGate, nTok * _hp.EmbeddingLengthPerLayer);
-            EnsureSize(ref _pleProjOut, nTok * embd);
+            WorkBuffer.Ensure(ref _pleAll, nTok * pleTotal);
+            WorkBuffer.Ensure(ref _pleTok, pleTotal);
+            WorkBuffer.Ensure(ref _pleGate, nTok * _hp.EmbeddingLengthPerLayer);
+            WorkBuffer.Ensure(ref _pleProjOut, nTok * embd);
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void EnsureSize(ref float[] arr, int required)
     {
         if (arr.Length < required) arr = new float[required];
+    }
+
+    /// <summary>
+    /// Work memory of the passes, at the start of a cache line: the workers write parts of 64 bytes, and must not share a line. The array is in the pinned heap, thus the
+    /// address is valid while the array is reachable.
+    /// </summary>
+    private readonly struct WorkBuffer
+    {
+        private const int Alignment = 64;
+        private readonly float[] _array;
+        private readonly int _length;
+
+        private WorkBuffer(int length)
+        {
+            _length = length;
+            _array = GC.AllocateArray<float>(checked(length + Alignment / sizeof(float)), pinned: true);
+            Pointer = (float*)(((nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_array)) + Alignment - 1) & -Alignment);
+        }
+
+        /// <summary>The start of the memory. Null if the model does not need this buffer.</summary>
+        public readonly float* Pointer;
+
+        /// <summary>The array for the inputs of a dispatch: a late worker can still read it when the engine is no longer reachable.</summary>
+        public float[] Array => _array ?? [];
+
+        public static void Ensure(ref WorkBuffer buffer, int length)
+        {
+            if (buffer._length < length) buffer = new WorkBuffer(length);
+        }
     }
 
     public void Dispose()

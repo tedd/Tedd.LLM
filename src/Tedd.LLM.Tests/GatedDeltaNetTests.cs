@@ -79,7 +79,8 @@ public sealed unsafe class GatedDeltaNetTests
         var conv = CpuTensorOps.FusesDeltaNetConv(l.NK, l.NV, l.D, l.Kernel) ? null : new float[nTok * l.Channels];
         var output = new float[nTok * l.NV * l.D];
         fixed (float* qkv = x.Qkv, z = x.Z, alpha = x.Alpha, beta = x.Beta, cw = l.ConvWeight, a = l.SsmA, dt = l.DtBias, nw = l.NormW, cs = l.ConvState, ss = l.SsmState, c = conv, o = output)
-            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(qkv, cs, cw, c, l.Kernel, z, alpha, beta, a, dt, nw, ss, o, l.NK, l.NV, l.D, nTok, Eps, threads, savePoints, savedTokens.Length);
+            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(qkv, cs, cw, c, l.Kernel, z, alpha, beta, a, dt, nw, ss, o, l.NK, l.NV, l.D, nTok, Eps, threads, savePoints, savedTokens.Length,
+                [x.Qkv, x.Z, x.Alpha, x.Beta, conv ?? [], l.ConvWeight, l.SsmA, l.DtBias, l.NormW, l.ConvState, l.SsmState]);
         foreach (var pin in pins) pin.Free();
         return output;
     }

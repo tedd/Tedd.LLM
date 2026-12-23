@@ -1,7 +1,7 @@
 // Purpose: prefill attention on AVX2+FMA CPUs as two register-blocked float GEMMs: scores = K * Q^T, output = softmax(scores)^T * V.
 // Responsibilities: normalize and rotate K, store K and V in the KV cache, pack them per KV head, normalize, rotate and interleave the queries of 16 tokens, and run a 6x16 FMA kernel with causal and sliding-window masks.
 // Design intent: K and V are read once per 16 tokens instead of once per token (MEM-11), every lane belongs to one token so the softmax is vertical (SIMD-09), and a worker stays on one KV head while that head has work.
-// Only K and V are shared between workers. The queries, scores and sums of a tile stay in the private memory of the worker that computes it.
+// Only K and V are shared between workers. The queries, scores and sums of a tile stay in the private memory of the worker that computes it, so the caller can compute the tile of a late worker again.
 // The result differs from CpuTensorOps.GqaAttentionBatch only by rounding. That operator stays the path for small batches and other shapes.
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -64,10 +64,8 @@ internal static unsafe class PrefillAttention
     // Positions per value block: 8 KB of weights and 8 KB of one value column stay in L1 for the 16 tokens of a tile.
     private const int BlockPositions = 128;
 
-    // Positions that one claim stores and packs.
+    // Positions of one unit of the preparation
     private const int PackPositions = 16;
-
-    private const int CounterInts = 16; // one cache line per claim counter
 
     internal static bool Supports(int heads, int kvHeads, int headDim) =>
         Avx2.IsSupported && Fma.IsSupported && headDim % 16 == 0 && heads % kvHeads == 0;
@@ -82,15 +80,13 @@ internal static unsafe class PrefillAttention
         // KP[kv head][position][HeadDim], VP[kv head][column of 16 floats][position][16].
         public float* KP, VP;
         public long ColumnStride;
-        // Claim counters: one per KV head for each phase.
-        public int* NextBlock, NextTile;
-        private fixed long _pad0[8];
-        public int PackedBlocks;
-        private fixed long _pad1[8];
     }
 
-    /// <summary>Run the attention in one dispatch. The caller checks <see cref="Supports"/> and <see cref="MinTokens"/>.</summary>
-    internal static void Run(in PrefillAttentionArgs args, int threads)
+    /// <summary>
+    /// Run the attention in one dispatch. The caller checks <see cref="Supports"/> and <see cref="MinTokens"/>. <paramref name="inputs"/>: the managed arrays of Q, K, V, the
+    /// KV cache and the RoPE tables. Without them, the caller waits for each late worker.
+    /// </summary>
+    internal static void Run(in PrefillAttentionArgs args, int threads, params ReadOnlySpan<Array> inputs)
     {
         Job job = default;
         job.A = args;
@@ -103,23 +99,44 @@ internal static unsafe class PrefillAttention
         // An odd number of lines per column puts the columns of one position in different L1 sets.
         job.ColumnStride = (job.Positions | 1) * 16L;
 
-        var countersBytes = 2L * args.KvHeads * CounterInts * sizeof(int);
         var kFloats = (long)args.KvHeads * job.Positions * args.HeadDim;
         var vFloats = args.KvHeads * (args.HeadDim / 16) * job.ColumnStride;
-        var bytes = countersBytes + (kFloats + vFloats) * sizeof(float);
+        var bytes = (kFloats + vFloats) * sizeof(float);
+        var units = args.KvHeads * job.HeadsPerKv * job.Tiles;
+        var blocks = args.KvHeads * job.Blocks;
+        // The sums of a tile and their scales, the interleaved queries, and the scores
+        var resultBytes = (2L * Lanes * args.HeadDim + Lanes + (long)job.Positions * Lanes) * sizeof(float);
+        resultBytes = Math.Max(resultBytes, PackPositions * args.HeadDim * (2L * sizeof(float) + 2L * sizeof(ushort)));
 
         var pool = CpuWorkerPool.Shared;
         var acquired = pool.TryAcquire();
         try
         {
             var buf = acquired ? pool.GetAlignedScratchA((nuint)bytes) : PackedGemm.ThreadScratch.Get(1, bytes);
-            NativeMemory.Clear(buf, (nuint)countersBytes);
-            job.NextBlock = (int*)buf;
-            job.NextTile = job.NextBlock + args.KvHeads * CounterInts;
-            job.KP = (float*)(buf + countersBytes);
+            job.KP = (float*)buf;
             job.VP = job.KP + kFloats;
-            if (acquired) pool.RunOwned(Math.Min(Math.Max(1, threads), args.KvHeads * Math.Max(job.Blocks, job.HeadsPerKv * job.Tiles)), &Worker, &job, workSharing: true);
-            else Worker(0, 1, &job);
+            if (acquired)
+            {
+                // Also a slow core computes 5 products per nanosecond. K and V of a head stay in the L2 caches of the workers that start there.
+                var slowest = 2L * Lanes * args.HeadDim * job.Positions / 5_000;
+                pool.RunUnitsOwned(threads, units, &AttendTile, &CommitTile, ref job, canRepeat: !inputs.IsEmpty, inputs, resultBytes: resultBytes,
+                    maxLateMicroseconds: (int)Math.Clamp(slowest, 100, 10_000), prepare: &PackBlock, commitPrepared: &CommitBlock, prepareUnits: blocks, canRepeatPrepare: !inputs.IsEmpty,
+                    ranges: args.KvHeads <= CpuWorkerPool.MaxUnitRanges ? args.KvHeads : 1);
+            }
+            else
+            {
+                var memory = PackedGemm.ThreadScratch.Get(0, resultBytes);
+                for (var u = 0; u < blocks; u++)
+                {
+                    PackBlock(&job, u, memory);
+                    CommitBlock(&job, u, memory);
+                }
+                for (var u = 0; u < units; u++)
+                {
+                    AttendTile(&job, u, memory);
+                    CommitTile(&job, u, memory);
+                }
+            }
         }
         finally
         {
@@ -130,86 +147,94 @@ internal static unsafe class PrefillAttention
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int FirstPosition(in PrefillAttentionArgs a, int pos) => a.Window > 0 ? Math.Max(0, pos - a.Window + 1) : 0;
 
+    // =========================================================================
+    // Preparation: store and pack K and V
+    // =========================================================================
+
     /// <summary>
-    /// Claim the next unit of KV head <paramref name="g"/>, or of the heads after it when it has none left. K and V of a head are in the L2 caches of the workers that start there.
+    /// The K and V rows of 16 positions of one KV head, in the private memory of a worker. The rows of new tokens are computed with the operators of the per-token
+    /// path, so the cache content is identical. For an F16 cache, KHalf and VHalf are the rows of the new tokens for the cache, and K and V are their decoded values.
     /// </summary>
-    private static bool TryClaim(int* counters, int units, int kvHeads, ref int g, ref int emptyHeads, out int unit)
+    private struct PackedRows(ref Job j, int unit, byte* memory)
     {
-        for (; emptyHeads < kvHeads; emptyHeads++, g = g + 1 == kvHeads ? 0 : g + 1)
-        {
-            ref var next = ref counters[g * CounterInts];
-            if (Volatile.Read(ref next) >= units) continue;
-            unit = Interlocked.Increment(ref next) - 1;
-            if (unit < units) return true;
-        }
-        unit = 0;
-        return false;
+        private readonly int _headDim = j.A.HeadDim;
+        public readonly int KvHead = unit / j.Blocks;
+        public readonly int Start = unit % j.Blocks * PackPositions, End = Math.Min(j.Positions, (unit % j.Blocks + 1) * PackPositions);
+        public readonly float* K(int p) => (float*)memory + (p - Start) * _headDim;
+        public readonly float* V(int p) => K(p) + PackPositions * _headDim;
+        public readonly byte* KHalf(int p) => (byte*)((ushort*)((float*)memory + 2 * PackPositions * _headDim) + (p - Start) * _headDim);
+        public readonly byte* VHalf(int p) => KHalf(p) + PackPositions * _headDim * sizeof(ushort);
     }
 
-    private static void Worker(int tid, int nThreads, void* state)
+    /// <summary>Compute or load 16 positions of K and V of one KV head. No tile starts before all blocks are complete.</summary>
+    private static void PackBlock(void* task, int unit, byte* memory)
     {
-        ref var j = ref *(Job*)state;
-        var kvHeads = j.A.KvHeads;
-        // Rows and interleaved queries of one tile, then its scores. Allocated before the first claim, so that a failure cannot leave a claimed unit incomplete.
-        var tileFloats = (long)Lanes * j.A.HeadDim;
-        var rows = (float*)PackedGemm.ThreadScratch.Get(0, (2 * tileFloats + (long)j.Positions * Lanes) * sizeof(float));
-        var queries = rows + tileFloats;
-        var scores = queries + tileFloats;
-        var home = (int)((long)tid * kvHeads / nThreads);
-
-        // Phase 1: store and pack K and V. No worker reads the panels before all blocks are complete.
-        int g = home, empty = 0, packed = 0;
-        for (; TryClaim(j.NextBlock, j.Blocks, kvHeads, ref g, ref empty, out var block); packed++)
-            PackBlock(ref j, g, block, rows);
-        if (nThreads > 1)
+        ref var j = ref *(Job*)task;
+        ref var a = ref j.A;
+        var headDim = a.HeadDim;
+        var rows = new PackedRows(ref j, unit, memory);
+        for (var p = rows.Start; p < rows.End; p++)
         {
-            if (packed > 0) Interlocked.Add(ref j.PackedBlocks, packed);
-            var spins = 0;
-            while (Volatile.Read(ref j.PackedBlocks) != kvHeads * j.Blocks)
+            var pos = j.LowPos + p;
+            float* k = rows.K(p), v = rows.V(p);
+            byte* kHalf = a.KCache, vHalf = a.VCache;
+            var offset = a.Layout.Offset(pos, rows.KvHead);
+            if (pos >= a.StartPos && a.K != null)
             {
-                if (spins++ < 2_000) X86Base.Pause(); else Thread.Yield();
+                var source = ((long)(pos - a.StartPos) * a.KvHeads + rows.KvHead) * headDim;
+                NormalizeAndRotate(ref a, a.K + source, a.KNormW, k, pos);
+                if (a.NormalizeV) CpuTensorOps.RmsNorm(a.V + source, null, v, headDim, a.Eps);
+                else Copy(a.V + source, v, headDim);
+                if (a.KvType != KvCacheType.F16) continue;
+                CpuTensorOps.StoreKvRow(k, kHalf = rows.KHalf(p), a.KvType, 0, headDim);
+                CpuTensorOps.StoreKvRow(v, vHalf = rows.VHalf(p), a.KvType, 0, headDim);
+                offset = 0;
+            }
+            if (a.KvType == KvCacheType.F16)
+            {
+                GgmlQuant.DecodeFp16Row((ushort*)kHalf + offset, k, headDim);
+                GgmlQuant.DecodeFp16Row((ushort*)vHalf + offset, v, headDim);
+            }
+            else
+            {
+                Copy((float*)a.KCache + offset, k, headDim);
+                Copy((float*)a.VCache + offset, v, headDim);
             }
         }
-
-        // Phase 2: (query head, tile) units. The last tile attends to the most positions and goes first.
-        g = home;
-        empty = 0;
-        while (TryClaim(j.NextTile, j.HeadsPerKv * j.Tiles, kvHeads, ref g, ref empty, out var unit))
-            AttendTile(ref j, g, g * j.HeadsPerKv + unit % j.HeadsPerKv, j.Tiles - 1 - unit / j.HeadsPerKv, rows, queries, scores);
     }
 
-    // =========================================================================
-    // Phase 1: store and pack K and V
-    // =========================================================================
-
-    private static void PackBlock(ref Job j, int g, int block, float* row)
+    /// <summary>Write a block to the panels, and its new rows to the KV cache.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void CommitBlock(void* task, int unit, byte* memory)
     {
-        var end = Math.Min(j.Positions, (block + 1) * PackPositions);
-        for (var p = block * PackPositions; p < end; p++)
-        {
-            var t = j.LowPos + p - j.A.StartPos;
-            if (t >= 0 && j.A.K != null) StorePosition(ref j.A, g, t, row);
-            PackPosition(ref j, g, p, row);
-        }
-    }
-
-    /// <summary>QK-norm, RoPE and KV cache store of one token for KV head <paramref name="g"/>, with the operators of the per-token path. The cache content is therefore identical.</summary>
-    private static void StorePosition(ref PrefillAttentionArgs a, int g, int t, float* row)
-    {
+        ref var j = ref *(Job*)task;
+        ref var a = ref j.A;
         var headDim = a.HeadDim;
-        var pos = a.StartPos + t;
-        var source = ((long)t * a.KvHeads + g) * headDim;
-        var target = a.Layout.Offset(pos, g);
-        NormalizeAndRotate(ref a, a.K + source, a.KNormW, row, pos);
-        CpuTensorOps.StoreKvRow(row, a.KCache, a.KvType, target, headDim);
-        var v = a.V + source;
-        if (a.NormalizeV)
+        var rows = new PackedRows(ref j, unit, memory);
+        var isHalf = a.KvType == KvCacheType.F16;
+        var elementBytes = isHalf ? sizeof(ushort) : sizeof(float);
+        for (var p = rows.Start; p < rows.End; p++)
         {
-            CpuTensorOps.RmsNorm(v, null, row, headDim, a.Eps);
-            v = row;
+            var pos = j.LowPos + p;
+            float* k = rows.K(p), v = rows.V(p);
+            if (pos >= a.StartPos && a.K != null)
+            {
+                var offset = a.Layout.Offset(pos, rows.KvHead) * elementBytes;
+                long bytes = headDim * elementBytes;
+                Buffer.MemoryCopy(isHalf ? rows.KHalf(p) : k, a.KCache + offset, bytes, bytes);
+                Buffer.MemoryCopy(isHalf ? rows.VHalf(p) : v, a.VCache + offset, bytes, bytes);
+            }
+            Copy(k, j.KP + ((long)rows.KvHead * j.Positions + p) * headDim, headDim);
+            var column = j.VP + rows.KvHead * (headDim / 16) * j.ColumnStride + p * 16L;
+            for (var d = 0; d < headDim; d += 16, column += j.ColumnStride)
+            {
+                Avx.Store(column, Avx.LoadVector256(v + d));
+                Avx.Store(column + 8, Avx.LoadVector256(v + d + 8));
+            }
         }
-        CpuTensorOps.StoreKvRow(v, a.VCache, a.KvType, target, headDim);
     }
+
+    private static void Copy(float* source, float* target, int count) => new ReadOnlySpan<float>(source, count).CopyTo(new Span<float>(target, count));
 
     /// <summary>row = RoPE(RmsNorm(src)) at position <paramref name="pos"/>.</summary>
     private static void NormalizeAndRotate(ref PrefillAttentionArgs a, float* src, float* normW, float* row, int pos)
@@ -217,46 +242,33 @@ internal static unsafe class PrefillAttention
         var half = a.RotDim / 2;
         var table = (long)pos * half;
         if (normW != null) CpuTensorOps.RmsNorm(src, normW, row, a.HeadDim, a.Eps);
-        else new ReadOnlySpan<float>(src, a.HeadDim).CopyTo(new Span<float>(row, a.HeadDim));
+        else Copy(src, row, a.HeadDim);
         CpuTensorOps.ApplyRoPEWithTables(row, 1, a.HeadDim, half, a.RopeMode, a.Cos + table, a.Sin + table);
     }
 
-    /// <summary>Copy the K and V rows of one position from the KV cache into the panels. An F16 row is decoded into <paramref name="row"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void PackPosition(ref Job j, int g, int p, float* row)
+    // =========================================================================
+    // Units: one query head for 16 tokens
+    // =========================================================================
+
+    /// <summary>The KV head, the query head and the tile of a unit. The last tile attends to the most positions and goes first.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static (int KvHead, int Head, int Tile) Locate(ref Job j, int unit)
     {
-        ref var a = ref j.A;
-        var headDim = a.HeadDim;
-        var offset = a.Layout.Offset(j.LowPos + p, g);
-        var k = j.KP + ((long)g * j.Positions + p) * headDim;
-        float* v;
-        if (a.KvType == KvCacheType.F16)
-        {
-            GgmlQuant.DecodeFp16Row((ushort*)a.KCache + offset, k, headDim);
-            GgmlQuant.DecodeFp16Row((ushort*)a.VCache + offset, row, headDim);
-            v = row;
-        }
-        else
-        {
-            new ReadOnlySpan<float>((float*)a.KCache + offset, headDim).CopyTo(new Span<float>(k, headDim));
-            v = (float*)a.VCache + offset;
-        }
-        var column = j.VP + g * (headDim / 16) * j.ColumnStride + p * 16L;
-        for (var d = 0; d < headDim; d += 16, column += j.ColumnStride)
-        {
-            Avx.Store(column, Avx.LoadVector256(v + d));
-            Avx.Store(column + 8, Avx.LoadVector256(v + d + 8));
-        }
+        var (g, u) = Math.DivRem(unit, j.HeadsPerKv * j.Tiles);
+        var (tile, h) = Math.DivRem(u, j.HeadsPerKv);
+        return (g, g * j.HeadsPerKv + h, j.Tiles - 1 - tile);
     }
 
-    // =========================================================================
-    // Phase 2: one query head for 16 tokens
-    // =========================================================================
-
-    private static void AttendTile(ref Job j, int g, int h, int tile, float* rows, float* queries, float* scores)
+    private static void AttendTile(void* task, int unit, byte* memory)
     {
+        ref var j = ref *(Job*)task;
+        var (g, h, tile) = Locate(ref j, unit);
         ref var a = ref j.A;
         var headDim = a.HeadDim;
+        var rows = (float*)memory;
+        var invSum = rows + Lanes * headDim;
+        var queries = invSum + Lanes;
+        var scores = queries + Lanes * headDim;
         var queryStride = a.GatedQ ? 2 * headDim : headDim;
         var t0 = tile * Lanes;
         var n = Math.Min(Lanes, a.Tokens - t0);
@@ -275,7 +287,6 @@ internal static unsafe class PrefillAttention
         for (var p = 0; p < len; p += KernelRows)
             MultiplyRows(Math.Min(KernelRows, len - p), k + (long)p * headDim, headDim, 1, queries, headDim, scores + (long)p * Lanes, Lanes, add: false);
 
-        float* invSum = stackalloc float[Lanes];
         for (var lane = 0; lane < n; lane += 8)
             Softmax8(scores + lane, len, first - tilePos - lane, n - lane, a.Window, invSum + lane);
 
@@ -289,11 +300,20 @@ internal static unsafe class PrefillAttention
                 for (var t = 0; t < n; t += KernelRows)
                     MultiplyRows(Math.Min(KernelRows, n - t), scores + (long)p * Lanes + t, 1, Lanes, v + c * j.ColumnStride + p * 16L, depth, rows + t * headDim + c * 16, headDim, add: true);
         }
+    }
 
-        for (var t = 0; t < n; t++)
+    private static void CommitTile(void* task, int unit, byte* memory)
+    {
+        ref var j = ref *(Job*)task;
+        var (_, h, tile) = Locate(ref j, unit);
+        ref var a = ref j.A;
+        var headDim = a.HeadDim;
+        var rows = (float*)memory;
+        var invSum = rows + Lanes * headDim;
+        for (var t = 0; t < Math.Min(Lanes, a.Tokens - tile * Lanes); t++)
         {
-            var row = (long)(t0 + t) * a.Heads + h;
-            WriteOutput(rows + t * headDim, invSum[t], a.GatedQ ? a.Q + row * queryStride + headDim : null, a.Out + row * headDim, headDim);
+            var row = (long)(tile * Lanes + t) * a.Heads + h;
+            WriteOutput(rows + t * headDim, invSum[t], a.GatedQ ? a.Q + (2 * row + 1) * headDim : null, a.Out + row * headDim, headDim);
         }
     }
 

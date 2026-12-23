@@ -464,7 +464,7 @@ public sealed unsafe class SmallBatchDecodeTests
         }
     }
 
-    private static void AssertSameState(LlmSequenceState expected, LlmSequenceState actual, string label)
+    internal static void AssertSameState(LlmSequenceState expected, LlmSequenceState actual, string label)
     {
         Assert.Equal(expected.TokenCount, actual.TokenCount);
         for (var il = 0; il < expected.KvLayers.Length; il++)

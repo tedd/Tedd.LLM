@@ -373,7 +373,6 @@ internal sealed unsafe partial class CpuWorkerPool
                 catch (Exception ex)
                 {
                     Interlocked.CompareExchange(ref _workerException, ex, null);
-                    Volatile.Write(ref myDoneSlot[UnitSlot], 0);
                 }
                 // Private cache-line release store — zero atomic contention!
                 Volatile.Write(ref *myDoneSlot, seenGen);
