@@ -1,5 +1,5 @@
-// Purpose: prove that a request cannot lose its model or get the model of another request, also when other requests or the shutdown release the model at the same time.
-// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, and files with equal names.
+// Purpose: prove that a request cannot lose its model, get the model of another request, or stop the process, also when other requests or the shutdown release the model at the same time.
+// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, and token ids from clients.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net.Http;
@@ -159,6 +159,7 @@ public sealed class ModelLifetimeTests
             ("/api/generate", "\"prompt\":\"\"", 200),
             ("/api/generate", "\"prompt\":\"abc\"", 200),
             ("/api/generate", "\"prompt\":\"abc\",\"stream\":false", 200),
+            ("/api/generate", "\"prompt\":\"abc\",\"context\":[-1]", 400),
             ("/api/chat", "\"messages\":[]", 200),
             ("/api/chat", Messages, 200),
             ("/api/chat", Messages + ",\"stream\":false", 200),
@@ -395,5 +396,41 @@ public sealed class ModelLifetimeTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generation.WaitAsync(Limit));
         await pass.WaitAsync(Limit);
         Assert.All(model.Slots.All, s => Assert.Null(s.Sequence));
+    });
+
+    // ---- Token ids from clients ----
+
+    [Theory]
+    [InlineData("")] // The default of /api/generate is a stream.
+    [InlineData(",\"stream\":true")]
+    [InlineData(",\"stream\":false")]
+    public Task AnInvalidTokenIdInTheContextIsAnError(string stream) => WithServerAsync(async (_, post) =>
+    {
+        // The last id stops the process if it gets to the engine. The others are harmless, thus they must be the first.
+        foreach (var id in new[] { "-1", "32", "3000000000", "1.5", "\"a\"", "null", "2000000000" })
+        {
+            var (status, body) = await post("/api/generate", $"\"prompt\":\"a\",\"context\":[4,{id}]{stream}");
+            Assert.True(status == 400 && body.Contains("invalid token id"), $"{id}: {status} {body}");
+        }
+        var valid = await post("/api/generate", $"\"prompt\":\"a\",\"context\":[0,31]{stream}");
+        Assert.True(valid.Status == 200 && valid.Body.Contains("\"done\":true"), valid.Body);
+    });
+
+    [Fact]
+    public Task AnInvalidTokenIdDoesNotGetToTheEngine() => LookupDecodingTests.WithModelsAsync(1, async models =>
+    {
+        foreach (var id in new[] { -1, 32, 2000000000 })
+            await Assert.ThrowsAsync<ArgumentException>(() => GenerationRunner.GenerateAsync(models[0], new GenerationRequest { Prompt = "a", PreTokenizedContext = [4, id] }, null, false, default));
+    });
+
+    [Fact]
+    public Task AnInvalidTokenIdCannotBeDetokenized() => WithServerAsync(async (_, post) =>
+    {
+        foreach (var id in new[] { "-1", "32", "2000000000", "3000000000", "1.5", "\"a\"" })
+        {
+            var (status, body) = await post("/detokenize", $"\"tokens\":[4,{id}]");
+            Assert.True(status == 400 && body.Contains("invalid token id"), $"{id}: {status} {body}");
+        }
+        Assert.Equal((200, "{\"content\":\"ab\"}"), await post("/detokenize", "\"tokens\":[4,5]"));
     });
 }

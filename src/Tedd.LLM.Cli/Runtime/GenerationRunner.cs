@@ -87,6 +87,7 @@ public static class GenerationRunner
         int[] promptTokens;
         if (request.PreTokenizedContext is { Length: > 0 })
         {
+            CheckTokenIds(request.PreTokenizedContext, model);
             var suffix = tokenizer.Tokenize(request.Prompt ?? string.Empty, addBos: false, parseSpecial: request.ParseSpecial);
             promptTokens = new int[request.PreTokenizedContext.Length + suffix.Length];
             Array.Copy(request.PreTokenizedContext, promptTokens, request.PreTokenizedContext.Length);
@@ -112,6 +113,14 @@ public static class GenerationRunner
             promptTokens = trimmed;
         }
         return promptTokens;
+    }
+
+    /// <summary>Token ids from a client can have any value, but the engine reads the embedding row of an id without a range check.</summary>
+    internal static void CheckTokenIds(int[] ids, LoadedModel model)
+    {
+        var vocabSize = model.Weights.Params.VocabSize;
+        foreach (var id in ids)
+            if ((uint)id >= (uint)vocabSize) throw new ArgumentException($"invalid token id {id}: the model has {vocabSize} tokens");
     }
 
     private static async Task<GenerationResult> GenerateInSlotAsync(

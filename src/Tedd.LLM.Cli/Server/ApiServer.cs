@@ -302,10 +302,6 @@ public sealed class ApiServer : IAsyncDisposable
             ? thinkEl.GetBoolean()
             : null;
 
-        int[] contextIds = null;
-        if (root.TryGetProperty("context", out var ctxEl) && ctxEl.ValueKind == JsonValueKind.Array)
-            contextIds = ctxEl.EnumerateArray().Select(e => e.GetInt32()).ToArray();
-
         // Explicit unload request: empty prompt + keep_alive == 0.
         if (string.IsNullOrEmpty(prompt) && keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
         {
@@ -323,6 +319,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var (_, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
         using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
+        var contextIds = root.TryGetProperty("context", out var ctxEl) && ctxEl.ValueKind == JsonValueKind.Array ? ParseTokenIds(ctxEl, loaded) : null;
 
         var effectiveSampling = ParseOllamaOptions(root, CreateDefaultSampling(loaded)).Sampling;
         ApplyOllamaFormat(root, effectiveSampling);
@@ -1108,9 +1105,9 @@ public sealed class ApiServer : IAsyncDisposable
         using var ms = new MemoryStream();
         if (root.TryGetProperty("tokens", out var toksEl) && toksEl.ValueKind == JsonValueKind.Array)
         {
-            foreach (var t in toksEl.EnumerateArray())
+            foreach (var t in ParseTokenIds(toksEl, loaded))
             {
-                var bytes = loaded.Weights.Tokenizer.GetTokenBytes(t.GetInt32(), includeSpecial: false);
+                var bytes = loaded.Weights.Tokenizer.GetTokenBytes(t, includeSpecial: false);
                 if (!bytes.IsEmpty) ms.Write(bytes);
             }
         }
@@ -1120,6 +1117,16 @@ public sealed class ApiServer : IAsyncDisposable
     // =========================================================================
     // JSON Parameter Helpers
     // =========================================================================
+
+    /// <summary>Token ids from a client. Call this before the response starts, so that an invalid id gives an error status also for a stream.</summary>
+    private static int[] ParseTokenIds(JsonElement array, LoadedModel model)
+    {
+        var ids = array.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var id)
+            ? id
+            : throw new ArgumentException($"invalid token id {e.GetRawText()}")).ToArray();
+        GenerationRunner.CheckTokenIds(ids, model);
+        return ids;
+    }
 
     private static (SamplingParams Sampling, int? NumCtx, int? NumGpu, int? NumThread, int? NumBatch) ParseOllamaOptions(JsonElement root, SamplingParams baseParams)
     {
