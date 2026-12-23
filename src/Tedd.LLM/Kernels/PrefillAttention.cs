@@ -14,8 +14,11 @@ namespace Tedd.LLM.Kernels;
 /// <summary>Inputs and geometry of the attention of one layer for a batch of prompt tokens.</summary>
 internal unsafe struct PrefillAttentionArgs
 {
-    /// <summary>Projected queries [token][head][HeadDim], before normalization and RoPE.</summary>
+    /// <summary>Projected queries [token][head][HeadDim], before normalization and RoPE. With <see cref="GatedQ"/>: [token][head][2][HeadDim], a query and an output gate per head.</summary>
     public float* Q;
+
+    /// <summary>Multiply the output of each head by the sigmoid of its gate (Qwen3.5).</summary>
+    public bool GatedQ;
 
     /// <summary>Attention output [token][head][HeadDim].</summary>
     public float* Out;
@@ -251,6 +254,7 @@ internal static unsafe class PrefillAttention
     {
         ref var a = ref j.A;
         var headDim = a.HeadDim;
+        var queryStride = a.GatedQ ? 2 * headDim : headDim;
         var t0 = tile * Lanes;
         var n = Math.Min(Lanes, a.Tokens - t0);
         var tilePos = a.StartPos + t0;
@@ -259,7 +263,7 @@ internal static unsafe class PrefillAttention
         var skip = first - j.LowPos;
 
         for (var t = 0; t < n; t++)
-            NormalizeAndRotate(ref a, a.Q + ((long)(t0 + t) * a.Heads + h) * headDim, a.QNormW, rows + t * headDim, tilePos + t);
+            NormalizeAndRotate(ref a, a.Q + ((long)(t0 + t) * a.Heads + h) * queryStride, a.QNormW, rows + t * headDim, tilePos + t);
         new Span<float>(rows + n * headDim, (Lanes - n) * headDim).Clear();
         InterleaveQueries(rows, headDim, a.Scale, queries);
 
@@ -284,7 +288,10 @@ internal static unsafe class PrefillAttention
         }
 
         for (var t = 0; t < n; t++)
-            WriteOutput(rows + t * headDim, invSum[t], a.Out + ((long)(t0 + t) * a.Heads + h) * headDim, headDim);
+        {
+            var row = (long)(t0 + t) * a.Heads + h;
+            WriteOutput(rows + t * headDim, invSum[t], a.GatedQ ? a.Q + row * queryStride + headDim : null, a.Out + row * headDim, headDim);
+        }
     }
 
     /// <summary>panel[d][t] = scale * rows[t][d]. With the scale in the queries, the kernel gives the final scores.</summary>
@@ -346,12 +353,14 @@ internal static unsafe class PrefillAttention
         return visible.AsSingle();
     }
 
+    /// <summary>dst = scale * src, multiplied by sigmoid(gate) if there is a gate.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void WriteOutput(float* src, float scale, float* dst, int n)
+    private static void WriteOutput(float* src, float scale, float* gate, float* dst, int n)
     {
         var s = Vector256.Create(scale);
         for (var i = 0; i < n; i += 8)
             Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), s));
+        if (gate != null) CpuTensorOps.SigmoidMulInPlace(dst, gate, n);
     }
 
     // =========================================================================

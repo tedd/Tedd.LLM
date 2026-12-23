@@ -557,13 +557,15 @@ public sealed unsafe class LlmEngine : IDisposable
         var scale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
         var swaWindow = isSwa ? _hp.SlidingWindow : 0;
 
-        bool packed;
+        // The last layer keeps the per-token path, because at most one token has an output there.
+        var packed = firstOut == 0 && nTok >= PrefillAttention.MinTokens && PrefillAttention.Supports(nHeads, nKvHeads, headDim);
 
         // 1 & 2. Q, K, V projections + cached-table RoPE (single barrier & single activation quant for all own-KV attention!).
         var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
         EnsureRopeTables(isSwa, startPos + nTok, out var cosArr, out var sinArr);
         fixed (float* cosPtr = cosArr)
         fixed (float* sinPtr = sinArr)
+        fixed (float* qgPtr = _ssmQkv)
         {
             if (hasOwnKv)
             {
@@ -573,20 +575,17 @@ public sealed unsafe class LlmEngine : IDisposable
 
                 if (isQwen35)
                 {
-                    fixed (float* qgPtr = _ssmQkv)
+                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue);
+                    var headBytes = headDim * 4L;
+                    for (var t = 0; t < nTok && !packed; t++)
                     {
-                        CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue);
-                        var headBytes = headDim * 4L;
-                        for (var t = 0; t < nTok; t++)
+                        var srcT = qgPtr + (long)t * (2 * qDim);
+                        var qT = qPtr + (long)t * qDim;
+                        var gT = gatePtr + (long)t * qDim;
+                        for (var h = 0; h < nHeads; h++)
                         {
-                            var srcT = qgPtr + (long)t * (2 * qDim);
-                            var qT = qPtr + (long)t * qDim;
-                            var gT = gatePtr + (long)t * qDim;
-                            for (var h = 0; h < nHeads; h++)
-                            {
-                                Buffer.MemoryCopy(srcT + (2 * h) * headDim, qT + h * headDim, headBytes, headBytes);
-                                Buffer.MemoryCopy(srcT + (2 * h + 1) * headDim, gT + h * headDim, headBytes, headBytes);
-                            }
+                            Buffer.MemoryCopy(srcT + (2 * h) * headDim, qT + h * headDim, headBytes, headBytes);
+                            Buffer.MemoryCopy(srcT + (2 * h + 1) * headDim, gT + h * headDim, headBytes, headBytes);
                         }
                     }
                 }
@@ -609,13 +608,11 @@ public sealed unsafe class LlmEngine : IDisposable
             fixed (byte* kCachePtr = &kvLayer.KData)
             fixed (byte* vCachePtr = &kvLayer.VData)
             {
-                // The last layer keeps the per-token path, because at most one token has an output there.
-                packed = firstOut == 0 && nTok >= PrefillAttention.MinTokens && PrefillAttention.Supports(nHeads, nKvHeads, headDim);
                 if (packed)
                 {
                     PrefillAttention.Run(new PrefillAttentionArgs
                     {
-                        Q = qPtr, K = hasOwnKv ? kPtr : null, V = vPtr, Out = attnOutPtr, KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type,
+                        Q = isQwen35 ? qgPtr : qPtr, GatedQ = isQwen35, K = hasOwnKv ? kPtr : null, V = vPtr, Out = attnOutPtr, KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type,
                         QNormW = qNormW, KNormW = kNormW, NormalizeV = isGemma4, Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode,
                         Tokens = nTok, StartPos = startPos, Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim,
                         Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
@@ -630,19 +627,18 @@ public sealed unsafe class LlmEngine : IDisposable
                         _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
                         cosPtr, sinPtr);
                 }
-            }
-
-            if (!packed && !hasOwnKv)
-            {
-                var half = rotDim / 2;
-                for (var t = 0; t < nTok; t++)
+                else
                 {
-                    var qT = qPtr + (long)t * qDim;
-                    if (qNormW != null)
-                        for (var h = 0; h < nHeads; h++)
-                            CpuTensorOps.RmsNorm(qT + h * headDim, qNormW, qT + h * headDim, headDim, _hp.RmsNormEps);
-                    var ropeOff = (long)(startPos + t) * half;
-                    CpuTensorOps.ApplyRoPEWithTables(qT, nHeads, headDim, half, _hp.RopeMode, cosPtr + ropeOff, sinPtr + ropeOff);
+                    var half = rotDim / 2;
+                    for (var t = 0; t < nTok; t++)
+                    {
+                        var qT = qPtr + (long)t * qDim;
+                        if (qNormW != null)
+                            for (var h = 0; h < nHeads; h++)
+                                CpuTensorOps.RmsNorm(qT + h * headDim, qNormW, qT + h * headDim, headDim, _hp.RmsNormEps);
+                        var ropeOff = (long)(startPos + t) * half;
+                        CpuTensorOps.ApplyRoPEWithTables(qT, nHeads, headDim, half, _hp.RopeMode, cosPtr + ropeOff, sinPtr + ropeOff);
+                    }
                 }
             }
         }
@@ -683,8 +679,8 @@ public sealed unsafe class LlmEngine : IDisposable
             }
         }
 
-        // Qwen3.5 full-attention output sigmoid gating (AVX2+FMA FastExp256!)
-        if (isQwen35)
+        // Qwen3.5 full-attention output sigmoid gating (AVX2+FMA FastExp256!). The packed attention applies the gate itself.
+        if (isQwen35 && !packed)
             CpuTensorOps.SigmoidMulInPlace(attnOutPtr, gatePtr, nTok * qDim);
 
         // 4. Output projection

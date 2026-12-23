@@ -1,5 +1,5 @@
 // Purpose: verify the packed prefill attention against a scalar reference and against the per-token operators.
-// Responsibilities: cover GQA shapes, tile tails, start positions, sliding windows, both KV cache types, QK-norm, both RoPE modes, and the path of a caller that does not own the worker pool.
+// Responsibilities: cover GQA shapes, tile tails, start positions, sliding windows, both KV cache types, the KV cache content, QK-norm, both RoPE modes, the output gate, and the path of a caller that does not own the worker pool.
 using System.Runtime.Intrinsics.X86;
 using Tedd.LLM.Kernels;
 using Tedd.LLM.Model;
@@ -79,7 +79,7 @@ public sealed unsafe class PrefillAttentionTests
         /// Packed attention. With <paramref name="fromCache"/>, the KV cache already holds the rows of the tokens (Gemma 4 layers without their own KV).
         /// Otherwise the call must store them, and the cache content must be identical to the content after the old store path.
         /// </summary>
-        public float[] Run(int threads, bool fromCache = false)
+        public float[] Run(int threads, bool fromCache = false, float[] gate = null)
         {
             var output = new float[Tokens * QDim + 1];
             Array.Fill(output, float.NaN);
@@ -92,12 +92,12 @@ public sealed unsafe class PrefillAttentionTests
             }
             var k = K.AsSpan(StartPos * KvDim).ToArray();
             var v = V.AsSpan(StartPos * KvDim).ToArray();
-            fixed (float* q = Q, kp = k, vp = v, o = output, nq = NormQ, nk = NormK, cos = Cos, sin = Sin)
+            fixed (float* q = gate == null ? Q : Interleave(Q, gate), kp = k, vp = v, o = output, nq = NormQ, nk = NormK, cos = Cos, sin = Sin)
             fixed (byte* kc = kCache, vc = vCache)
             {
                 PrefillAttention.Run(new PrefillAttentionArgs
                 {
-                    Q = q, K = fromCache ? null : kp, V = fromCache ? null : vp, Out = o, KCache = kc, VCache = vc, KvType = Type,
+                    Q = q, GatedQ = gate != null, K = fromCache ? null : kp, V = fromCache ? null : vp, Out = o, KCache = kc, VCache = vc, KvType = Type,
                     QNormW = nq, KNormW = nk, NormalizeV = NormalizeV, Cos = cos, Sin = sin, RopeMode = Mode,
                     Tokens = Tokens, StartPos = StartPos, Heads = Heads, KvHeads = KvHeads, HeadDim = HeadDim, RotDim = RotDim,
                     Window = Window, Eps = Eps, Scale = Scale
@@ -107,6 +107,18 @@ public sealed unsafe class PrefillAttentionTests
             Assert.True(KCache.AsSpan().SequenceEqual(kCache), "K cache");
             Assert.True(VCache.AsSpan().SequenceEqual(vCache), "V cache");
             return output[..^1];
+        }
+
+        /// <summary>[token][head][query | gate], the layout of the Qwen3.5 projection.</summary>
+        private float[] Interleave(float[] queries, float[] gate)
+        {
+            var qg = new float[2 * queries.Length];
+            for (var i = 0; i < queries.Length; i += HeadDim)
+            {
+                Array.Copy(queries, i, qg, 2 * i, HeadDim);
+                Array.Copy(gate, i, qg, 2 * i + HeadDim, HeadDim);
+            }
+            return qg;
         }
 
         /// <summary>The per-token operator over the same cache.</summary>
@@ -213,6 +225,19 @@ public sealed unsafe class PrefillAttentionTests
             var c = new Case(6, 2, 64, 37, 11, 0, type, mode, norm, normalizeV: norm, rotDim);
             AssertClose(c.Reference(), c.Run(threads: 3), $"{mode} norm={norm} rot={rotDim} {type}");
         }
+    }
+
+    [Theory]
+    [InlineData(KvCacheType.F32)]
+    [InlineData(KvCacheType.F16)]
+    public void AppliesTheOutputGateOfAnInterleavedQueryBuffer(KvCacheType type)
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        var c = new Case(8, 2, 256, 37, 11, 0, type, norm: true);
+        var gate = RandomFloats(new Random(5), c.Tokens * c.QDim, 8f);
+        var expected = c.Run(threads: 1);
+        fixed (float* o = expected, g = gate) CpuTensorOps.SigmoidMulInPlace(o, g, expected.Length);
+        Assert.True(expected.AsSpan().SequenceEqual(c.Run(threads: 4, gate: gate)));
     }
 
     [Fact]
