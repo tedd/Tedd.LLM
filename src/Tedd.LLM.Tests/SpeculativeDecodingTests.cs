@@ -202,7 +202,7 @@ public sealed class SpeculativeDecoderTests
             var first = new float[vocab];
             engine.ForwardTokens(expected, prompt, single);
             engine.ForwardTokens(actual, prompt, first);
-            var decoder = new SpeculativeDecoder(engine, actual, prompt, first);
+            var decoder = new SpeculativeDecoder(engine, actual, prompt, first) { FixedCost = 0.1f + 0.1f * (run % 3) };
             Assert.True(SameBits(single, decoder.Logits));
             for (var step = 0; step < steps; step++)
             {
@@ -234,7 +234,7 @@ public sealed class SpeculativeDecoderTests
         var logits = new float[engine.Weights.Params.VocabSize];
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(seq, prompt, logits);
-        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0.2f };
         for (var n = prompt.Length; n < Context; n++) decoder.Advance(5 + n % 4, Context - n);
         decoder.Finish();
         Assert.Equal(Context, seq.TokenCount);

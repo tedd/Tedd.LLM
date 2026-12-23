@@ -11,7 +11,8 @@ namespace Tedd.LLM.Model;
 /// </summary>
 public sealed class SpeculativeDecoder
 {
-    private const float InitialCost = 0.3f, MinCost = 0.1f, MaxCost = 0.8f;
+    // Measured cost of a drafted token: 0.75 passes with 1 thread, 0.4-0.5 with 4 and 0.15 with 16, because more threads wait longer for the weights.
+    private const float InitialCost = 0.5f, MinCost = 0.1f;
 
     private readonly LlmEngine _engine;
     private readonly LlmSequenceState _seq;
@@ -47,6 +48,9 @@ public sealed class SpeculativeDecoder
     /// <summary>Logits after the last token of <see cref="Advance"/>.</summary>
     public ReadOnlySpan<float> Logits => _logits.AsSpan(_position * _vocab, _vocab);
 
+    /// <summary>Use this cost of a drafted token instead of the measured one, so that the drafts of a test do not depend on time.</summary>
+    internal float? FixedCost { get; init; }
+
     /// <summary>Tokens that were added to a pass as drafts.</summary>
     public int DraftedTokens { get; private set; }
 
@@ -69,7 +73,7 @@ public sealed class SpeculativeDecoder
 
         RemoveUnusedTokens();
         _batch[0] = token;
-        var drafted = _drafter.Draft(_batch.AsSpan(1, Math.Clamp(remaining - 1, 0, _batch.Length - 1)), Math.Clamp(_cost, MinCost, MaxCost));
+        var drafted = _drafter.Draft(_batch.AsSpan(1, Math.Clamp(remaining - 1, 0, _batch.Length - 1)), FixedCost ?? Math.Max(_cost, MinCost));
         // The logits after an end-of-generation token are never used.
         for (var i = 1; i <= drafted; i++)
             if (_engine.Weights.Tokenizer.IsEndOfGeneration(_batch[i])) drafted = i - 1;
@@ -117,7 +121,7 @@ public sealed class SpeculativeDecoder
         else if (_singleTime > 0)
         {
             var cost = (time / _singleTime - 1) / (_batchLength - 1);
-            _cost += ((float)Math.Clamp(cost, 0, 1) - _cost) / 16;
+            _cost += ((float)Math.Clamp(cost, 0, 1) - _cost) / 4;
         }
     }
 }
