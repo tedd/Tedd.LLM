@@ -27,7 +27,6 @@ public sealed class GrammarTokenFilterTests
 
     private static LlmTokenizer CreateTokenizer()
     {
-        var map = TokenizerAndGrammarTests.BuildGpt2ByteMap();
         var pieces = new List<byte[]>();
         for (var b = 0; b < 256; b++) pieces.Add([(byte)b]);
         foreach (var s in new[]
@@ -45,9 +44,15 @@ public sealed class GrammarTokenFilterTests
         for (var i = 0; i < 3000; i++)
             pieces.Add(Enumerable.Range(0, rng.Next(2, 13)).Select(_ => (byte)alphabet[rng.Next(alphabet.Length)]).ToArray());
 
+        return CreateTokenizer(pieces.OrderBy(_ => rng.Next()));
+    }
+
+    internal static LlmTokenizer CreateTokenizer(IEnumerable<byte[]> pieces)
+    {
+        var map = TokenizerAndGrammarTests.BuildGpt2ByteMap();
         var tokens = new List<string> { "<unk>", "<|bos|>", "<|eos|>", "<|im_end|>" };
         var types = new List<int> { 2, 3, 3, 3 };
-        foreach (var p in pieces.OrderBy(_ => rng.Next()))
+        foreach (var p in pieces)
         {
             tokens.Add(string.Concat(p.Select(b => map[b])));
             types.Add(1);

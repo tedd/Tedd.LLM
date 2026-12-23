@@ -1,6 +1,6 @@
 // Purpose: pure-C# llama.cpp-compatible GBNF grammar parser and incremental UTF-8 stack acceptor.
-// Responsibilities: compile GBNF grammar strings once into compact rule IR, test candidate UTF-8 token pieces with ASCII first-byte fast rejection, and clone/reset state across turns and batch slots.
-// Design intent: replaces llama.cpp's native GBNF sampler with zero P/Invoke overhead while supporting arbitrary GBNF rules including structured JSON grammars.
+// Responsibilities: compile GBNF grammar strings once into compact rule IR, reject left recursion, test candidate UTF-8 token pieces with ASCII first-byte fast rejection, and clone/reset state across turns and batch slots.
+// Design intent: replaces llama.cpp's native GBNF sampler with zero P/Invoke overhead while supporting arbitrary GBNF rules without left recursion, including structured JSON grammars.
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -44,69 +44,71 @@ public sealed class GbnfGrammar
         }
     }
 
-    internal readonly Element[][] Rules;
-    internal readonly CharClassInfo[][] CharClasses;
-    internal readonly int[][] RuleAlts;
+    internal readonly Element[] Elements;          // The rules one after the other. Each rule ends with an End element.
+    internal readonly CharClassInfo[] CharClasses; // For each element
+    internal readonly int[][] RuleAlts;            // For each rule, the positions of its alternatives in Elements
+    internal readonly bool[] RuleCanBeEmpty;
+    internal readonly int[] RuleGroups;            // See GbnfLeftRecursion.Find
     internal readonly int RootRuleId;
     internal readonly GbnfState.StackArena RootStacks;
+    internal readonly GbnfSharedStacks RootSharedStacks; // Null when the root has few stacks
     internal readonly ulong RootAsciiLo;
     internal readonly ulong RootAsciiHi;
     internal readonly bool RootAcceptsNonAscii;
     internal readonly bool RootAcceptsEnd;
 
-    private GbnfGrammar(Element[][] rules, int rootRuleId)
+    private GbnfGrammar(Element[][] rules, int rootRuleId, bool[] ruleCanBeEmpty, int[] ruleGroups)
     {
-        Rules = rules;
+        var elements = Elements = rules.SelectMany(rule => rule).ToArray();
         RootRuleId = rootRuleId;
+        RuleCanBeEmpty = ruleCanBeEmpty;
+        RuleGroups = ruleGroups;
         var ruleCount = rules.Length;
-        CharClasses = new CharClassInfo[ruleCount][];
+        CharClasses = new CharClassInfo[elements.Length];
         RuleAlts = new int[ruleCount][];
 
         var altsScratch = new List<int>(8);
+        var off = 0;
         for (var r = 0; r < ruleCount; r++)
         {
-            var rule = rules[r];
-            var cc = new CharClassInfo[rule.Length];
-            CharClasses[r] = cc;
+            var start = off;
 
             // Precompute all alternative start offsets for O(1) RuleRef expansion.
             altsScratch.Clear();
-            var off = 0;
             while (true)
             {
                 altsScratch.Add(off);
-                while (rule[off].Type is not (ElementType.Alt or ElementType.End)) off++;
-                if (rule[off].Type == ElementType.End) break;
-                off++;
+                while (elements[off].Type is not (ElementType.Alt or ElementType.End)) off++;
+                if (elements[off++].Type == ElementType.End) break;
             }
             RuleAlts[r] = altsScratch.ToArray();
 
             // Precompute 128-bit ASCII bitmasks & nextOffsets for every Char/CharNot element.
-            for (var i = 0; i < rule.Length; i++)
+            for (var i = start; i < off; i++)
             {
-                var t = rule[i].Type;
+                var t = elements[i].Type;
                 if (t is not (ElementType.Char or ElementType.CharNot)) continue;
                 var negated = t == ElementType.CharNot;
                 ulong lo = 0, hi = 0;
                 var hasNonAscii = false;
                 var idx = i;
-                while (idx < rule.Length)
+                while (idx < off)
                 {
-                    var e = rule[idx];
+                    var e = elements[idx];
                     if (idx > i && e.Type != ElementType.CharAlt) break;
-                    var start = e.Value;
-                    var end = start;
-                    if (idx + 1 < rule.Length && rule[idx + 1].Type == ElementType.CharRngUpper)
+                    var first = e.Value;
+                    var end = first;
+                    if (idx + 1 < off && elements[idx + 1].Type == ElementType.CharRngUpper)
                     {
-                        end = rule[idx + 1].Value;
+                        end = elements[idx + 1].Value;
                         idx += 2;
                     }
                     else idx++;
 
-                    if (start < 128)
+                    if (first < 128)
                     {
                         var asciiEnd = Math.Min(end, 127u);
-                        for (var c = start; c <= asciiEnd; c++)
+                        for (var c = first; c <= asciiEnd; c++)
                         {
                             if (c < 64) lo |= 1UL << (int)c;
                             else hi |= 1UL << (int)(c - 64);
@@ -115,33 +117,26 @@ public sealed class GbnfGrammar
                     if (end >= 128) hasNonAscii = true;
                 }
                 if (negated)
-                    cc[i] = new CharClassInfo(~lo, ~hi, idx, acceptsNonAscii: true, hasNonAsciiRanges: hasNonAscii, negated: true);
+                    CharClasses[i] = new CharClassInfo(~lo, ~hi, idx, acceptsNonAscii: true, hasNonAsciiRanges: hasNonAscii, negated: true);
                 else
-                    cc[i] = new CharClassInfo(lo, hi, idx, acceptsNonAscii: hasNonAscii, hasNonAsciiRanges: hasNonAscii, negated: false);
+                    CharClasses[i] = new CharClassInfo(lo, hi, idx, acceptsNonAscii: hasNonAscii, hasNonAsciiRanges: hasNonAscii, negated: false);
             }
         }
 
         // Pre-expand root stacks and first-char mask once so GbnfState.Reset() is a single flat array copy.
         var rootStacks = new GbnfState.StackArena(16, 64);
         var work = new GbnfState.StackArena(16, 64);
-        var rootAlts = RuleAlts[rootRuleId];
-        var rootRule = rules[rootRuleId];
-        Span<int> seed = stackalloc int[1];
-        for (var a = 0; a < rootAlts.Length; a++)
+        var visited = new GbnfState.StackArena(16, 64);
+        if (!RuleAlts[rootRuleId].All(alt => GbnfState.ExpandStackStatic(elements, RuleAlts, [alt], rootStacks, work, visited)))
         {
-            var altOff = rootAlts[a];
-            if (rootRule[altOff].Type != ElementType.End)
-            {
-                seed[0] = (rootRuleId << 20) | altOff;
-                GbnfState.ExpandStackStatic(rules, RuleAlts, seed, rootStacks, work);
-            }
+            RootSharedStacks = new GbnfSharedStacks(this);
+            if (!RootSharedStacks.TryStart(rootStacks)) throw GbnfState.StackArena.TooAmbiguous();
         }
-        GbnfState.DeduplicateArena(rootStacks);
         GbnfState.ComputeFirstCharMaskStatic(CharClasses, rootStacks, out RootAsciiLo, out RootAsciiHi, out RootAcceptsNonAscii, out RootAcceptsEnd);
         RootStacks = rootStacks;
     }
 
-    /// <summary>Parse and compile a GBNF grammar string with the given root rule name.</summary>
+    /// <summary>Parse and compile a GBNF grammar string with the given root rule name. A <see cref="FormatException"/> reports a syntax error, left recursion and a grammar that needs too much memory.</summary>
     public static GbnfGrammar Parse(string gbnf, string rootRule = "root")
     {
         var parser = new Parser(gbnf);
@@ -157,6 +152,20 @@ public sealed class GbnfGrammar
         private int _pos;
         private readonly Dictionary<string, int> _symbolIds = new(StringComparer.Ordinal);
         private readonly List<List<Element>> _rules = [];
+        private readonly List<string> _ruleNames = []; // For messages. A group or a repetition has the name of its rule.
+        private string _currentRule;
+        private int _groupDepth;
+        private long _requiredCopies;
+        private long _optionalCopies;
+        private readonly List<(int RuleId, Element Item, int Min, int Optional, bool Unbounded)> _largeRepetitions = []; // See CompleteLargeRepetitions
+
+        // Each group uses the stack of the thread. llama.cpp has the same limit.
+        private const int MaxGroupDepth = 256;
+
+        // A repetition with a count copies its item, thus a few characters could use all memory. These limits are for the complete grammar.
+        private const int MaxRequiredCopies = 1 << 20; // Each copy is one element.
+        private const int MaxOptionalCopies = 1 << 17; // Each copy is a rule, which needs 10 times as much memory as an element.
+        private const int ManyCopies = 2000;           // llama.cpp drops a larger upper limit, and rejects a larger minimum.
 
         public Parser(string src) => _src = src ?? throw new ArgumentNullException(nameof(src));
 
@@ -172,14 +181,43 @@ public sealed class GbnfGrammar
             if (!_symbolIds.TryGetValue(rootName, out var rootId))
                 throw new FormatException($"GBNF grammar does not define root rule '{rootName}'.");
 
+            CompleteLargeRepetitions();
+            var compiled = Compile();
+            var recursive = GbnfLeftRecursion.Find(compiled, rootId, out var canBeEmpty, out var groups);
+            if (recursive >= 0)
+                throw new FormatException($"Unsupported GBNF grammar: left recursion in rule '{_ruleNames[recursive]}'. A rule must read a character before it refers to itself, and a repeated item must not have an empty alternative.");
+            return new GbnfGrammar(compiled, rootId, canBeEmpty, groups);
+        }
+
+        private Element[][] Compile()
+        {
             var compiled = new Element[_rules.Count][];
             for (var i = 0; i < _rules.Count; i++)
             {
                 if (_rules[i].Count == 0)
-                    throw new FormatException($"GBNF rule #{i} was referenced but never defined.");
+                    throw new FormatException($"GBNF rule '{_ruleNames[i]}' was referenced but never defined.");
                 compiled[i] = _rules[i].ToArray();
             }
-            return new GbnfGrammar(compiled, rootId);
+            return compiled;
+        }
+
+        /// <summary>
+        /// Write the rules for more than 2000 copies, now that the rules that can be empty are known. For an item that can be empty, a text can end in each of the copies, so the test
+        /// of a token would need much time. Thus an upper limit above 2000 is no limit for such an item, as in llama.cpp. A minimum has no effect, because each copy can be empty.
+        /// </summary>
+        private void CompleteLargeRepetitions()
+        {
+            if (_largeRepetitions.Count == 0) return;
+            var canBeEmpty = GbnfLeftRecursion.FindEmptyRules(Compile()).CanBeEmpty;
+            foreach (var (ruleId, item, min, optional, unbounded) in _largeRepetitions)
+            {
+                _currentRule = _ruleNames[ruleId];
+                var rule = new List<Element>();
+                if (canBeEmpty[item.Value]) AddCopies(rule, [item], min: 0, optional: 0, unbounded: true);
+                else AddCopies(rule, [item], min, optional, unbounded);
+                rule.Add(new Element(ElementType.End, 0));
+                _rules[ruleId] = rule;
+            }
         }
 
         private int GetSymbolId(string name)
@@ -188,6 +226,7 @@ public sealed class GbnfGrammar
             id = _rules.Count;
             _symbolIds[name] = id;
             _rules.Add([]);
+            _ruleNames.Add(name);
             return id;
         }
 
@@ -195,12 +234,13 @@ public sealed class GbnfGrammar
         {
             var id = _rules.Count;
             _rules.Add([]);
+            _ruleNames.Add(_currentRule);
             return id;
         }
 
         private void ParseRule()
         {
-            var name = ParseIdent();
+            var name = _currentRule = ParseIdent();
             SkipWsInline();
             if (!Consume("::="))
                 throw new FormatException($"Expected '::=' after rule '{name}' at offset {_pos}.");
@@ -252,6 +292,8 @@ public sealed class GbnfGrammar
                 }
                 else if (ch == '(')
                 {
+                    if (++_groupDepth > MaxGroupDepth)
+                        throw new FormatException($"More than {MaxGroupDepth} nested groups in GBNF at offset {_pos}.");
                     _pos++;
                     SkipWsAndComments(allowNewline: true);
                     var subId = AllocateSyntheticRule();
@@ -262,6 +304,7 @@ public sealed class GbnfGrammar
                     SkipWsAndComments(allowNewline: true);
                     if (!Consume(")"))
                         throw new FormatException($"Expected ')' at offset {_pos}.");
+                    _groupDepth--;
                     outRule.Add(new Element(ElementType.RuleRef, (uint)subId));
                 }
                 else if (IsIdentStart(ch))
@@ -316,14 +359,12 @@ public sealed class GbnfGrammar
             else if (ch == '+')
             {
                 _pos++;
+                // The item, then a rule for any number of further copies. llama.cpp copies the item into that rule. Here, that rule goes back to the first one,
+                // because each level of a nested text can multiply the number of stacks when the item is at two positions.
                 var subId = AllocateSyntheticRule();
-                var sub = new List<Element>(itemLen * 2 + 4);
-                sub.AddRange(item);
-                sub.Add(new Element(ElementType.RuleRef, (uint)subId));
-                sub.Add(new Element(ElementType.Alt, 0));
-                sub.AddRange(item);
-                sub.Add(new Element(ElementType.End, 0));
-                _rules[subId] = sub;
+                var restId = AllocateSyntheticRule();
+                _rules[subId] = [.. item, new Element(ElementType.RuleRef, (uint)restId), new Element(ElementType.End, 0)];
+                _rules[restId] = [new Element(ElementType.RuleRef, (uint)subId), new Element(ElementType.Alt, 0), new Element(ElementType.End, 0)];
                 outRule.RemoveRange(startIdx, itemLen);
                 outRule.Add(new Element(ElementType.RuleRef, (uint)subId));
             }
@@ -358,40 +399,74 @@ public sealed class GbnfGrammar
                 if (!Consume("}"))
                     throw new FormatException($"Expected '}}' in repetition quantifier at offset {_pos}.");
 
-                outRule.RemoveRange(startIdx, itemLen);
-                // Emit `min` mandatory copies.
-                for (var i = 0; i < min; i++)
-                    outRule.AddRange(item);
-
-                if (unbounded)
+                // llama.cpp drops each upper limit above 2000. For an item that always reads a character, a limit is dropped here only when it needs more than 2000 optional
+                // copies, and these do not fit in the first half of the space. Thus the large limits cannot take all space from the smaller ones, which are never dropped.
+                var optional = (long)Math.Max(0, max - min);
+                if (optional > ManyCopies && _optionalCopies + optional > MaxOptionalCopies / 2)
                 {
-                    var starId = AllocateSyntheticRule();
-                    var sub = new List<Element>(itemLen + 4);
+                    unbounded = true;
+                    optional = 0;
+                }
+
+                _requiredCopies += min;
+                _optionalCopies += optional;
+                if (_requiredCopies > MaxRequiredCopies || _optionalCopies > MaxOptionalCopies)
+                    throw new FormatException($"The repetition in GBNF is too large at offset {_pos}.");
+
+                outRule.RemoveRange(startIdx, itemLen);
+                if (Math.Max(min, max) > ManyCopies && item is [{ Type: ElementType.RuleRef }])
+                {
+                    // Until the rule is complete, it can be empty in the same cases as the repetition.
+                    var largeId = AllocateSyntheticRule();
+                    _rules[largeId] = min > 0 ? [item[0], new Element(ElementType.End, 0)] : [item[0], new Element(ElementType.Alt, 0), new Element(ElementType.End, 0)];
+                    _largeRepetitions.Add((largeId, item[0], min, (int)optional, unbounded));
+                    outRule.Add(new Element(ElementType.RuleRef, (uint)largeId));
+                    return;
+                }
+                if (itemLen > 1)
+                {
+                    // A copy is a reference to the item, thus a character class with many ranges needs no more memory than one character.
+                    var itemId = AllocateSyntheticRule();
+                    _rules[itemId] = [.. item, new Element(ElementType.End, 0)];
+                    item = [new Element(ElementType.RuleRef, (uint)itemId)];
+                }
+                AddCopies(outRule, item, min, (int)optional, unbounded);
+            }
+        }
+
+        private void AddCopies(List<Element> outRule, Element[] item, int min, int optional, bool unbounded)
+        {
+            // Emit `min` mandatory copies.
+            for (var i = 0; i < min; i++)
+                outRule.AddRange(item);
+
+            if (unbounded)
+            {
+                var starId = AllocateSyntheticRule();
+                var sub = new List<Element>(item.Length + 4);
+                sub.AddRange(item);
+                sub.Add(new Element(ElementType.RuleRef, (uint)starId));
+                sub.Add(new Element(ElementType.Alt, 0));
+                sub.Add(new Element(ElementType.End, 0));
+                _rules[starId] = sub;
+                outRule.Add(new Element(ElementType.RuleRef, (uint)starId));
+            }
+            else if (optional > 0)
+            {
+                // Build right-nested optional chain for the optional repetitions (matches llama.cpp).
+                var optId = -1;
+                for (var i = 0; i < optional; i++)
+                {
+                    var curId = AllocateSyntheticRule();
+                    var sub = new List<Element>(item.Length + 4);
                     sub.AddRange(item);
-                    sub.Add(new Element(ElementType.RuleRef, (uint)starId));
+                    if (optId >= 0) sub.Add(new Element(ElementType.RuleRef, (uint)optId));
                     sub.Add(new Element(ElementType.Alt, 0));
                     sub.Add(new Element(ElementType.End, 0));
-                    _rules[starId] = sub;
-                    outRule.Add(new Element(ElementType.RuleRef, (uint)starId));
+                    _rules[curId] = sub;
+                    optId = curId;
                 }
-                else if (max > min)
-                {
-                    // Build right-nested optional chain for (max - min) optional repetitions (matches llama.cpp).
-                    var extra = max - min;
-                    var optId = -1;
-                    for (var i = 0; i < extra; i++)
-                    {
-                        var curId = AllocateSyntheticRule();
-                        var sub = new List<Element>(itemLen + 4);
-                        sub.AddRange(item);
-                        if (optId >= 0) sub.Add(new Element(ElementType.RuleRef, (uint)optId));
-                        sub.Add(new Element(ElementType.Alt, 0));
-                        sub.Add(new Element(ElementType.End, 0));
-                        _rules[curId] = sub;
-                        optId = curId;
-                    }
-                    outRule.Add(new Element(ElementType.RuleRef, (uint)optId));
-                }
+                outRule.Add(new Element(ElementType.RuleRef, (uint)optId));
             }
         }
 
@@ -473,7 +548,7 @@ public sealed class GbnfGrammar
             var start = _pos;
             while (_pos < _src.Length && char.IsAsciiDigit(_src[_pos])) _pos++;
             if (_pos == start) throw new FormatException($"Expected integer at offset {_pos}.");
-            return int.Parse(_src.AsSpan(start, _pos - start), CultureInfo.InvariantCulture);
+            return int.TryParse(_src.AsSpan(start, _pos - start), CultureInfo.InvariantCulture, out var value) ? value : int.MaxValue;
         }
 
         private string ParseIdent()
@@ -520,20 +595,25 @@ public sealed class GbnfGrammar
     }
 }
 
-/// <summary>Mutable incremental grammar acceptance state supporting zero-allocation token probing, cloning, and reset.</summary>
+/// <summary>
+/// Mutable incremental grammar acceptance state supporting zero-allocation token probing, cloning, and reset. <see cref="AcceptUtf8"/> gives a <see cref="FormatException"/>
+/// for a text that needs too much memory. A test of a token never does.
+/// </summary>
 public sealed partial class GbnfState
 {
-    // Each stack frame packs (RuleId << 20) | Offset into a single int for compact cache-friendly copying.
-    private const int OffsetMask = (1 << 20) - 1;
-
     internal sealed class StackArena
     {
-        public int[] Frames;
+        // Only a grammar with very many positions at one place of the text reaches these limits.
+        public const int MaxStacks = 1 << 20;
+        public const int MaxFrames = 1 << 22;
+
+        public int[] Frames; // Each frame is the position of an element of the grammar.
         public int[] Offsets;
         public int[] Lengths;
         public ulong[] Hashes;
         public int StackCount;
         public int FrameCount;
+        private int[] _index = []; // Hash table of the stacks that TryPush added: the number of the stack + 1, or 0
 
         public StackArena(int stackCap = 16, int frameCap = 64)
         {
@@ -543,15 +623,23 @@ public sealed partial class GbnfState
             Hashes = new ulong[stackCap];
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Clear()
         {
+            // A state with many stacks makes the table large. After that it is faster to remove the few stacks of a small state than to clear the table.
+            if (_index.Length <= 64 * (StackCount + 1)) Array.Clear(_index);
+            else
+            {
+                for (var i = 0; i < StackCount; i++)
+                    for (var slot = (int)Hashes[i] & (_index.Length - 1); _index[slot] != 0; slot = (slot + 1) & (_index.Length - 1))
+                        _index[slot] = 0;
+            }
             StackCount = 0;
             FrameCount = 0;
         }
 
         public void CopyFrom(StackArena src)
         {
+            Clear();
             var sc = src.StackCount;
             var fc = src.FrameCount;
             if (Offsets.Length < sc)
@@ -596,12 +684,14 @@ public sealed partial class GbnfState
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void GrowFrames(int needed)
-        {
-            var newCap = Frames.Length * 2;
-            while (newCap < needed) newCap *= 2;
-            Array.Resize(ref Frames, newCap);
-        }
+        private void GrowFrames(int needed) => Array.Resize(ref Frames, Math.Max(needed, Frames.Length * 2));
+
+        /// <summary>False when the arena would need too much memory with these additional stacks.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool HasRoom(int stacks, int length, int maxStacks = MaxStacks) => StackCount + stacks <= maxStacks && FrameCount + (long)stacks * length <= MaxFrames;
+
+        public static FormatException TooAmbiguous() =>
+            new("The GBNF grammar needs too much memory, because too many alternatives are possible at one position of the text.");
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushRaw(ReadOnlySpan<int> frames)
@@ -632,14 +722,47 @@ public sealed partial class GbnfState
             FrameCount = off + len + 1;
         }
 
+        /// <summary>Add a stack, unless it is already there. Returns false in that case.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void PushEmpty()
+        public bool TryPush(ReadOnlySpan<int> frames)
         {
-            EnsureStackSlot();
-            var idx = StackCount++;
-            Offsets[idx] = FrameCount;
-            Lengths[idx] = 0;
-            Hashes[idx] = 14695981039346656037UL;
+            var count = StackCount;
+            return FindOrPush(frames) == count;
+        }
+
+        /// <summary>The number of a stack, which is added when it is not there yet. Only the stacks that this method added are found.</summary>
+        public int FindOrPush(ReadOnlySpan<int> frames)
+        {
+            if (_index.Length <= 2 * StackCount) GrowIndex();
+            Push(frames);
+            var last = StackCount - 1;
+            var hash = Hashes[last];
+            var slot = (int)hash & (_index.Length - 1);
+            while (_index[slot] != 0)
+            {
+                var other = _index[slot] - 1;
+                if (Hashes[other] == hash && Frames.AsSpan(Offsets[other], Lengths[other]).SequenceEqual(frames))
+                {
+                    StackCount = last;
+                    FrameCount = Offsets[last];
+                    return other;
+                }
+                slot = (slot + 1) & (_index.Length - 1);
+            }
+            _index[slot] = StackCount;
+            return last;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowIndex()
+        {
+            _index = new int[Math.Max(64, 2 * _index.Length)];
+            for (var i = 0; i < StackCount; i++)
+            {
+                var slot = (int)Hashes[i] & (_index.Length - 1);
+                while (_index[slot] != 0) slot = (slot + 1) & (_index.Length - 1);
+                _index[slot] = i + 1;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -717,11 +840,19 @@ public sealed partial class GbnfState
         }
     }
 
+    /// <summary>
+    /// A state with more stacks than this has the form of <see cref="GbnfSharedStacks"/>, because each level of an ambiguous nested grammar multiplies the number of stacks.
+    /// One stack after the other is the fastest way while they are few.
+    /// </summary>
+    private const int FewStacks = 512;
+
     private readonly GbnfGrammar _grammar;
     private StackArena _cur;
+    private bool _isShared; // _cur has the form of GbnfSharedStacks. This stays until the next reset
     private StackArena _probeA;
     private StackArena _probeB;
     private StackArena _work;
+    private readonly StackArena _visited = new(16, 64);
     private ulong _asciiLo;
     private ulong _asciiHi;
     private bool _acceptsNonAscii;
@@ -739,14 +870,14 @@ public sealed partial class GbnfState
         Reset();
     }
 
-    private GbnfState(GbnfGrammar grammar, StackArena cur, ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool acceptsEnd, int pendingNeeded, uint pendingCp)
+    private GbnfState(GbnfGrammar grammar, StackArena cur, GbnfSharedStacks shared, ulong asciiLo, ulong asciiHi, bool acceptsNonAscii, bool acceptsEnd, int pendingNeeded, uint pendingCp)
     {
         _grammar = grammar;
         _cur = new StackArena(Math.Max(16, cur.StackCount), Math.Max(64, cur.FrameCount));
-        _cur.CopyFrom(cur);
         _probeA = new StackArena(16, 64);
         _probeB = new StackArena(16, 64);
         _work = new StackArena(16, 64);
+        SetStacks(cur, shared);
         _asciiLo = asciiLo;
         _asciiHi = asciiHi;
         _acceptsNonAscii = acceptsNonAscii;
@@ -764,13 +895,13 @@ public sealed partial class GbnfState
     internal bool AcceptsNonAscii => _acceptsNonAscii;
 
     /// <summary>Clone this grammar state for an independent concurrent batch slot without reparsing GBNF.</summary>
-    public GbnfState Clone() => new(_grammar, _cur, _asciiLo, _asciiHi, _acceptsNonAscii, _acceptsEnd, _pendingUtf8Needed, _pendingUtf8Codepoint);
+    public GbnfState Clone() => new(_grammar, _cur, _isShared ? _sharedStacks : null, _asciiLo, _asciiHi, _acceptsNonAscii, _acceptsEnd, _pendingUtf8Needed, _pendingUtf8Codepoint);
 
     /// <summary>Reset grammar state back to the root rule in O(1) via pre-expanded grammar cache.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Reset()
     {
-        _cur.CopyFrom(_grammar.RootStacks);
+        SetStacks(_grammar.RootStacks, _grammar.RootSharedStacks);
         _asciiLo = _grammar.RootAsciiLo;
         _asciiHi = _grammar.RootAsciiHi;
         _acceptsNonAscii = _grammar.RootAcceptsNonAscii;
@@ -779,7 +910,21 @@ public sealed partial class GbnfState
         _pendingUtf8Codepoint = 0;
     }
 
-    /// <summary>Test whether appending raw UTF-8 token bytes <paramref name="utf8"/> keeps at least one valid grammar path alive.</summary>
+    /// <summary>Copy the stacks of the grammar or of another state. When they have shared parts, these are in <paramref name="shared"/>. Otherwise it is null.</summary>
+    private void SetStacks(StackArena stacks, GbnfSharedStacks shared)
+    {
+        _cur.CopyFrom(stacks);
+        _node = null;
+        _isShared = shared != null;
+        if (!_isShared) return;
+        _sharedStacks = shared;
+        ClearNodes(); // This also gives the state its own copy of the shared parts.
+    }
+
+    /// <summary>
+    /// Test whether appending raw UTF-8 token bytes <paramref name="utf8"/> keeps at least one valid grammar path alive. The result is also true for a token that
+    /// <see cref="AcceptUtf8"/> rejects because it needs too much memory, so that only the choice of this token ends the text.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool CanAcceptUtf8(ReadOnlySpan<byte> utf8)
     {
@@ -799,7 +944,16 @@ public sealed partial class GbnfState
                 return true;
         }
 
+        if (!_isShared && _node?.Shared == null && TestEachStack(utf8) is { } accepted) return accepted;
+        return TestNodes(utf8) ?? TestByAcceptance(utf8);
+    }
+
+    /// <summary>The result of the test of a token, or null when a step has too many stacks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool? TestEachStack(ReadOnlySpan<byte> utf8)
+    {
         // Multi-byte token: ping-pong between preallocated _probeA and _probeB with 0 heap allocations!
+        var len = utf8.Length;
         var src = _cur;
         var dst = _probeA;
         var owned = false;
@@ -809,42 +963,35 @@ public sealed partial class GbnfState
         ref byte utf8Ref = ref MemoryMarshal.GetReference(utf8);
         for (var i = 0; i < len; i++)
         {
-            var b = Unsafe.Add(ref utf8Ref, (nuint)i);
-            if (needed == 0)
-            {
-                if (b < 0x80)
-                {
-                    var isLastByte = i == len - 1;
-                    StepCodepointArena(src, dst, b, deduplicate: !isLastByte, out _);
-                    if (dst.StackCount == 0) return false;
-                    src = dst;
-                    dst = ReferenceEquals(dst, _probeA) ? _probeB : _probeA;
-                    owned = true;
-                }
-                else if ((b & 0xE0) == 0xC0) { cp = (uint)(b & 0x1F); needed = 1; }
-                else if ((b & 0xF0) == 0xE0) { cp = (uint)(b & 0x0F); needed = 2; }
-                else if ((b & 0xF8) == 0xF0) { cp = (uint)(b & 0x07); needed = 3; }
-                else return false;
-            }
-            else
-            {
-                if ((b & 0xC0) != 0x80) return false;
-                cp = (cp << 6) | (uint)(b & 0x3F);
-                needed--;
-                if (needed == 0)
-                {
-                    var isLastByte = i == len - 1;
-                    StepCodepointArena(src, dst, cp, deduplicate: !isLastByte, out _);
-                    if (dst.StackCount == 0) return false;
-                    src = dst;
-                    dst = ReferenceEquals(dst, _probeA) ? _probeB : _probeA;
-                    owned = true;
-                }
-            }
+            if (!TryAddByte(Unsafe.Add(ref utf8Ref, (nuint)i), ref needed, ref cp)) return false;
+            if (needed > 0) continue;
+            if (!StepCodepointArena(src, dst, cp)) return null;
+            if (dst.StackCount == 0) return false;
+            src = dst;
+            dst = ReferenceEquals(dst, _probeA) ? _probeB : _probeA;
+            owned = true;
         }
 
         if (needed > 0)
             return owned ? AnyAcceptsNonAscii(src) : _acceptsNonAscii;
+        return true;
+    }
+
+    /// <summary>Add a byte to an incomplete character, or start the next one. The character is complete when no more bytes are needed. Returns false for a byte that is not possible here.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryAddByte(byte b, ref int needed, ref uint cp)
+    {
+        if (needed > 0)
+        {
+            if ((b & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (uint)(b & 0x3F);
+            needed--;
+        }
+        else if (b < 0x80) cp = b;
+        else if ((b & 0xE0) == 0xC0) { cp = (uint)(b & 0x1F); needed = 1; }
+        else if ((b & 0xF0) == 0xE0) { cp = (uint)(b & 0x0F); needed = 2; }
+        else if ((b & 0xF8) == 0xF0) { cp = (uint)(b & 0x07); needed = 3; }
+        else return false;
         return true;
     }
 
@@ -861,12 +1008,7 @@ public sealed partial class GbnfState
             var b = Unsafe.Add(ref utf8Ref, (nuint)i);
             if (_pendingUtf8Needed == 0)
             {
-                if (b < 0x80)
-                {
-                    StepCodepointArena(_cur, _probeA, b, deduplicate: true, out var ended);
-                    (_cur, _probeA) = (_probeA, _cur);
-                    _acceptsEnd = ended;
-                }
+                if (b < 0x80) Accept(b);
                 else if ((b & 0xE0) == 0xC0) { _pendingUtf8Codepoint = (uint)(b & 0x1F); _pendingUtf8Needed = 1; }
                 else if ((b & 0xF0) == 0xE0) { _pendingUtf8Codepoint = (uint)(b & 0x0F); _pendingUtf8Needed = 2; }
                 else if ((b & 0xF8) == 0xF0) { _pendingUtf8Codepoint = (uint)(b & 0x07); _pendingUtf8Needed = 3; }
@@ -876,24 +1018,44 @@ public sealed partial class GbnfState
                 if ((b & 0xC0) != 0x80) { _pendingUtf8Needed = 0; continue; }
                 _pendingUtf8Codepoint = (_pendingUtf8Codepoint << 6) | (uint)(b & 0x3F);
                 _pendingUtf8Needed--;
-                if (_pendingUtf8Needed == 0)
-                {
-                    StepCodepointArena(_cur, _probeA, _pendingUtf8Codepoint, deduplicate: true, out var ended);
-                    (_cur, _probeA) = (_probeA, _cur);
-                    _acceptsEnd = ended;
-                }
+                if (_pendingUtf8Needed == 0) Accept(_pendingUtf8Codepoint);
             }
         }
 
         ComputeFirstCharMaskStatic(_grammar.CharClasses, _cur, out _asciiLo, out _asciiHi, out _acceptsNonAscii, out _acceptsEnd);
     }
 
+    private void Accept(uint cp)
+    {
+        _node = null;
+        if ((_isShared || !StepCodepointArena(_cur, _probeA, cp)) && !TryStepShared(cp))
+        {
+            // The earlier states need the space.
+            ClearNodes();
+            if (!TryStepShared(cp)) throw StackArena.TooAmbiguous();
+        }
+        (_cur, _probeA) = (_probeA, _cur);
+    }
+
+    /// <summary>Write the state after one more character to _probeA, in the form with shared stacks. Returns false when this needs too much memory.</summary>
+    private bool TryStepShared(uint cp)
+    {
+        if (!_isShared)
+        {
+            _sharedStacks ??= new GbnfSharedStacks(_grammar);
+            if (!_sharedStacks.TryShare(_cur, _probeA)) return false;
+            (_cur, _probeA) = (_probeA, _cur);
+            _isShared = true;
+        }
+        return _sharedStacks.TryStep(_cur, _probeA, cp);
+    }
+
+    /// <summary>Write the stacks of <paramref name="src"/> after one more character to <paramref name="dst"/>. Returns false when these are too many.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void StepCodepointArena(StackArena src, StackArena dst, uint cp, bool deduplicate, out bool acceptsEnd)
+    private bool StepCodepointArena(StackArena src, StackArena dst, uint cp)
     {
         dst.Clear();
-        acceptsEnd = false;
-        var rules = _grammar.Rules;
+        var elements = _grammar.Elements;
         var charClasses = _grammar.CharClasses;
         var ruleAlts = _grammar.RuleAlts;
         var frames = src.Frames;
@@ -901,6 +1063,8 @@ public sealed partial class GbnfState
         var lengths = src.Lengths;
         var count = src.StackCount;
         var work = _work;
+        var visited = _visited;
+        visited.Clear();
 
         Span<int> tmpBuf = stackalloc int[64];
 
@@ -911,40 +1075,36 @@ public sealed partial class GbnfState
 
             var soff = offsets[i];
             var top = frames[soff + slen - 1];
-            var ruleId = top >> 20;
-            var offset = top & OffsetMask;
 
-            ref readonly var info = ref charClasses[ruleId][offset];
-            if (!MatchesCharClassFast(rules[ruleId], offset, in info, cp)) continue;
+            ref readonly var info = ref charClasses[top];
+            if (!MatchesCharClassFast(elements, top, in info, cp)) continue;
 
             // Advance top frame past the matched char class and expand into dst (zero allocations).
             var stackSpan = frames.AsSpan(soff, slen);
-            var advFrame = Pack(ruleId, info.NextOffset);
             if (slen <= tmpBuf.Length)
             {
                 stackSpan[..(slen - 1)].CopyTo(tmpBuf);
-                tmpBuf[slen - 1] = advFrame;
-                ExpandStackStatic(rules, ruleAlts, tmpBuf[..slen], dst, work);
+                tmpBuf[slen - 1] = info.NextOffset;
+                if (!ExpandStackStatic(elements, ruleAlts, tmpBuf[..slen], dst, work, visited)) return false;
             }
             else
             {
                 var big = new int[slen];
                 stackSpan[..(slen - 1)].CopyTo(big);
-                big[slen - 1] = advFrame;
-                ExpandStackStatic(rules, ruleAlts, big, dst, work);
+                big[slen - 1] = info.NextOffset;
+                if (!ExpandStackStatic(elements, ruleAlts, big, dst, work, visited)) return false;
             }
         }
-
-        if (deduplicate && dst.StackCount > 1)
-            DeduplicateArena(dst);
-
-        var dstLengths = dst.Lengths;
-        for (var i = 0; i < dst.StackCount; i++)
-            if (dstLengths[i] == 0) { acceptsEnd = true; break; }
+        return true;
     }
 
+    /// <summary>
+    /// Add all stacks to <paramref name="outStacks"/> that follow from the initial stack without a character. Each of them is empty or has a terminal on top.
+    /// <paramref name="visited"/> holds the stacks that are already expanded into <paramref name="outStacks"/>. Returns false when one of the two would have more than
+    /// <see cref="FewStacks"/> stacks, or would need too much memory.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void ExpandStackStatic(GbnfGrammar.Element[][] rules, int[][] ruleAlts, ReadOnlySpan<int> initialStack, StackArena outStacks, StackArena work)
+    internal static bool ExpandStackStatic(GbnfGrammar.Element[] elements, int[][] ruleAlts, ReadOnlySpan<int> initialStack, StackArena outStacks, StackArena work, StackArena visited)
     {
         work.Clear();
         int[] heapCur = null;
@@ -960,48 +1120,37 @@ public sealed partial class GbnfState
             {
                 if (curLen == 0)
                 {
-                    outStacks.PushEmpty();
+                    outStacks.TryPush([]);
                     break;
                 }
 
                 var top = curSpan[curLen - 1];
-                var ruleId = top >> 20;
-                var offset = top & OffsetMask;
-                var elem = rules[ruleId][offset];
+                var elem = elements[top];
 
                 if (elem.Type is GbnfGrammar.ElementType.End or GbnfGrammar.ElementType.Alt)
                 {
-                    if (curLen == 1)
-                    {
-                        outStacks.PushEmpty();
-                        break;
-                    }
                     curLen--;
-                    var parent = curSpan[curLen - 1];
-                    curSpan[curLen - 1] = Pack(parent >> 20, (parent & OffsetMask) + 1);
                     continue;
                 }
 
                 if (elem.Type == GbnfGrammar.ElementType.RuleRef)
                 {
-                    var targetRuleId = (int)elem.Value;
-                    var targetAlts = ruleAlts[targetRuleId];
+                    // A repeated item that can be empty comes back to the same stack, and an ambiguous grammar reaches a stack in many ways.
+                    if (!visited.HasRoom(1, curLen, FewStacks)) return false;
+                    if (!visited.TryPush(curSpan.Slice(0, curLen))) break;
 
-                    // Guard against direct left recursion loops.
-                    var depth = 0;
-                    for (var k = 0; k < curLen; k++)
-                    {
-                        var f = curSpan[k];
-                        if ((f >> 20) == targetRuleId && (f & OffsetMask) == 0) depth++;
-                    }
-                    if (depth > 2) break;
+                    // The rest of the alternative waits below the rule. Without a rest there is no frame, so a repetition does not make the stack deeper.
+                    if (elements[top + 1].Type is GbnfGrammar.ElementType.End or GbnfGrammar.ElementType.Alt) curLen--;
+                    else curSpan[curLen - 1] = top + 1;
 
                     // Push sibling alternatives (1..N-1) onto unhashed LIFO work arena, then follow alt 0 in-place!
+                    var targetAlts = ruleAlts[elem.Value];
                     if (targetAlts.Length > 1)
                     {
+                        if (!work.HasRoom(targetAlts.Length, curLen + 1)) return false;
                         var curSlice = curSpan.Slice(0, curLen);
                         for (var a = targetAlts.Length - 1; a >= 1; a--)
-                            work.PushRawWithAppend(curSlice, Pack(targetRuleId, targetAlts[a]));
+                            work.PushRawWithAppend(curSlice, targetAlts[a]);
                     }
 
                     if (curLen == curSpan.Length)
@@ -1011,16 +1160,17 @@ public sealed partial class GbnfState
                         heapCur = bigger;
                         curSpan = heapCur;
                     }
-                    curSpan[curLen++] = Pack(targetRuleId, targetAlts[0]);
+                    curSpan[curLen++] = targetAlts[0];
                     continue;
                 }
 
                 // Top is a terminal Char / CharNot element — ready to accept input.
-                outStacks.Push(curSpan.Slice(0, curLen));
+                if (!outStacks.HasRoom(1, curLen, FewStacks)) return false;
+                outStacks.TryPush(curSpan.Slice(0, curLen));
                 break;
             }
 
-            if (work.StackCount == 0) break;
+            if (work.StackCount == 0) return true;
             var topIdx = --work.StackCount;
             curLen = work.Lengths[topIdx];
             var curOff = work.Offsets[topIdx];
@@ -1037,7 +1187,7 @@ public sealed partial class GbnfState
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void ComputeFirstCharMaskStatic(
-        GbnfGrammar.CharClassInfo[][] charClasses, StackArena stacks,
+        GbnfGrammar.CharClassInfo[] charClasses, StackArena stacks,
         out ulong asciiLo, out ulong asciiHi, out bool acceptsNonAscii, out bool acceptsEnd)
     {
         ulong lo = 0, hi = 0;
@@ -1053,7 +1203,7 @@ public sealed partial class GbnfState
             var slen = lengths[i];
             if (slen == 0) { end = true; continue; }
             var top = frames[offsets[i] + slen - 1];
-            ref readonly var info = ref charClasses[top >> 20][top & OffsetMask];
+            ref readonly var info = ref charClasses[top];
             lo |= info.AsciiLo;
             hi |= info.AsciiHi;
             nonAscii |= info.AcceptsNonAscii;
@@ -1077,13 +1227,13 @@ public sealed partial class GbnfState
             var slen = lengths[i];
             if (slen == 0) continue;
             var top = frames[offsets[i] + slen - 1];
-            if (charClasses[top >> 20][top & OffsetMask].AcceptsNonAscii) return true;
+            if (charClasses[top].AcceptsNonAscii) return true;
         }
         return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool MatchesCharClassFast(GbnfGrammar.Element[] rule, int offset, in GbnfGrammar.CharClassInfo info, uint cp)
+    internal static bool MatchesCharClassFast(GbnfGrammar.Element[] elements, int position, in GbnfGrammar.CharClassInfo info, uint cp)
     {
         if (cp < 128u)
         {
@@ -1092,22 +1242,22 @@ public sealed partial class GbnfState
         }
         if (!info.HasNonAsciiRanges)
             return info.Negated;
-        return MatchesNonAsciiSlow(rule, offset, info.Negated, cp);
+        return MatchesNonAsciiSlow(elements, position, info.Negated, cp);
     }
 
-    private static bool MatchesNonAsciiSlow(GbnfGrammar.Element[] rule, int offset, bool negated, uint cp)
+    private static bool MatchesNonAsciiSlow(GbnfGrammar.Element[] elements, int position, bool negated, uint cp)
     {
         var matched = false;
-        var idx = offset;
-        while (idx < rule.Length)
+        var idx = position;
+        while (idx < elements.Length)
         {
-            var e = rule[idx];
-            if (idx > offset && e.Type != GbnfGrammar.ElementType.CharAlt) break;
+            var e = elements[idx];
+            if (idx > position && e.Type != GbnfGrammar.ElementType.CharAlt) break;
             var start = e.Value;
             var end = start;
-            if (idx + 1 < rule.Length && rule[idx + 1].Type == GbnfGrammar.ElementType.CharRngUpper)
+            if (idx + 1 < elements.Length && elements[idx + 1].Type == GbnfGrammar.ElementType.CharRngUpper)
             {
-                end = rule[idx + 1].Value;
+                end = elements[idx + 1].Value;
                 idx += 2;
             }
             else idx++;
@@ -1116,42 +1266,4 @@ public sealed partial class GbnfState
         }
         return negated ? !matched : matched;
     }
-
-    internal static void DeduplicateArena(StackArena arena)
-    {
-        var count = arena.StackCount;
-        var frames = arena.Frames;
-        var offsets = arena.Offsets;
-        var lengths = arena.Lengths;
-        var hashes = arena.Hashes;
-        var write = 0;
-
-        for (var i = 0; i < count; i++)
-        {
-            var lenI = lengths[i];
-            var hashI = hashes[i];
-            var offI = offsets[i];
-            var dup = false;
-            for (var j = 0; j < write; j++)
-            {
-                if (lengths[j] == lenI && hashes[j] == hashI &&
-                    frames.AsSpan(offsets[j], lenI).SequenceEqual(frames.AsSpan(offI, lenI)))
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup)
-            {
-                offsets[write] = offI;
-                lengths[write] = lenI;
-                hashes[write] = hashI;
-                write++;
-            }
-        }
-        arena.StackCount = write;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Pack(int ruleId, int offset) => (ruleId << 20) | offset;
 }
