@@ -13,7 +13,7 @@ public enum KvCacheType
     F16 = 1
 }
 
-/// <summary>Preset that selects the defaults of another runtime where they change numerical results.</summary>
+/// <summary>Preset that selects the default KV cache type of another runtime. It changes no other setting.</summary>
 public enum LlmCompatibility
 {
     /// <summary>Tedd.LLM defaults (<see cref="KvCacheType.F32"/>).</summary>

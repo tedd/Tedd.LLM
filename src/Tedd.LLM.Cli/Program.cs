@@ -141,11 +141,11 @@ public static class Program
 
             KV cache options (run, serve, server, bench and llama-cli flags):
               -ctk, -ctv <f32|f16>                                KV cache type on CPU (default: f32; overrides OLLAMA_KV_CACHE_TYPE)
-              --compat <none|ollama|llama.cpp>                    Use the defaults of another runtime (ollama, llama.cpp: f16)
+              --compat <none|ollama|llama.cpp>                    Use the KV cache type of another runtime (ollama, llama.cpp: f16)
 
             Drop-in executable aliases:
-              Copy or symlink tedd-llm as `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to match their
-              default behaviors directly.
+              Copy or symlink tedd-llm as `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to use their
+              command lines directly. The defaults of tedd-llm do not change.
 
             Environment variables:
               OLLAMA_HOST               Server listen host:port (default: 127.0.0.1:11434)

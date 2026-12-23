@@ -256,7 +256,7 @@ public static class LlamaCliHandler
                    --device <cpu|none|vulkan> Select execution device
               -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f32; K and V share one type)
               -ctv,--cache-type-v <f32|f16>   Same as -ctk; if both are given, they must be equal
-                   --compat <preset>          Use defaults of: none, ollama, llama.cpp (the last two: f16 KV cache)
+                   --compat <preset>          Use the KV cache type of: none, ollama, llama.cpp (the last two: f16)
                                               Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat
 
             Prompt & Conversation:
