@@ -10,7 +10,7 @@ namespace Tedd.LLM.Tests;
 public sealed unsafe class KvCacheTypeTests
 {
     // Tests run in parallel. When another engine owns the worker pool, projections use a kernel with a different summation order, so logits can differ by a few ULP.
-    private const float SamePathTolerance = 1e-5f;
+    private const float SamePathTolerance = 1e-4f;
 
     private static float[] RandomFloats(Random rng, int n, float range = 1f)
     {
@@ -185,6 +185,28 @@ public sealed unsafe class KvCacheTypeTests
         }
     }
 
+    [Theory]
+    [InlineData(KvCacheType.F32)]
+    [InlineData(KvCacheType.F16)]
+    public void CheckpointOfASequenceWithoutHostDataIsRejected(KvCacheType type)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-f16-disposed-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, "llama");
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 1, BatchThreads = 1, KvCacheType = type });
+            var sequence = engine.CreateSequence();
+            engine.ForwardTokens(sequence, [1, 4, 5], new float[weights.Params.VocabSize], computeLogits: true);
+            sequence.Dispose();
+            Assert.Throws<InvalidOperationException>(() => sequence.SerializeCheckpoint(3));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
     [Fact]
     public void RestoredF16CacheSaturatesInfinityFromAnF32Snapshot()
     {
@@ -278,17 +300,14 @@ public sealed unsafe class KvCacheTypeTests
             // The first attention layer has the same input in both engines, thus its F16 rows are the rounded F32 rows.
             var first = Array.FindIndex(s16.KvLayers, l => l != null);
             Assert.True(first >= 0);
-            if (first == 0)
+            var row32 = s32.KvLayers[first];
+            var row16 = s16.KvLayers[first];
+            Assert.Empty(row16.K);
+            Assert.Empty(row16.V);
+            for (var i = 0; i < prompt.Length * row16.KvDim; i++)
             {
-                var a = s32.KvLayers[0];
-                var b = s16.KvLayers[0];
-                Assert.Empty(b.K);
-                Assert.Empty(b.V);
-                for (var i = 0; i < prompt.Length * b.KvDim; i++)
-                {
-                    Assert.Equal(BitConverter.HalfToUInt16Bits((Half)a.K[i]), b.K16[i]);
-                    Assert.Equal(BitConverter.HalfToUInt16Bits((Half)a.V[i]), b.V16[i]);
-                }
+                AssertRounded(row32.K[i], row16.K16[i]);
+                AssertRounded(row32.V[i], row16.V16[i]);
             }
 
             // Token-by-token decode.
@@ -367,6 +386,13 @@ public sealed unsafe class KvCacheTypeTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => LlmEngineOptions.GetDefaultKvCacheType((LlmCompatibility)99));
         Assert.Throws<ArgumentOutOfRangeException>(() => _ = new LlmEngineOptions { KvCacheType = (KvCacheType)7 }.EffectiveKvCacheType);
+    }
+
+    /// <summary>The two engines can use projection kernels with a different summation order, so the half can also be a neighbor of the rounded value.</summary>
+    private static void AssertRounded(float expected, ushort actual)
+    {
+        var value = (float)BitConverter.UInt16BitsToHalf(actual);
+        Assert.True(MathF.Abs(expected - value) <= MathF.Max(MathF.Abs(expected) / 2048f, 6e-8f) + 1e-6f, $"{expected} vs {value}");
     }
 
     private static void AssertClose(float[] expected, float[] actual, float tolerance, string label)

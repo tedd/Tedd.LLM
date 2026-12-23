@@ -93,9 +93,14 @@ public sealed class LlmLayerKvCache : IDisposable
         array = next;
     }
 
-    private ref byte DataOf(float[] f32, ushort[] f16) => ref Type == KvCacheType.F16
-        ? ref Unsafe.As<ushort, byte>(ref MemoryMarshal.GetArrayDataReference(f16))
-        : ref Unsafe.As<float, byte>(ref MemoryMarshal.GetArrayDataReference(f32));
+    // A null reference while there is no storage: "fixed" then gives a null pointer, as it does for an empty array.
+    private ref byte DataOf(float[] f32, ushort[] f16)
+    {
+        if (CapacityTokens == 0) return ref Unsafe.NullRef<byte>();
+        return ref Type == KvCacheType.F16
+            ? ref Unsafe.As<ushort, byte>(ref MemoryMarshal.GetArrayDataReference(f16))
+            : ref Unsafe.As<float, byte>(ref MemoryMarshal.GetArrayDataReference(f32));
+    }
 
     public LlmLayerKvCache Clone(int activeTokens)
     {
@@ -341,6 +346,8 @@ public sealed class LlmSequenceState : IDisposable
         {
             if (KvLayers[il] != null)
             {
+                if (prefixTokens > KvLayers[il].CapacityTokens)
+                    throw new InvalidOperationException("The sequence has no KV data in host memory: it is disposed or attached to a GPU slot.");
                 var floats = prefixTokens * KvLayers[il].KvDim;
                 activeIndices[activeCount] = il;
                 dataOffsets[activeCount] = checked((int)(totalBytes + 4));

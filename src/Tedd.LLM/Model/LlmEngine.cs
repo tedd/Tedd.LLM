@@ -74,9 +74,12 @@ public sealed unsafe class LlmEngine : IDisposable
     /// <summary>KV cache element type of new sequences. The Vulkan backend always uses <see cref="Model.KvCacheType.F32"/>.</summary>
     public KvCacheType KvCacheType => IsGpuActive ? Model.KvCacheType.F32 : _kvCacheType;
 
+    /// <summary>Device, threads or offloaded layers, and the KV cache type when it is not the default.</summary>
     public string PlacementDescription => _gpu != null
-        ? $"Vulkan ({_gpu.DeviceName}); GPU layers {_gpu.OffloadedLayerCount}/{_hp.BlockCount}"
-        : $"CPU ({_decodeThreads}d/{_batchThreads}b threads{(_kvCacheType == Model.KvCacheType.F16 ? ", F16 KV" : "")})";
+        ? $"Vulkan ({_gpu.DeviceName}); GPU layers {_gpu.OffloadedLayerCount}/{_hp.BlockCount}{KvSuffix}"
+        : $"CPU ({_decodeThreads}d/{_batchThreads}b threads{KvSuffix})";
+
+    private string KvSuffix => KvCacheType == Model.KvCacheType.F16 ? ", F16 KV" : "";
 
     /// <param name="weights">The model. The caller keeps ownership.</param>
     /// <param name="maxContextTokens">Context limit of each sequence.</param>
