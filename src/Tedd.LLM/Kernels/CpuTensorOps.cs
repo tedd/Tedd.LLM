@@ -2567,7 +2567,7 @@ public static unsafe partial class CpuTensorOps
         if (s.KvType == KvCacheType.F16)
             AccumulateValuesF16((ushort*)s.VCache + first, stride, attendLen, scores, out0, headDim, heads);
         else
-            AccumulateValues((float*)s.VCache + first, stride, ValueBlock * stride, attendLen, scores, attendLen, out0, headDim, heads);
+            AccumulateValuesF32((float*)s.VCache + first, stride, attendLen, scores, out0, headDim, heads);
     }
 
     // Positions per V block. 8 rows of one KV head stay in L1 while all their columns are read.
@@ -2587,6 +2587,21 @@ public static unsafe partial class CpuTensorOps
             for (var j = 0; j < heads; j++)
                 scores[(long)j * positions + i] = GgmlQuant.VecDotF32(q + (long)j * headDim, row, headDim) * scale;
         }
+    }
+
+    /// <summary>Pass 3 of <see cref="ComputeGqaSharedKv"/> for FP32 rows. With more than 3 query heads, each block stays in L1 for all head groups.</summary>
+    private static void AccumulateValuesF32(float* values, long stride, int positions, float* scores, float* output, int headDim, int heads)
+    {
+        if (heads <= 3)
+        {
+            AccumulateValues(values, stride, ValueBlock * stride, positions, scores, positions, output, headDim, heads);
+            return;
+        }
+        for (var i0 = 0; i0 < positions; i0 += ValueBlock)
+            for (var j = 0; j < heads; j += 3)
+                AccumulateValues(
+                    values + i0 * stride, stride, ValueBlock * stride, Math.Min(ValueBlock, positions - i0),
+                    scores + (long)j * positions + i0, positions, output + (long)j * headDim, headDim, Math.Min(3, heads - j));
     }
 
     /// <summary>Pass 3 of <see cref="ComputeGqaSharedKv"/> for FP16 rows: each block is decoded once for all query heads.</summary>
@@ -2920,9 +2935,9 @@ public static unsafe partial class CpuTensorOps
             KvStride = nKvHeads * headDim, StartPos = startPos, NTok = nTok,
             KvLen = kvLen, SwaWindow = swaWindow, Scale = scale, NextIdx = 0
         };
-        // Query heads of one KV head share each decoded FP16 row. Split them only when there are too few items for the threads.
+        // Query heads of one KV head share each K and V row. Split them only when there are too few items for the threads.
         var maxAttend = swaWindow > 0 ? Math.Min(swaWindow, kvLen) : kvLen;
-        if (kvType == KvCacheType.F16 && nHeads % nKvHeads == 0 && CanShareKv(headDim, maxAttend))
+        if (nHeads % nKvHeads == 0 && CanShareKv(headDim, maxAttend))
         {
             var maxHeads = nTok * nKvHeads >= 4 * threads ? 12 : 3; // 12 heads need 96 KB of stack for the scores
             task.UnitsPerKv = (task.HeadsPerKv + maxHeads - 1) / maxHeads;
