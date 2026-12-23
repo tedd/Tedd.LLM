@@ -590,7 +590,8 @@ public sealed class TeddLlmCliTests
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }
 
-    internal static void WriteSyntheticTinyLlamaGguf(string path)
+    /// <summary>Write a small model with random weights. <paramref name="sampling"/> adds general.sampling.* values.</summary>
+    internal static void WriteSyntheticTinyLlamaGguf(string path, params (string Name, float Value)[] sampling)
     {
         const int vocab = 32, embd = 64, ff = 128, nLayers = 2, heads = 2, kvHeads = 1, headDim = 32;
         var tokens = new string[vocab];
@@ -645,7 +646,7 @@ public sealed class TeddLlmCliTests
         bw.Write(0x46554747u);
         bw.Write(3u);
         bw.Write((ulong)tensors.Count);
-        bw.Write(18UL);
+        bw.Write((ulong)(18 + sampling.Length));
 
         KvStr("general.architecture", "llama");
         KvStr("general.name", "synthetic-tiny");
@@ -663,6 +664,7 @@ public sealed class TeddLlmCliTests
         KvU32("tokenizer.ggml.eos_token_id", 2);
         KvU32("tokenizer.ggml.unknown_token_id", 0);
         KvBool("tokenizer.ggml.add_bos_token", true);
+        foreach (var (name, value) in sampling) KvF32("general.sampling." + name, value);
 
         WriteStr("tokenizer.ggml.tokens");
         bw.Write(9u); bw.Write(8u); bw.Write((ulong)tokens.Length);

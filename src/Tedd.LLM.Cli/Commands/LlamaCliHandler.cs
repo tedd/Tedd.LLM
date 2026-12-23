@@ -3,6 +3,7 @@
 using System.Globalization;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
+using Tedd.LLM.Cli.Sampling;
 using Tedd.LLM.Cli.Templates;
 
 namespace Tedd.LLM.Cli.Commands;
@@ -83,6 +84,9 @@ public static class LlamaCliHandler
                 $"tedd-llm: loaded {entry.Name} ({loaded.Weights.Params.ArchitectureName}, {loaded.Weights.Params.BlockCount}L, " +
                 $"{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}) in {loaded.LoadDurationNs / 1e6:F1} ms");
         }
+
+        if (SamplingPreset.Create(opts.KvCache.Compatibility, opts.SamplingArguments) is { } preset)
+            opts.Sampling = preset.CreateFor(loaded);
 
         var useConversation = opts.Conversation ?? (opts.Prompt == null || opts.SingleTurn || !string.IsNullOrEmpty(opts.SystemPrompt) || !string.IsNullOrEmpty(opts.ChatTemplate));
         if (opts.Raw) useConversation = false;
@@ -256,8 +260,8 @@ public static class LlamaCliHandler
                    --device <cpu|none|vulkan> Select execution device
               -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f32; K and V share one type)
               -ctv,--cache-type-v <f32|f16>   Same as -ctk; if both are given, they must be equal
-                   --compat <preset>          Use the KV cache type of: none, ollama, llama.cpp (the last two: f16)
-                                              Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat
+                   --compat <preset>          Use the KV cache type (f16) and the sampling defaults of another tool: ollama, llama.cpp (default: none)
+                                              KV cache type: -ctk/-ctv has priority, then OLLAMA_KV_CACHE_TYPE, then --compat
 
             Prompt & Conversation:
               -p,  --prompt <text>            Prompt text
@@ -272,7 +276,8 @@ public static class LlamaCliHandler
                    --no-display-prompt        Do not echo raw prompt before completion
                    --think / --no-think       Toggle reasoning mode for Qwen3 / Qwen3.5 / Gemma 4
 
-            Sampling & Structured Output:
+            Sampling & Structured Output (--compat changes the default of --repeat-penalty to 1.0, and with ollama of --top-p to 0.9 and of --min-p to 0;
+            with --compat, sampling values of the model have priority over all defaults):
               -n,  --n-predict <n>            Max tokens to generate (-1 = until EOG/ctx)
               -s,  --seed <n>                 RNG seed (-1 = random)
                    --temp <f>                 Sampling temperature (0 = greedy AVX2 fast path, default: 0.8)

@@ -71,7 +71,11 @@ public static class OllamaCommandHandler
                 Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength})");
         }
 
-        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose) { Lookup = opts.Lookup };
+        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose)
+        {
+            Lookup = opts.Lookup,
+            SamplingPreset = SamplingPreset.Create(opts.KvCache.Compatibility, opts.SamplingArguments)
+        };
         server.Start();
 
         if (!opts.Quiet)
@@ -100,15 +104,16 @@ public static class OllamaCommandHandler
         {
             Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
             Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup,");
-            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, -n <n>, --seed <n>, --system <msg>,");
+            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, --repeat-penalty <f>, -n <n>, --seed <n>, --system <msg>,");
             Console.WriteLine("         -ctk/--cache-type-k <f32|f16>, -ctv/--cache-type-v <f32|f16>, --compat <none|ollama|llama.cpp>");
             PrintKvCacheHelp();
+            PrintSamplingPresetHelp("option");
             return args.Length == 0 ? 1 : 0;
         }
 
         string modelRef = null;
         var promptParts = new List<string>();
-        var sampling = new SamplingParams();
+        var samplingArgs = new SamplingArguments();
         int? ctxSize = null, threads = null, gpuLayers = null;
         string systemPrompt = null;
         var kvArgs = new KvCacheArguments();
@@ -134,8 +139,8 @@ public static class OllamaCommandHandler
                 case "--format":
                 {
                     var f = Next();
-                    if (string.Equals(f, "json", StringComparison.OrdinalIgnoreCase)) sampling.JsonFormat = true;
-                    else if (f.TrimStart().StartsWith('{')) sampling.JsonSchemaText = f;
+                    if (string.Equals(f, "json", StringComparison.OrdinalIgnoreCase)) samplingArgs.Add(true, (s, v) => s.JsonFormat = v);
+                    else if (f.TrimStart().StartsWith('{')) samplingArgs.Add(f, (s, v) => s.JsonSchemaText = v);
                     break;
                 }
                 case "-c": case "--ctx-size": ctxSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
@@ -146,17 +151,17 @@ public static class OllamaCommandHandler
                     gpuLayers = v is "all" or "auto" ? -1 : int.Parse(v, CultureInfo.InvariantCulture);
                     break;
                 }
-                case "--temp": case "--temperature": sampling.Temperature = float.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "--top-k": sampling.TopK = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "--top-p": sampling.TopP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "--min-p": sampling.MinP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "--repeat-penalty": sampling.RepeatPenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "--seed": case "-s": sampling.Seed = long.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-n": case "--num-predict": case "--n-predict": sampling.MaxTokens = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--temp": case "--temperature": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Temperature = v); break;
+                case "--top-k": samplingArgs.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TopK = v); break;
+                case "--top-p": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TopP = v); break;
+                case "--min-p": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MinP = v); break;
+                case "--repeat-penalty": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.RepeatPenalty = v); break;
+                case "--seed": case "-s": samplingArgs.Add(long.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Seed = v); break;
+                case "-n": case "--num-predict": case "--n-predict": samplingArgs.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MaxTokens = v); break;
                 case "--system": case "-sys": systemPrompt = Next(); break;
-                case "--grammar": sampling.GrammarText = Next(); break;
-                case "--grammar-file": sampling.GrammarText = await File.ReadAllTextAsync(Next(), ct); break;
-                case "-j": case "--json-schema": sampling.JsonSchemaText = Next(); break;
+                case "--grammar": samplingArgs.Add(Next(), (s, v) => s.GrammarText = v); break;
+                case "--grammar-file": samplingArgs.Add(await File.ReadAllTextAsync(Next(), ct), (s, v) => s.GrammarText = v); break;
+                case "-j": case "--json-schema": samplingArgs.Add(Next(), (s, v) => s.JsonSchemaText = v); break;
                 default:
                     if (kvArgs.TryConsume(a, Next)) break;
                     if (a.StartsWith('-'))
@@ -174,6 +179,7 @@ public static class OllamaCommandHandler
         }
 
         var kvCache = KvCacheSettings.ResolveFromEnvironment(kvArgs);
+        var samplingPreset = SamplingPreset.Create(kvArgs.Compatibility, samplingArgs);
         var store = new ModelStore();
         var entry = store.Resolve(modelRef);
         if (entry == null)
@@ -201,6 +207,8 @@ public static class OllamaCommandHandler
             mf.ApplyParametersTo(effectiveSampling, ref mfCtx, ref mfGpu, ref mfTh, ref mfBatch);
         }
         // Copy explicit CLI values onto defaults.
+        var sampling = new SamplingParams();
+        samplingArgs.ApplyTo(sampling);
         effectiveSampling.Temperature = sampling.Temperature;
         effectiveSampling.TopK = sampling.TopK;
         effectiveSampling.TopP = sampling.TopP;
@@ -219,6 +227,8 @@ public static class OllamaCommandHandler
         systemPrompt ??= entry.SystemPrompt;
 
         using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache);
+        if (samplingPreset != null)
+            effectiveSampling = samplingPreset.CreateFor(loaded);
         if (verbose)
             Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
 
@@ -273,7 +283,7 @@ public static class OllamaCommandHandler
                     }
                     if (trimmed.StartsWith("/set ", StringComparison.OrdinalIgnoreCase))
                     {
-                        HandleReplSet(trimmed[5..].Trim(), activeSampling, ref activeSystem, ref activeTemplate, ref verbose, ref keepHistory, ref think);
+                        HandleReplSet(trimmed[5..].Trim(), activeSampling, samplingArgs, ref activeSystem, ref activeTemplate, ref verbose, ref keepHistory, ref think);
                         continue;
                     }
                     if (trimmed.StartsWith("/show", StringComparison.OrdinalIgnoreCase))
@@ -313,6 +323,8 @@ public static class OllamaCommandHandler
                         history.Clear();
                         activeSystem = newEntry.SystemPrompt;
                         activeTemplate = newEntry.Template;
+                        if (samplingPreset != null)
+                            activeSampling = samplingPreset.CreateFor(activeModel);
                         Console.Error.WriteLine($"Loaded model '{newEntry.Name}' ({activeModel.Engine.PlacementDescription})");
                         continue;
                     }
@@ -795,6 +807,7 @@ public static class OllamaCommandHandler
     private static void HandleReplSet(
         string arg,
         SamplingParams sampling,
+        SamplingArguments samplingArgs,
         ref string systemPrompt,
         ref string template,
         ref bool verbose,
@@ -804,6 +817,13 @@ public static class OllamaCommandHandler
         var parts = arg.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return;
 
+        // Record the value too: with --compat, /load makes new sampling values for the new model.
+        void Set<T>(T value, Action<SamplingParams, T> assign)
+        {
+            assign(sampling, value);
+            samplingArgs.Add(value, assign);
+        }
+
         switch (parts[0].ToLowerInvariant())
         {
             case "verbose": verbose = true; Console.Error.WriteLine("Set 'verbose' mode."); break;
@@ -812,11 +832,11 @@ public static class OllamaCommandHandler
             case "nohistory": keepHistory = false; Console.Error.WriteLine("Disabled history."); break;
             case "think": think = true; Console.Error.WriteLine("Enabled thinking."); break;
             case "nothink": think = false; Console.Error.WriteLine("Disabled thinking."); break;
-            case "noformat": sampling.JsonFormat = false; sampling.JsonSchemaText = null; Console.Error.WriteLine("Cleared output format."); break;
+            case "noformat": Set(false, (s, v) => { s.JsonFormat = v; s.JsonSchemaText = null; }); Console.Error.WriteLine("Cleared output format."); break;
             case "format":
                 if (parts.Length >= 2 && parts[1].Equals("json", StringComparison.OrdinalIgnoreCase))
                 {
-                    sampling.JsonFormat = true;
+                    Set(true, (s, v) => s.JsonFormat = v);
                     Console.Error.WriteLine("Set format to 'json'.");
                 }
                 break;
@@ -832,8 +852,7 @@ public static class OllamaCommandHandler
                 if (parts.Length < 3) { Console.Error.WriteLine("Usage: /set parameter <name> <value>"); return; }
                 var mf = new ParsedModelfile();
                 mf.AddParameter(parts[1], parts[2]);
-                int? _c = null, _g = null, _t = null, _b = null;
-                mf.ApplyParametersTo(sampling, ref _c, ref _g, ref _t, ref _b);
+                Set(mf.Parameters, (s, v) => ParsedModelfile.ApplySampling(v, s));
                 Console.Error.WriteLine($"Set parameter '{parts[1]}' to '{parts[2]}'");
                 break;
             default:
@@ -871,6 +890,8 @@ public static class OllamaCommandHandler
         Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
         PrintKvCacheHelp();
+        PrintSamplingPresetHelp("request, option such as --temp");
+        Console.WriteLine("          Without --compat, sampling options have no effect here: set the values in each request.");
         Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_NUM_PARALLEL, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE, OLLAMA_ORIGINS");
     }
 
@@ -879,6 +900,13 @@ public static class OllamaCommandHandler
     {
         Console.WriteLine("KV cache: f32 is the default. K and V share one type, so one of -ctk/-ctv is enough. --compat ollama and --compat llama.cpp select f16.");
         Console.WriteLine("          Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat. The Vulkan backend always uses f32.");
+    }
+
+    /// <summary>Explain the sampling defaults of --compat in the short help of run and serve/server.</summary>
+    private static void PrintSamplingPresetHelp(string firstSources)
+    {
+        Console.WriteLine("Sampling: --compat also selects the defaults of the other tool: repeat penalty 1.0, and for ollama top_p 0.9 and min_p 0.");
+        Console.WriteLine($"          With --compat, the priority is: {firstSources}, Modelfile, GGUF file, then these defaults.");
     }
 
     internal static void PrintCliPullProgress(PullProgress p)

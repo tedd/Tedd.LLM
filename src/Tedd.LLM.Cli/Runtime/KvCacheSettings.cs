@@ -1,5 +1,5 @@
 // Purpose: KV cache type selection shared by every command that loads a model (llama-cli mode, run, serve/server, bench).
-// Responsibilities: parse --compat, -ctk and -ctv, apply the priority option > OLLAMA_KV_CACHE_TYPE > preset > F32, and report when the active backend does not use the requested type.
+// Responsibilities: parse --compat (SamplingPreset uses it too), -ctk and -ctv, apply the priority option > OLLAMA_KV_CACHE_TYPE > preset > F32, and report when the active backend does not use the requested type.
 // Design intent: resolution does no I/O and receives the environment value as a parameter. The preset-to-type mapping stays in LlmEngineOptions.
 using Tedd.LLM.Model;
 

@@ -42,7 +42,10 @@ public sealed class LlamaCliOptions
     public string Host { get; set; }
     public int? Port { get; set; }
     public string ApiKey { get; set; }
-    public SamplingParams Sampling { get; } = new();
+    /// <summary>The defaults of Tedd.LLM with <see cref="SamplingArguments"/>. A command with a <see cref="SamplingPreset"/> replaces them after it loads the model.</summary>
+    public SamplingParams Sampling { get; set; } = new();
+    /// <summary>The sampling options of the command line without any defaults.</summary>
+    public SamplingArguments SamplingArguments { get; } = new();
     public KvCacheArguments KvCache { get; } = new();
 
     public static LlamaCliOptions Parse(string[] args, int startIndex = 0)
@@ -156,50 +159,50 @@ public sealed class LlamaCliOptions
 
                 // Generation & sampling
                 case "-n": case "--predict": case "--n-predict": case "--num-predict":
-                    opt.Sampling.MaxTokens = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MaxTokens = v); break;
                 case "-s": case "--seed":
-                    opt.Sampling.Seed = long.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(long.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Seed = v); break;
                 case "--temp": case "--temperature":
-                    opt.Sampling.Temperature = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Temperature = v); break;
                 case "--top-k":
-                    opt.Sampling.TopK = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TopK = v); break;
                 case "--top-p":
-                    opt.Sampling.TopP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TopP = v); break;
                 case "--min-p":
-                    opt.Sampling.MinP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MinP = v); break;
                 case "--typical": case "--typical-p":
-                    opt.Sampling.TypicalP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TypicalP = v); break;
                 case "--repeat-penalty":
-                    opt.Sampling.RepeatPenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.RepeatPenalty = v); break;
                 case "--repeat-last-n":
-                    opt.Sampling.RepeatLastN = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.RepeatLastN = v); break;
                 case "--presence-penalty":
-                    opt.Sampling.PresencePenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.PresencePenalty = v); break;
                 case "--frequency-penalty":
-                    opt.Sampling.FrequencyPenalty = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.FrequencyPenalty = v); break;
                 case "--mirostat":
-                    opt.Sampling.Mirostat = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Mirostat = v); break;
                 case "--mirostat-ent": case "--mirostat-tau":
-                    opt.Sampling.MirostatTau = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MirostatTau = v); break;
                 case "--mirostat-lr": case "--mirostat-eta":
-                    opt.Sampling.MirostatEta = float.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    opt.SamplingArguments.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MirostatEta = v); break;
                 case "-r": case "--reverse-prompt": case "--stop":
-                    opt.Sampling.StopSequences.Add(UnescapeIfNeeded(Next(), opt.Escape)); break;
+                    opt.SamplingArguments.Add(UnescapeIfNeeded(Next(), opt.Escape), (s, v) => s.StopSequences.Add(v)); break;
                 case "--grammar":
-                    opt.Sampling.GrammarText = Next(); break;
+                    opt.SamplingArguments.Add(Next(), (s, v) => s.GrammarText = v); break;
                 case "--grammar-file":
-                    opt.Sampling.GrammarText = File.ReadAllText(Next()); break;
+                    opt.SamplingArguments.Add(File.ReadAllText(Next()), (s, v) => s.GrammarText = v); break;
                 case "-j": case "--json-schema":
-                    opt.Sampling.JsonSchemaText = Next(); break;
+                    opt.SamplingArguments.Add(Next(), (s, v) => s.JsonSchemaText = v); break;
                 case "-jf": case "--json-schema-file":
-                    opt.Sampling.JsonSchemaText = File.ReadAllText(Next()); break;
+                    opt.SamplingArguments.Add(File.ReadAllText(Next()), (s, v) => s.JsonSchemaText = v); break;
                 case "--format":
                 {
                     var f = Next();
                     if (string.Equals(f, "json", StringComparison.OrdinalIgnoreCase))
-                        opt.Sampling.JsonFormat = true;
+                        opt.SamplingArguments.Add(true, (s, v) => s.JsonFormat = v);
                     else if (f.TrimStart().StartsWith('{'))
-                        opt.Sampling.JsonSchemaText = f;
+                        opt.SamplingArguments.Add(f, (s, v) => s.JsonSchemaText = v);
                     break;
                 }
 
@@ -223,6 +226,7 @@ public sealed class LlamaCliOptions
                     break;
             }
         }
+        opt.SamplingArguments.ApplyTo(opt.Sampling);
         _ = opt.KvCache.GetExplicitType(); // reject different K and V types
         return opt;
     }

@@ -139,13 +139,13 @@ public static class Program
               tedd-llm server -m <model.gguf> --port 8080         Start llama-server + OpenAI + Ollama API server
               tedd-llm bench -m <model.gguf> -p 512 -n 128 -r 3   Measure prefill (pp) and decode (tg) tok/s
 
-            KV cache options (run, serve, server, bench and llama-cli flags):
-              -ctk, -ctv <f32|f16>                                KV cache type on CPU (default: f32; overrides OLLAMA_KV_CACHE_TYPE)
-              --compat <none|ollama|llama.cpp>                    Use the KV cache type of another runtime (ollama, llama.cpp: f16)
+            Compatibility options (run, serve, server, bench and llama-cli flags):
+              --compat <none|ollama|llama.cpp>                    Use the KV cache type (f16) and, except bench, the sampling defaults of another tool
+              -ctk, -ctv <f32|f16>                                KV cache type on CPU (default: f32; overrides --compat and OLLAMA_KV_CACHE_TYPE)
 
             Drop-in executable aliases:
               Copy or symlink tedd-llm as `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to use their
-              command lines directly. The defaults of tedd-llm do not change.
+              command lines directly. The defaults of tedd-llm do not change, but --compat can change them.
 
             Environment variables:
               OLLAMA_HOST               Server listen host:port (default: 127.0.0.1:11434)

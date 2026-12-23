@@ -39,6 +39,9 @@ public sealed class ApiServer : IAsyncDisposable
     /// <summary>Draft repeated text by n-gram lookup (see <see cref="GenerationRequest.Lookup"/>).</summary>
     public bool Lookup { get; init; } = true;
 
+    /// <summary>Sampling defaults of --compat for the values that a request does not contain, or null for the defaults of Tedd.LLM.</summary>
+    public SamplingPreset SamplingPreset { get; init; }
+
     public ApiServer(ModelManager manager, string host, int port, string apiKey = null, bool verbose = false)
     {
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
@@ -321,7 +324,7 @@ public sealed class ApiServer : IAsyncDisposable
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
 
         // Apply Modelfile defaults underneath request options.
-        var effectiveSampling = MergeModelDefaults(loaded.Entry, root, sampling);
+        var effectiveSampling = MergeModelDefaults(loaded, root, sampling);
         ApplyOllamaFormat(root, effectiveSampling);
 
         // Preload-only request: empty prompt.
@@ -468,7 +471,7 @@ public sealed class ApiServer : IAsyncDisposable
             return;
         }
 
-        var effectiveSampling = MergeModelDefaults(loaded.Entry, root, sampling);
+        var effectiveSampling = MergeModelDefaults(loaded, root, sampling);
         ApplyOllamaFormat(root, effectiveSampling);
 
         var allMessages = new List<ChatMessage>(loaded.Entry.Messages.Count + messages.Count);
@@ -756,8 +759,9 @@ public sealed class ApiServer : IAsyncDisposable
         var messages = ParseMessages(root);
 
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
-        var sampling = ParseOpenAiSampling(root);
-        ApplyOpenAiResponseFormat(root, sampling);
+        var sampling = CreateDefaultSampling(loaded);
+        ApplyOpenAiResponseFormat(root, sampling); // before the grammar of the request, which has priority
+        ParseOpenAiSampling(root, sampling);
 
         string toolsJson = root.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array
             ? toolsEl.GetRawText()
@@ -870,7 +874,7 @@ public sealed class ApiServer : IAsyncDisposable
         var echo = GetBool(root, "echo", false);
 
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
-        var sampling = ParseOpenAiSampling(root);
+        var sampling = ParseOpenAiSampling(root, CreateDefaultSampling(loaded));
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -991,7 +995,7 @@ public sealed class ApiServer : IAsyncDisposable
         var cachePrompt = GetBool(root, "cache_prompt", true);
 
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
-        var sampling = ParseLlamaServerSampling(root);
+        var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
         var genReq = new GenerationRequest
         {
@@ -1060,7 +1064,7 @@ public sealed class ApiServer : IAsyncDisposable
         var suffix = GetString(root, "input_suffix") ?? string.Empty;
         var modelName = GetString(root, "model");
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded);
-        var sampling = ParseLlamaServerSampling(root);
+        var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
         var prompt = $"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>";
         var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling }, null, freshlyLoaded, ct);
@@ -1141,35 +1145,46 @@ public sealed class ApiServer : IAsyncDisposable
         return (s, numCtx, numGpu, numThread, numBatch);
     }
 
-    private static SamplingParams MergeModelDefaults(LocalModelEntry entry, JsonElement requestRoot, SamplingParams requestSampling)
+    private SamplingParams MergeModelDefaults(LoadedModel loaded, JsonElement requestRoot, SamplingParams requestSampling)
     {
-        if (entry.Parameters.Count == 0)
+        if (SamplingPreset == null && loaded.Entry.Parameters.Count == 0)
             return requestSampling;
 
-        var merged = new SamplingParams();
-        int? _c = null, _g = null, _t = null, _b = null;
-        var mf = new ParsedModelfile();
-        foreach (var (k, vals) in entry.Parameters)
-            foreach (var v in vals) mf.AddParameter(k, v);
-        mf.ApplyParametersTo(merged, ref _c, ref _g, ref _t, ref _b);
+        var merged = CreateDefaultSampling(loaded);
+        if (SamplingPreset == null)
+            ParsedModelfile.ApplySampling(loaded.Entry.Parameters, merged);
 
         // Re-apply explicit request options over Modelfile defaults.
         var (finalSampling, _, _, _, _) = ParseOllamaOptions(requestRoot, merged);
         return finalSampling;
     }
 
+    /// <summary>Sampling values of a request that contains none. Without a preset, they do not include the values of the Modelfile.</summary>
+    private SamplingParams CreateDefaultSampling(LoadedModel loaded) => SamplingPreset?.CreateFor(loaded) ?? new SamplingParams();
+
+    /// <summary>Set the output format of a request: a JSON schema, or any JSON. It replaces the grammar and the format of the server options. A grammar in the same request has priority, so read it after this.</summary>
+    private static void SetOutputFormat(SamplingParams s, string schema, bool anyJson = false) =>
+        (s.GrammarText, s.JsonSchemaText, s.JsonFormat) = (null, schema, anyJson);
+
     private static void ApplyOllamaFormat(JsonElement root, SamplingParams s)
     {
         if (!root.TryGetProperty("format", out var fmt)) return;
         if (fmt.ValueKind == JsonValueKind.String && string.Equals(fmt.GetString(), "json", StringComparison.OrdinalIgnoreCase))
-            s.JsonFormat = true;
+            SetOutputFormat(s, null, anyJson: true);
         else if (fmt.ValueKind == JsonValueKind.Object)
-            s.JsonSchemaText = fmt.GetRawText();
+            SetOutputFormat(s, fmt.GetRawText());
     }
 
-    private static SamplingParams ParseOpenAiSampling(JsonElement root)
+    private SamplingParams ParseOpenAiSampling(JsonElement root, SamplingParams s)
     {
-        var s = new SamplingParams();
+        if (SamplingPreset != null)
+        {
+            // The options, the Modelfile and the GGUF file can set each value, so a request must be able to replace each value, as in llama-server.
+            ParseLlamaServerSampling(root, s);
+            if (TryGetInt(root, "max_completion_tokens", out var limit)) s.MaxTokens = limit;
+            return s;
+        }
+
         if (TryGetFloat(root, "temperature", out var temp)) s.Temperature = temp;
         if (TryGetFloat(root, "top_p", out var topP)) s.TopP = topP;
         if (TryGetInt(root, "top_k", out var topK)) s.TopK = topK;
@@ -1190,25 +1205,28 @@ public sealed class ApiServer : IAsyncDisposable
     {
         if (!root.TryGetProperty("response_format", out var rf) || rf.ValueKind != JsonValueKind.Object) return;
         var type = GetString(rf, "type");
-        if (string.Equals(type, "json_object", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(type, "text", StringComparison.OrdinalIgnoreCase))
         {
-            s.JsonFormat = true;
+            (s.JsonSchemaText, s.JsonFormat) = (null, false); // as in llama-server, a grammar of the options stays active
+        }
+        else if (string.Equals(type, "json_object", StringComparison.OrdinalIgnoreCase))
+        {
+            SetOutputFormat(s, null, anyJson: true);
         }
         else if (string.Equals(type, "json_schema", StringComparison.OrdinalIgnoreCase))
         {
             if (rf.TryGetProperty("json_schema", out var js))
             {
                 if (js.ValueKind == JsonValueKind.Object && js.TryGetProperty("schema", out var inner))
-                    s.JsonSchemaText = inner.GetRawText();
+                    SetOutputFormat(s, inner.GetRawText());
                 else if (js.ValueKind == JsonValueKind.Object)
-                    s.JsonSchemaText = js.GetRawText();
+                    SetOutputFormat(s, js.GetRawText());
             }
         }
     }
 
-    private static SamplingParams ParseLlamaServerSampling(JsonElement root)
+    private static SamplingParams ParseLlamaServerSampling(JsonElement root, SamplingParams s)
     {
-        var s = new SamplingParams();
         if (TryGetFloat(root, "temperature", out var temp)) s.Temperature = temp;
         if (TryGetInt(root, "top_k", out var topK)) s.TopK = topK;
         if (TryGetFloat(root, "top_p", out var topP)) s.TopP = topP;
@@ -1225,13 +1243,13 @@ public sealed class ApiServer : IAsyncDisposable
         if (TryGetInt(root, "n_predict", out var np)) s.MaxTokens = np;
         else if (TryGetInt(root, "max_tokens", out var mt)) s.MaxTokens = mt;
 
-        var grammar = GetString(root, "grammar");
-        if (!string.IsNullOrWhiteSpace(grammar)) s.GrammarText = grammar;
         if (root.TryGetProperty("json_schema", out var jsEl))
         {
-            if (jsEl.ValueKind == JsonValueKind.Object) s.JsonSchemaText = jsEl.GetRawText();
-            else if (jsEl.ValueKind == JsonValueKind.String) s.JsonSchemaText = jsEl.GetString();
+            var schema = jsEl.ValueKind == JsonValueKind.Object ? jsEl.GetRawText() : GetString(root, "json_schema");
+            if (!string.IsNullOrWhiteSpace(schema)) SetOutputFormat(s, schema);
         }
+        var grammar = GetString(root, "grammar");
+        if (!string.IsNullOrWhiteSpace(grammar)) s.GrammarText = grammar;
         ReadStopSequences(root, "stop", s.StopSequences);
         return s;
     }
