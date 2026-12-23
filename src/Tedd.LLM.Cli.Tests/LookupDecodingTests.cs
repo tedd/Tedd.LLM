@@ -114,6 +114,28 @@ public sealed class LookupDecodingTests
         if (sampler == "stop") Assert.True(stopped > 0);
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ACancelledGenerationDoesNotChangeTheNextOne(bool lookup) => WithModelsAsync(2, async models =>
+    {
+        var sampling = CreateSampling("greedy", 1);
+        await GenerateAsync(models[0], Repetitive, sampling, lookup);
+        using var cancel = new CancellationTokenSource();
+        var chunks = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GenerationRunner.GenerateAsync(
+            models[0],
+            new GenerationRequest { Prompt = "abcdefg zzzz zzzz zzzz zzzz", Sampling = sampling.Clone(), Lookup = lookup },
+            _ => { if (++chunks == 9) cancel.Cancel(); return Task.CompletedTask; },
+            freshlyLoaded: false,
+            cancel.Token));
+
+        var (actual, _) = await GenerateAsync(models[0], Repetitive, sampling, lookup);
+        var (expected, _) = await GenerateAsync(models[1], Repetitive, sampling, lookup);
+        Assert.Equal(expected.GeneratedTokens, actual.GeneratedTokens);
+        Assert.Equal(expected.CachedPrefixCount, actual.CachedPrefixCount);
+    });
+
     [Fact]
     public void LookupIsAnOption()
     {

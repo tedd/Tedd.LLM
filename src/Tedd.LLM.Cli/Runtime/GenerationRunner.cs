@@ -140,6 +140,9 @@ public static class GenerationRunner
             engine.RewindSequence(seq, commonPrefix);
         }
 
+        // The sequence changes from here on. If this generation is cancelled or fails, the next one must not reuse it.
+        model.CachedTokens = [];
+
         // 3. Chunked prompt prefill.
         var logits = new float[weights.Params.VocabSize];
         var toEval = promptTokens.Length - commonPrefix;
