@@ -110,19 +110,38 @@ engine.ForwardTokens(seq, tokens, logits, computeLogits: true);
 
 `tedd-llm` accepts the usual commands and options of both tools, but some defaults differ. The same model, prompt, and options can therefore give different text.
 
+### Compatibility Presets
+
+`--compat llama.cpp` and `--compat ollama` select the KV cache type and the sampling defaults of the other tool:
+
+```bash
+tedd-llm serve --compat ollama
+tedd-llm -m model.gguf -p "Hello" --compat llama.cpp
+```
+
+| Default | No preset | `--compat llama.cpp` | `--compat ollama` |
+| :--- | :--- | :--- | :--- |
+| KV cache type on the CPU | `f32` | `f16` | `f16` |
+| Repeat penalty | 1.1 | 1.0 (off) | 1.0 (off) |
+| `top_p` / `min_p` | 0.95 / 0.05 | 0.95 / 0.05 | 0.9 / 0 (off) |
+| Sampling values in the GGUF file (`general.sampling.*`) | not used | used | used |
+| Sampling values of the model (Modelfile) | used by `/api/*`; `run` replaces `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, and `num_predict` with its own defaults; not used by `-m`, `/v1/*`, and `/completion` | used | used |
+| Sampling options of `serve` and `server`, such as `--temp` | ignored | defaults for all requests | defaults for all requests |
+
+- **Priority of sampling values:** fields of the HTTP request, then command-line options, the Modelfile, the GGUF file, and the preset. For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. The other tools use this value, and so do the presets. Stop sequences are an exception: those of all sources apply together.
+- **Scope:** `run`, `serve`, `server`, and the llama-cli options use the complete preset. `bench` always selects the most probable token, so it uses only the KV cache type. In the library, `LlmEngineOptions.Compatibility` also selects only the KV cache type.
+- **Limits:** a preset sets values. It does not change the other defaults below, such as the sampler order, and it does not make the output identical to the other tool. Tedd.LLM does not use `general.sampling.sequence` and `general.sampling.xtc_*`, and it has Mirostat 2 but not Mirostat 1. It uses `mirostat` from a Modelfile, but Ollama ignores it. A renamed or symlinked `tedd-llm` does not select a preset.
+
 ### KV Cache Type on the CPU
 
 By default, llama.cpp and Ollama store the attention keys and values (K and V) as `f16`, and Tedd.LLM stores them as `f32`, without rounding. Tedd.LLM also supports `f16`, but no quantized type such as `q8_0`.
 
-Keep `f32` if you have no reason to change it. Select `f16` to halve the memory of the KV cache, or to round K and V in the same way as the other tools.
+Keep `f32` if you have no reason to change it. Select `f16` to halve the memory of the KV cache, or to round K and V in the same way as the other tools. The presets above also select `f16`.
 
 ```bash
-# CPU inference with the KV cache type of the other tool ("ollama" and "llama.cpp" both select f16)
-tedd-llm serve -ngl 0 --compat ollama
-tedd-llm -m model.gguf -p "Hello" -ngl 0 --compat llama.cpp
-
-# Select the type directly. K and V share one type, so one of -ctk and -ctv is enough.
-tedd-llm bench -m model.gguf -ngl 0 -ctk f16
+# CPU inference with f16. K and V share one type, so one of -ctk and -ctv is enough.
+tedd-llm serve -ngl 0 -ctk f16
+tedd-llm -m model.gguf -p "Hello" -ngl 0 -ctk f16
 
 # Or use the Ollama environment variable. PowerShell: $env:OLLAMA_KV_CACHE_TYPE = "f16"; tedd-llm serve -ngl 0
 OLLAMA_KV_CACHE_TYPE=f16 tedd-llm serve -ngl 0
@@ -139,7 +158,6 @@ using var engine = new LlmEngine(weights, new LlmEngineOptions
 
 - **Priority:** `-ctk`/`-ctv`, then `OLLAMA_KV_CACHE_TYPE`, then `--compat`, then `f32`. In the library, `KvCacheType` has priority over `Compatibility`.
 - **Scope:** the type applies to all models of the process, or to one engine in the library. An HTTP request cannot select it. The Vulkan backend always uses `f32`, and the CLI uses Vulkan if it finds a suitable GPU. `-ngl 0` selects the CPU, but `num_gpu` in an `/api/*` request has priority.
-- **`--compat` sets only the KV cache type.** It does not change the other defaults below, and it does not make the output identical to the other tool. A renamed or symlinked `tedd-llm` does not select a preset.
 - **Other types:** `-ctk q8_0` is an error. An unsupported value in `OLLAMA_KV_CACHE_TYPE`, such as `q8_0`, selects `f16` with a warning.
 - **Range:** Tedd.LLM limits `f16` values to ±65504. llama.cpp stores larger values as infinity.
 - **Checkpoints:** `SerializeCheckpoint` always stores K and V as `f16`, so a restored `f32` sequence contains rounded values.
@@ -176,20 +194,16 @@ For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash
 
 | Setting | Tedd.LLM | llama.cpp | Ollama |
 | :--- | :--- | :--- | :--- |
-| Repeat penalty | 1.1 | 1.0 (off) | 1.0 (off) |
-| `top_p` / `min_p` | 0.95 / 0.05 | 0.95 / 0.05 | 0.9 / 0 (off) |
 | Position of temperature in the sampler order | before `min_p` and `top_p` | last | last |
-| Sampling values in the GGUF file (`general.sampling.*`) | not read | used as defaults | used as defaults |
-| Sampling values of the model (Modelfile) | used by `/api/*`; `run` replaces `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, and `num_predict` with its own defaults; not read by `-m`, `/v1/*`, and `/completion` | – | used as defaults |
 | Random generator (the same seed gives different text) | xoshiro256** | MT19937 | MT19937 |
 | Context length | model length, maximum 4,096 | model length, less if the memory is not sufficient | 4,096, 32,768, or 262,144, by VRAM, maximum the model length |
 | Prompt longer than the context | the start is removed without a warning, and the output has at most 1 token | error | the oldest messages of a chat, or the start of the prompt, are removed; some models give an error |
 | Output reaches the context length | stops | stops | discards older tokens and continues; stops with some models, such as Qwen3.5 |
 | Context of the `tg` test in `bench` | the prompt of the `pp` test | empty (`-d` sets a length) | – |
 
-To compare the text of the tools, use greedy decoding without the repeat penalty, which also changes greedy output: `--temp 0 --repeat-penalty 1.0`. For a comparison with `llama-cli`, also add `-st` to both commands: `llama-cli` always applies the chat template to `-p`, and `tedd-llm` applies it only with an option such as `-st`. With random sampling, the text differs even with equal options. For similar probabilities, use `--repeat-penalty 1.0`, and for Ollama also `--top-p 0.9 --min-p 0`. `serve` and `server` ignore these options: set `temperature`, `repeat_penalty`, `top_p`, and `min_p` in each HTTP request instead (for `/api/*`, inside `options`).
+To compare the text of the tools, use greedy decoding with a preset, because the repeat penalty also changes greedy output: `--temp 0 --compat llama.cpp`, or `temperature` 0 in a request to a server with a preset. For a comparison with `llama-cli`, also add `-st` to both commands: `llama-cli` always applies the chat template to `-p`, and `tedd-llm` applies it only with an option such as `-st`. Small numerical differences can still change the text: in a test with 12 prompts for each of the four models and 32 new tokens, the greedy text was equal to that of `llama-server` for 22 of 48 prompts with the preset, and for 4 with only `-ctk f16`. `llama-server` was equal to itself for 21 prompts after a change of its CPU kernels and threads (`-nr -t 4` instead of `-t 2`). With random sampling, the text differs even with a preset.
 
-This table was verified against the sources of llama.cpp b13554 and Ollama v0.40.21, which contains llama.cpp b12973. The Ollama column applies to GGUF models.
+This table and the table of the presets were verified against the sources of llama.cpp b13554 and Ollama v0.40.21, which contains llama.cpp b12973. The Ollama columns apply to GGUF models.
 
 ## Build, Test & Publish
 
