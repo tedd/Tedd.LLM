@@ -66,7 +66,8 @@ public static class OllamaCommandHandler
 
             var keepForever = TimeSpan.FromMilliseconds(-1);
             using var use = manager.GetOrLoad(preloadRef, out var loaded, out _, opts.ContextSize, opts.GpuLayers, opts.Threads, keepForever);
-            manager.DefaultModelName = loaded.Entry.Name;
+            // The name of a model file has no directory, thus it is not sufficient to find a file outside of the working directory.
+            manager.DefaultModelName = store.Resolve(loaded.Entry.Name)?.ModelPath == loaded.Entry.ModelPath ? loaded.Entry.Name : preloadRef;
             if (!opts.Quiet)
                 Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength})");
         }

@@ -1,12 +1,14 @@
 // Purpose: prove that a request cannot lose its model, get the model of another request, or stop the process, also when other requests or the shutdown release the model at the same time.
-// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, token ids from clients, and the memory of idle KV caches without a reusable
-// content.
+// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, the default model of the server, token ids from clients, and the memory of
+// idle KV caches without a reusable content.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Tedd.LLM.Cli.Commands;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
@@ -290,6 +292,48 @@ public sealed class ModelLifetimeTests
             lease.Use.Dispose();
         }
         return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task AServerFindsItsModelOutsideOfTheWorkingDirectory() => WithManagerAsync(async (_, dir) =>
+    {
+        var models = Environment.GetEnvironmentVariable("OLLAMA_MODELS");
+        using var stop = new CancellationTokenSource();
+        try
+        {
+            Environment.SetEnvironmentVariable("OLLAMA_MODELS", Path.Combine(dir, "store"));
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            var url = $"http://127.0.0.1:{port}";
+            var server = Task.Run(() => OllamaCommandHandler.RunServeAsync(["-m", Path.Combine(dir, "a.gguf"), "--port", port.ToString(), "-ngl", "0", "-c", "128", "-t", "2", "-tb", "2", "-q"], true, stop.Token));
+
+            using var http = new HttpClient { Timeout = Limit };
+            string list = null;
+            while (list == null)
+            {
+                await Task.Delay(200);
+                try { list = await http.GetStringAsync(url + "/v1/models"); }
+                catch (HttpRequestException) when (!server.IsCompleted) { }
+            }
+            var (status, body) = await PostAsync(http, url + "/completion", "{\"prompt\":\"abc\",\"n_predict\":4}");
+            Assert.True(status == 200, body);
+
+            // A client can also send the name from the list of models.
+            using var json = JsonDocument.Parse(list);
+            var id = json.RootElement.GetProperty("data")[0].GetProperty("id").GetString();
+            (status, body) = await PostAsync(http, url + "/completion", $"{{\"model\":{JsonSerializer.Serialize(id)},\"prompt\":\"abc\",\"n_predict\":4}}");
+            Assert.True(status == 200, body);
+
+            stop.Cancel();
+            Assert.Equal(0, await server.WaitAsync(Limit));
+        }
+        finally
+        {
+            stop.Cancel();
+            Environment.SetEnvironmentVariable("OLLAMA_MODELS", models);
+        }
     });
 
     // ---- Shutdown ----
