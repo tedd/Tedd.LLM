@@ -2,6 +2,7 @@
 // Responsibilities: compare the fused path bit by bit with the separate Conv1D and DeltaNet steps, and both with a double-precision reference.
 // Design intent: covers head layouts of both paths, token counts around the chunk and history sizes, and state carry-over between calls.
 using Tedd.LLM.Kernels;
+using Tedd.LLM.Model;
 using Xunit;
 
 namespace Tedd.LLM.Tests;
@@ -62,13 +63,24 @@ public sealed unsafe class GatedDeltaNetTests
         return output;
     }
 
-    private static float[] RunCombined(Layer l, Input x, int nTok, int threads)
+    private static float[] RunCombined(Layer l, Input x, int nTok, int threads, int[] savedTokens = null, float[][] savedConv = null, float[][] savedSsm = null)
     {
+        savedTokens ??= [];
+        var savePoints = stackalloc RecurrentSavePoint[savedTokens.Length];
+        var pins = new List<System.Runtime.InteropServices.GCHandle>();
+        for (var i = 0; i < savedTokens.Length; i++)
+        {
+            pins.Add(System.Runtime.InteropServices.GCHandle.Alloc(savedConv[i], System.Runtime.InteropServices.GCHandleType.Pinned));
+            pins.Add(System.Runtime.InteropServices.GCHandle.Alloc(savedSsm[i], System.Runtime.InteropServices.GCHandleType.Pinned));
+            savePoints[i] = new RecurrentSavePoint { Token = savedTokens[i], Conv = (float*)pins[^2].AddrOfPinnedObject(), Ssm = (float*)pins[^1].AddrOfPinnedObject() };
+        }
+
         // The fused path must not need the convolution matrix.
         var conv = CpuTensorOps.FusesDeltaNetConv(l.NK, l.NV, l.D, l.Kernel) ? null : new float[nTok * l.Channels];
         var output = new float[nTok * l.NV * l.D];
         fixed (float* qkv = x.Qkv, z = x.Z, alpha = x.Alpha, beta = x.Beta, cw = l.ConvWeight, a = l.SsmA, dt = l.DtBias, nw = l.NormW, cs = l.ConvState, ss = l.SsmState, c = conv, o = output)
-            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(qkv, cs, cw, c, l.Kernel, z, alpha, beta, a, dt, nw, ss, o, l.NK, l.NV, l.D, nTok, Eps, threads);
+            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(qkv, cs, cw, c, l.Kernel, z, alpha, beta, a, dt, nw, ss, o, l.NK, l.NV, l.D, nTok, Eps, threads, savePoints, savedTokens.Length);
+        foreach (var pin in pins) pin.Free();
         return output;
     }
 
@@ -170,6 +182,52 @@ public sealed unsafe class GatedDeltaNetTests
             AssertSameBits(RunTokenByToken(single, x, nTok), RunCombined(batch, x, nTok, threads: 2), $"output of {nTok} tokens");
             AssertSameBits(single.ConvState, batch.ConvState, $"conv state after {nTok} tokens");
             AssertSameBits(single.SsmState, batch.SsmState, $"DeltaNet state after {nTok} tokens");
+        }
+    }
+
+    [Theory]
+    [InlineData(4, 4, 128, 4)]
+    [InlineData(3, 3, 24, 4)]
+    [InlineData(2, 4, 64, 4)]
+    [InlineData(2, 2, 32, 3)]
+    [InlineData(2, 2, 32, 1)] // No history.
+    public void SavePointsGetTheStateBetweenTwoTokens(int nK, int nV, int d, int kernel)
+    {
+        var rng = new Random(29);
+        foreach (var (nTok, tokens) in new (int, int[])[] { (1, [0, 1]), (3, [1, 2, 3]), (7, [0, 0, 5]), (8, [3, 8]), (33, [0, 1, 2, 5, 32, 32, 33]), (70, [6, 41]), (70, [32, 64]) })
+        {
+            var layer = new Layer(nK, nV, d, kernel, seed: 15 + nTok);
+            var reference = new Layer(layer);
+            var plain = new Layer(layer);
+            var x = NextInput(rng, layer, nTok);
+            var conv = tokens.Select(_ => new float[layer.ConvState.Length]).ToArray();
+            var ssm = tokens.Select(_ => new float[layer.SsmState.Length]).ToArray();
+
+            var output = RunCombined(layer, x, nTok, threads: 3, tokens, conv, ssm);
+
+            // The reference has one call for each interval between two save points.
+            int c = layer.Channels, o = nV * d, from = 0;
+            for (var i = 0; i < tokens.Length; i++)
+            {
+                var to = tokens[i];
+                if (to > from)
+                    RunTokenByToken(reference, new Input(x.Qkv[(from * c)..(to * c)], x.Z[(from * o)..(to * o)], x.Alpha[(from * nV)..(to * nV)], x.Beta[(from * nV)..(to * nV)]), to - from);
+                from = to;
+                AssertSameBits(reference.ConvState, conv[i], $"conv state before token {to} of {nTok}");
+                if (nTok < PackedGemm.MinTokens) AssertSameBits(reference.SsmState, ssm[i], $"DeltaNet state before token {to} of {nTok}");
+                else AssertClose(reference.SsmState, ssm[i], $"DeltaNet state before token {to} of {nTok}");
+            }
+
+            // Save points do not change the result.
+            AssertClose(RunCombined(plain, x, nTok, threads: 3), output, "output");
+            AssertSameBits(plain.ConvState, layer.ConvState, "conv state");
+            AssertClose(plain.SsmState, layer.SsmState, "DeltaNet state");
+        }
+
+        static void AssertClose(float[] expected, float[] actual, string what)
+        {
+            for (var i = 0; i < expected.Length; i++)
+                Assert.True(MathF.Abs(expected[i] - actual[i]) < 1e-5f, $"{what} differs at {i}: {expected[i]:R} vs {actual[i]:R}");
         }
     }
 

@@ -195,18 +195,8 @@ public sealed class LlmSequenceState : IDisposable
             }
             else if (hparams.IsRecurrentLayer[il])
             {
-                if (hparams.Architecture == LlmArchitectureKind.Qwen35)
-                {
-                    var keyDim = hparams.SsmStateSize * hparams.SsmGroupCount;
-                    var valDim = hparams.SsmStateSize * hparams.SsmTimeStepRank;
-                    var convDim = keyDim * 2 + valDim;
-                    ConvStates[il] = new float[convDim * (hparams.SsmConvKernel - 1)];
-                    SsmStates[il] = new float[hparams.SsmTimeStepRank * hparams.SsmStateSize * hparams.SsmStateSize];
-                }
-                else if (hparams.Architecture == LlmArchitectureKind.Lfm2)
-                {
-                    ConvStates[il] = new float[hparams.EmbeddingLength * (hparams.ShortConvLCache - 1)];
-                }
+                if (LlmRecurrentState.ConvLength(hparams, il) is > 0 and var conv) ConvStates[il] = new float[conv];
+                if (LlmRecurrentState.SsmLength(hparams, il) is > 0 and var ssm) SsmStates[il] = new float[ssm];
             }
         }
     }
@@ -235,7 +225,7 @@ public sealed class LlmSequenceState : IDisposable
             throw new ArgumentOutOfRangeException(nameof(newTokenCount));
         if (newTokenCount == TokenCount) return;
         if (Params.HasAnyRecurrentLayer && newTokenCount > 0)
-            throw new InvalidOperationException("Hybrid recurrent sequences cannot partially rewind; fork from a checkpoint or reset to 0.");
+            throw new InvalidOperationException("Hybrid recurrent sequences cannot partially rewind without a saved recurrent state; use a saved state or reset to 0.");
         TokenCount = newTokenCount;
         if (newTokenCount == 0)
         {
@@ -245,6 +235,39 @@ public sealed class LlmSequenceState : IDisposable
                 if (SsmStates[il] != null) Array.Clear(SsmStates[il]);
             }
         }
+    }
+
+    /// <summary>Copy the state of the recurrent layers, so that the sequence can go back to its present length later.</summary>
+    public LlmRecurrentState SaveRecurrentState()
+    {
+        if (GpuSlotId >= 0) throw new NotSupportedException("The recurrent state of a GPU sequence cannot be saved.");
+        var saved = new LlmRecurrentState(Params) { TokenCount = TokenCount };
+        for (var il = 0; il < ConvStates.Length; il++)
+        {
+            ConvStates[il]?.CopyTo(saved.ConvSpan(il));
+            SsmStates[il]?.CopyTo(saved.SsmSpan(il));
+        }
+        return saved;
+    }
+
+    /// <summary>Go back to the position of <paramref name="saved"/>, which must come from the same tokens. This also works for models without recurrent layers.</summary>
+    public void Rewind(LlmRecurrentState saved)
+    {
+        CheckSaved(saved);
+        for (var il = 0; il < ConvStates.Length; il++)
+        {
+            if (ConvStates[il] != null) saved.ConvSpan(il).CopyTo(ConvStates[il]);
+            if (SsmStates[il] != null) saved.SsmSpan(il).CopyTo(SsmStates[il]);
+        }
+        TokenCount = saved.TokenCount;
+    }
+
+    private void CheckSaved(LlmRecurrentState saved)
+    {
+        ArgumentNullException.ThrowIfNull(saved);
+        if (GpuSlotId >= 0) throw new NotSupportedException("A GPU sequence cannot use a saved recurrent state.");
+        if (!ReferenceEquals(saved.Params, Params)) throw new ArgumentException("The recurrent state is from another model.", nameof(saved));
+        if (saved.TokenCount > TokenCount) throw new ArgumentOutOfRangeException(nameof(saved), "The sequence has fewer tokens than the recurrent state.");
     }
 
     /// <summary>Create an independent deep copy of this sequence state (used to fork from shared system prefix).</summary>
@@ -257,14 +280,27 @@ public sealed class LlmSequenceState : IDisposable
             throw new ArgumentOutOfRangeException(nameof(prefixTokens));
         if (Params.HasAnyRecurrentLayer && prefixTokens != TokenCount)
             throw new InvalidOperationException("Hybrid recurrent sequences have no state for a shorter prefix.");
+        return Copy(prefixTokens, null);
+    }
+
+    /// <summary>Create an independent deep copy of the first tokens of this sequence, up to the position of <paramref name="saved"/>.</summary>
+    public LlmSequenceState Fork(LlmRecurrentState saved)
+    {
+        CheckSaved(saved);
+        return Copy(saved.TokenCount, saved);
+    }
+
+    // The recurrent state of the copy comes from `saved`, or from this sequence.
+    private LlmSequenceState Copy(int prefixTokens, LlmRecurrentState saved)
+    {
         var kv = new LlmLayerKvCache[KvLayers.Length];
         var conv = new float[ConvStates.Length][];
         var ssm = new float[SsmStates.Length][];
         for (var il = 0; il < KvLayers.Length; il++)
         {
             if (KvLayers[il] != null) kv[il] = KvLayers[il].Clone(prefixTokens);
-            if (ConvStates[il] != null) conv[il] = (float[])ConvStates[il].Clone();
-            if (SsmStates[il] != null) ssm[il] = (float[])SsmStates[il].Clone();
+            if (ConvStates[il] != null) conv[il] = saved != null ? saved.ConvSpan(il).ToArray() : (float[])ConvStates[il].Clone();
+            if (SsmStates[il] != null) ssm[il] = saved != null ? saved.SsmSpan(il).ToArray() : (float[])SsmStates[il].Clone();
         }
         return new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, kv, conv, ssm);
     }
@@ -350,11 +386,15 @@ public sealed class LlmSequenceState : IDisposable
         }
     }
 
-    /// <summary>Serialize the active prefix up to <paramref name="prefixTokens"/> into a compact FP16 byte snapshot for RAM caching.</summary>
+    /// <summary>
+    /// Serialize the active prefix up to <paramref name="prefixTokens"/> into a compact FP16 byte snapshot for RAM caching. The state of recurrent layers is stored
+    /// without rounding, and exists only for all tokens of the sequence.
+    /// </summary>
     public unsafe byte[] SerializeCheckpoint(int prefixTokens)
     {
         if (prefixTokens < 0 || prefixTokens > TokenCount)
             throw new ArgumentOutOfRangeException(nameof(prefixTokens));
+        CheckSnapshotLength(Params, TokenCount, prefixTokens);
 
         var nLayers = KvLayers.Length;
         Span<int> activeIndices = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
@@ -374,6 +414,9 @@ public sealed class LlmSequenceState : IDisposable
                 totalBytes += 4 + (long)floats * 2 * sizeof(ushort);
             }
         }
+
+        var recurrentOffset = totalBytes;
+        if (prefixTokens > 0) totalBytes += LlmRecurrentState.SnapshotBytes(Params);
 
         // Uninitialized allocation avoids OS/GC zero-fill on LOH buffer immediately overwritten in full (MEM-04).
         var buffer = GC.AllocateUninitializedArray<byte>(checked((int)totalBytes));
@@ -401,7 +444,34 @@ public sealed class LlmSequenceState : IDisposable
                 }
             }
         }
+
+        // Each recurrent layer: [layer index][Conv1D history][DeltaNet matrices], FP32.
+        var rest = span[(int)recurrentOffset..];
+        for (var il = 0; il < nLayers && !rest.IsEmpty; il++)
+        {
+            if (!Params.IsRecurrentLayer[il]) continue;
+            BinaryPrimitives.WriteInt32LittleEndian(rest, il);
+            rest = rest[4..];
+            foreach (var part in new[] { ConvStates[il], SsmStates[il] })
+            {
+                var bytes = MemoryMarshal.AsBytes(part.AsSpan());
+                bytes.CopyTo(rest);
+                rest = rest[bytes.Length..];
+            }
+        }
         return buffer;
+    }
+
+    internal static void CheckSnapshotState(LlmHyperParams hparams, int prefixTokens, long recurrentBytes)
+    {
+        if (prefixTokens > 0 && recurrentBytes != LlmRecurrentState.SnapshotBytes(hparams))
+            throw new InvalidDataException("The snapshot has no state for the recurrent layers of the model.");
+    }
+
+    internal static void CheckSnapshotLength(LlmHyperParams hparams, int tokenCount, int prefixTokens)
+    {
+        if (hparams.HasAnyRecurrentLayer && prefixTokens != tokenCount && prefixTokens != 0)
+            throw new InvalidOperationException("Hybrid recurrent sequences have no state for a shorter prefix.");
     }
 
     /// <summary>Restore a sequence state from a RAM checkpoint produced by <see cref="SerializeCheckpoint"/>.</summary>
@@ -426,11 +496,24 @@ public sealed class LlmSequenceState : IDisposable
         Span<int> layerIndices = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
         Span<int> dataOffsets = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
         var entryCount = 0;
+        var recurrentBytes = 0L;
         var pos = 12;
         while (pos < span.Length)
         {
             var il = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
             pos += 4;
+            if (hparams.IsRecurrentLayer[il])
+            {
+                foreach (var part in new[] { state.ConvStates[il], state.SsmStates[il] })
+                {
+                    var bytes = MemoryMarshal.AsBytes(part.AsSpan());
+                    span.Slice(pos, bytes.Length).CopyTo(bytes);
+                    pos += bytes.Length;
+                    recurrentBytes += bytes.Length;
+                }
+                recurrentBytes += 4;
+                continue;
+            }
             var layer = state.KvLayers[il] ?? throw new InvalidDataException($"Snapshot contains KV for non-KV layer {il}.");
             var floats = prefixTokens * layer.KvDim;
             layerIndices[entryCount] = il;
@@ -438,6 +521,7 @@ public sealed class LlmSequenceState : IDisposable
             entryCount++;
             pos += floats * 4;
         }
+        CheckSnapshotState(hparams, prefixTokens, recurrentBytes);
 
         if (entryCount > 0 && prefixTokens > 0)
         {

@@ -428,6 +428,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             if (slot.K[il] != null)
                 totalBytes += 4 + (long)prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il) * 2 * sizeof(ushort);
         }
+        if (prefixTokens > 0) totalBytes += LlmRecurrentState.SnapshotBytes(_hp);
         var buffer = new byte[checked((int)totalBytes)];
         var span = buffer.AsSpan();
         BinaryPrimitives.WriteUInt32LittleEndian(span[0..4], 0x4B564353u);
@@ -455,7 +456,25 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 pos += floats * 2;
             }
         }
+        for (var il = 0; il < _hp.BlockCount && pos < buffer.Length; il++)
+        {
+            if (!_hp.IsRecurrentLayer[il]) continue;
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), il);
+            pos += 4;
+            foreach (var (part, length) in RecurrentParts(slot, il))
+            {
+                fixed (byte* pBuf = buffer) _ctx.DownloadFromDevice(part, pBuf + pos, (ulong)length);
+                pos += length;
+            }
+        }
         return buffer;
+    }
+
+    // The buffers of a recurrent layer and their size in bytes, in the order of a snapshot.
+    private (VulkanBuffer Buffer, int Length)[] RecurrentParts(GpuSlot slot, int il)
+    {
+        var conv = (slot.Conv[il], LlmRecurrentState.ConvLength(_hp, il) * sizeof(float));
+        return slot.Ssm[il] == null ? [conv] : [conv, (slot.Ssm[il], LlmRecurrentState.SsmLength(_hp, il) * sizeof(float))];
     }
 
     public void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens)
@@ -464,12 +483,27 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         var span = snapshot.AsSpan();
         if (span.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(span[0..4]) != 0x4B564353u)
             throw new InvalidDataException("Invalid GPU KV snapshot header.");
+        if (BinaryPrimitives.ReadInt32LittleEndian(span[4..8]) != prefixTokens || BinaryPrimitives.ReadInt32LittleEndian(span[8..12]) != _hp.BlockCount)
+            throw new InvalidDataException("The snapshot has another token count or layer count.");
         var pos = 12;
+        var recurrentBytes = 0L;
         float[] tmp = [];
         while (pos < span.Length)
         {
             var il = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
             pos += 4;
+            if (_hp.IsRecurrentLayer[il])
+            {
+                foreach (var (part, length) in RecurrentParts(slot, il))
+                {
+                    if (length > span.Length - pos) throw new InvalidDataException("The snapshot is incomplete.");
+                    fixed (byte* pSnap = snapshot) _ctx.UploadToDevice(part, pSnap + pos, (ulong)length);
+                    pos += length;
+                    recurrentBytes += length;
+                }
+                recurrentBytes += 4;
+                continue;
+            }
             var floats = prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il);
             if (tmp.Length < floats) tmp = new float[floats];
             fixed (float* pTmp = tmp)
@@ -484,6 +518,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 pos += floats * 2;
             }
         }
+        LlmSequenceState.CheckSnapshotState(_hp, prefixTokens, recurrentBytes);
     }
 
     private void ZeroRecurrentSlot(GpuSlot slot)

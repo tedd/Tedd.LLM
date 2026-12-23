@@ -66,6 +66,7 @@ public sealed unsafe class LlmEngine : IDisposable
     private float[] _bcx = [];
     private float[] _bx = [];
     private float[] _convOut = [];
+    private LlmRecurrentState[] _saved = []; // States that the running pass must fill.
 
     public LlmWeights Weights => _weights;
     public int MaxContextTokens => _maxContextTokens;
@@ -139,13 +140,23 @@ public sealed unsafe class LlmEngine : IDisposable
         return source.Fork(prefixTokens);
     }
 
+    /// <summary>Copy the first tokens of a sequence, up to the position of <paramref name="saved"/>, into a new one.</summary>
+    public LlmSequenceState ForkSequence(LlmSequenceState source, LlmRecurrentState saved) => source.Fork(saved);
+
+    /// <summary>Go back to the position of <paramref name="saved"/>, which must come from the same tokens.</summary>
+    public void RewindSequence(LlmSequenceState seq, LlmRecurrentState saved) => seq.Rewind(saved);
+
     /// <summary>Rewind a sequence back to <paramref name="newTokenCount"/> tokens.</summary>
     public void RewindSequence(LlmSequenceState seq, int newTokenCount)
     {
         if (IsGpuActive && seq.GpuSlotId >= 0)
         {
-            if (newTokenCount < seq.TokenCount)
-                _gpu.RewindSequenceSlot(seq.GpuSlotId, newTokenCount);
+            if (newTokenCount < 0 || newTokenCount > seq.TokenCount)
+                throw new ArgumentOutOfRangeException(nameof(newTokenCount));
+            if (newTokenCount == seq.TokenCount) return;
+            if (_hp.HasAnyRecurrentLayer && newTokenCount > 0)
+                throw new InvalidOperationException("Hybrid recurrent sequences cannot partially rewind on the GPU; use a checkpoint or reset to 0.");
+            _gpu.RewindSequenceSlot(seq.GpuSlotId, newTokenCount);
             seq.TokenCount = newTokenCount;
             return;
         }
@@ -156,7 +167,10 @@ public sealed unsafe class LlmEngine : IDisposable
     public byte[] SerializeCheckpoint(LlmSequenceState seq, int prefixTokens)
     {
         if (IsGpuActive && seq.GpuSlotId >= 0)
+        {
+            LlmSequenceState.CheckSnapshotLength(_hp, seq.TokenCount, prefixTokens);
             return _gpu.SerializeSlot(seq.GpuSlotId, prefixTokens);
+        }
         return seq.SerializeCheckpoint(prefixTokens);
     }
 
@@ -166,7 +180,12 @@ public sealed unsafe class LlmEngine : IDisposable
         if (IsGpuActive)
         {
             var seq = CreateSequence();
-            _gpu.DeserializeSlot(seq.GpuSlotId, snapshot, prefixTokens);
+            try { _gpu.DeserializeSlot(seq.GpuSlotId, snapshot, prefixTokens); }
+            catch
+            {
+                seq.Dispose();
+                throw;
+            }
             seq.TokenCount = prefixTokens;
             return seq;
         }
@@ -191,6 +210,26 @@ public sealed unsafe class LlmEngine : IDisposable
         CpuWorkerPool.Shared.BeginBurst(threads);
         try { ForwardCpuTokens(seq, tokens, outLogits, computeLogits ? tokens.Length - 1 : tokens.Length, threads); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
+    /// <summary>
+    /// As <see cref="ForwardTokens"/>, and return the recurrent state after each of the <paramref name="savedLengths"/>: token counts of the sequence in ascending
+    /// order, from the count before the call to the count after it. The states are copied during the pass, thus they do not split it. CPU only.
+    /// </summary>
+    public LlmRecurrentState[] ForwardTokensAndSave(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, bool computeLogits, ReadOnlySpan<int> savedLengths)
+    {
+        if (IsGpuActive) throw new NotSupportedException("The recurrent state can be saved on the CPU only.");
+        var saved = new LlmRecurrentState[savedLengths.Length];
+        for (var i = 0; i < saved.Length; i++)
+        {
+            if (savedLengths[i] < (i == 0 ? seq.TokenCount : savedLengths[i - 1]) || savedLengths[i] > seq.TokenCount + tokens.Length)
+                throw new ArgumentOutOfRangeException(nameof(savedLengths), "The lengths must be in ascending order and inside the batch.");
+            saved[i] = new LlmRecurrentState(_hp) { TokenCount = savedLengths[i] };
+        }
+        _saved = saved;
+        try { ForwardTokens(seq, tokens, outLogits, computeLogits); }
+        finally { _saved = []; }
+        return saved;
     }
 
     /// <summary>
@@ -948,9 +987,12 @@ public sealed unsafe class LlmEngine : IDisposable
                 normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, nTok, threads, prologue);
 
             // Single-barrier head-parallel causal Conv1D + SiLU, L2Norm, L1-resident row-outer Gated DeltaNet, and AVX2 Gated RMSNorm!
+            var savePoints = stackalloc RecurrentSavePoint[_saved.Length];
+            for (var i = 0; i < _saved.Length; i++)
+                savePoints[i] = new RecurrentSavePoint { Token = _saved[i].TokenCount - seq.TokenCount, Conv = _saved[i].Conv(il), Ssm = _saved[i].Ssm(il) };
             CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
                 qkvPtr, convStatePtr, convWeight, convOutPtr, kernel, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW,
-                ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads);
+                ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads, savePoints, _saved.Length);
 
             if (firstOut < nTok)
                 CpuTensorOps.MatMul(layer.SsmOut, attnOutPtr + (long)firstOut * valDim, projPtr + (long)firstOut * _hp.EmbeddingLength, nTok - firstOut, threads);
@@ -972,8 +1014,11 @@ public sealed unsafe class LlmEngine : IDisposable
             prologue.RunAll(normPtr, embd, nTok, threads);
             CpuTensorOps.MatMul(layer.ShortConvInProj, normPtr, bcxPtr, nTok, threads);
 
-            for (var t = 0; t < nTok; t++)
+            var save = 0;
+            for (var t = 0; t <= nTok; t++)
             {
+                for (; save < _saved.Length && _saved[save].TokenCount == seq.TokenCount + t; save++) seq.ConvStates[il].CopyTo(_saved[save].ConvSpan(il));
+                if (t == nTok) break;
                 var bcxT = bcxPtr + (long)t * (3 * embd);
                 var bT = bcxT;
                 var cT = bcxT + embd;

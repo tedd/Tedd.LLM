@@ -2550,8 +2550,32 @@ public static unsafe partial class CpuTensorOps
         public float* QkvBatch, ConvState, ConvWeight; // Input of the fused convolution. ConvWeight is null when ConvOutBatch holds the convolved rows.
         public int NKHeads, NVHeads, HeadDim, NTok;
         public float RmsEps, Scale;
+        public RecurrentSavePoint* SavePoints; // In ascending order. The head workers copy the matrices; the caller has copied the Conv1D history.
+        public int SavePointCount;
         private fixed long _pad[8];
         public long ClaimedHeads;
+    }
+
+    /// <summary>
+    /// Copy the Conv1D history that is valid before token <paramref name="token"/> of a batch: the last inputs of each channel, oldest first. Call it before the
+    /// convolution, which overwrites <paramref name="convState"/>.
+    /// </summary>
+    internal static void SaveConvState(float* inputBatch, float* convState, int channels, int kernelSize, int token, float* saved)
+    {
+        var history = kernelSize - 1;
+        for (var k = 0; k < history; k++)
+        {
+            var t = token - history + k;
+            if (t >= 0)
+            {
+                var row = inputBatch + (long)t * channels;
+                for (var c = 0; c < channels; c++) saved[c * history + k] = row[c];
+            }
+            else
+            {
+                for (var c = 0; c < channels; c++) saved[c * history + k] = convState[c * history + token + k];
+            }
+        }
     }
 
     /// <summary>
@@ -2732,7 +2756,7 @@ public static unsafe partial class CpuTensorOps
     //   S'       = D(3) S + sum[i] w(3,i) delta(i) k(i)^T
     // This equals the token-by-token recurrence except for rounding. It reads and writes each state row once per 4 tokens, and the update of one block and
     // the 8 dot products of the next block share that pass. Keys and queries of a block are interleaved per vector: [n / 8][k0 k1 k2 k3 q0 q1 q2 q3][8].
-    private const int GdnBlockTokens = 4;
+    internal const int GdnBlockTokens = 4;
     private const int GdnPanelRows = 2 * GdnBlockTokens;
 
     private struct GdnBlockCoefs
@@ -3154,9 +3178,15 @@ public static unsafe partial class CpuTensorOps
             }
         }
 
-        for (var t0 = 0; t0 < nTok; t0 += maxChunk)
+        var stateBytes = (long)headDim * headDim * sizeof(float);
+        var save = s.SavePoints;
+        var saveEnd = save + s.SavePointCount;
+        int tc;
+        for (var t0 = 0; t0 < nTok; t0 += tc)
         {
-            var tc = Math.Min(maxChunk, nTok - t0);
+            // A chunk ends where the state must be saved.
+            for (; save < saveEnd && save->Token == t0; save++) Buffer.MemoryCopy(m, save->Ssm + (long)hv * headDim * headDim, stateBytes, stateBytes);
+            tc = Math.Min(maxChunk, (save < saveEnd ? save->Token : nTok) - t0);
 
             // Batches below the packed GEMM limit run token by token, so that they keep the bits of single-token decode.
             var blocks = hasAvxFma && headDim % 8 == 0 && nTok >= PackedGemm.MinTokens ? tc / GdnBlockTokens : 0;
@@ -3218,6 +3248,7 @@ public static unsafe partial class CpuTensorOps
                 GatedRmsNorm(outChunk + lt * headDim, s.SsmNormW, s.ZBatch + off, s.AttnOutBatch + off, headDim, rmsEps);
             }
         }
+        for (; save < saveEnd; save++) Buffer.MemoryCopy(m, save->Ssm + (long)hv * headDim * headDim, stateBytes, stateBytes);
 
         if (fused)
             for (var i = 0; i < 3; i++) Interleave3(hist + i * 3, s.ConvState + segments[i] * 3, headDim);
@@ -3308,18 +3339,25 @@ public static unsafe partial class CpuTensorOps
     internal static bool FusesDeltaNetConv(int nKHeads, int nVHeads, int headDim, int kernelSize) =>
         Avx2.IsSupported && Fma.IsSupported && nKHeads == nVHeads && kernelSize == 4 && headDim % 8 == 0 && headDim is >= 16 and <= 512;
 
-    /// <summary>Causal Conv1D + SiLU of q, k and v, L2Norm, Gated DeltaNet, and gated RMSNorm for successive tokens of one sequence.</summary>
+    /// <summary>
+    /// Causal Conv1D + SiLU of q, k and v, L2Norm, Gated DeltaNet, and gated RMSNorm for successive tokens of one sequence. <paramref name="savePoints"/>, in
+    /// ascending order, get the state between two tokens.
+    /// </summary>
     internal static void ConvGatedDeltaNetAndNormBatch(
         float* qkvBatch, float* convState, float* convWeight, float* convOutBatch, int kernelSize,
         float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
-        int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads)
+        int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads,
+        RecurrentSavePoint* savePoints = null, int savePointCount = 0)
     {
+        var channels = (2 * nKHeads + nVHeads) * headDim;
+        for (var i = 0; i < savePointCount; i++) SaveConvState(qkvBatch, convState, channels, kernelSize, savePoints[i].Token, savePoints[i].Conv);
+
         if (!FusesDeltaNetConv(nKHeads, nVHeads, headDim, kernelSize))
         {
-            CausalConv1DBatch(qkvBatch, convState, convWeight, convOutBatch, (2 * nKHeads + nVHeads) * headDim, kernelSize, nTok, applySilu: true, threads);
+            CausalConv1DBatch(qkvBatch, convState, convWeight, convOutBatch, channels, kernelSize, nTok, applySilu: true, threads);
             GatedDeltaNetAndNormBatch(convOutBatch, zBatch, alphaBatch, betaBatch, ssmA, dtBias, ssmNormW, ssmState, attnOutBatch,
-                nKHeads, nVHeads, headDim, nTok, rmsEps, threads);
+                nKHeads, nVHeads, headDim, nTok, rmsEps, threads, savePoints, savePointCount);
             return;
         }
         var task = new GdnBatchTask
@@ -3327,7 +3365,8 @@ public static unsafe partial class CpuTensorOps
             QkvBatch = qkvBatch, ConvState = convState, ConvWeight = convWeight, ZBatch = zBatch, AlphaBatch = alphaBatch, BetaBatch = betaBatch,
             SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch,
             NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok,
-            RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim)
+            RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
+            SavePoints = savePoints, SavePointCount = savePointCount
         };
         RunGdnBatch(&task, threads);
     }
@@ -3336,14 +3375,16 @@ public static unsafe partial class CpuTensorOps
     internal static void GatedDeltaNetAndNormBatch(
         float* convOutBatch, float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
-        int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads)
+        int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads,
+        RecurrentSavePoint* savePoints = null, int savePointCount = 0)
     {
         var task = new GdnBatchTask
         {
             ConvOutBatch = convOutBatch, ZBatch = zBatch, AlphaBatch = alphaBatch, BetaBatch = betaBatch,
             SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch,
             NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok,
-            RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim)
+            RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
+            SavePoints = savePoints, SavePointCount = savePointCount
         };
         RunGdnBatch(&task, threads);
     }
