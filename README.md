@@ -183,7 +183,7 @@ For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash
 | Sampling values of the model (Modelfile) | used by `/api/*`; `run` replaces `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, and `num_predict` with its own defaults; not read by `-m`, `/v1/*`, and `/completion` | – | used as defaults |
 | Random generator (the same seed gives different text) | xoshiro256** | MT19937 | MT19937 |
 | Context length | model length, maximum 4,096 | model length, less if the memory is not sufficient | 4,096, 32,768, or 262,144, by VRAM, maximum the model length |
-| Prompt longer than the context | the start is removed without a warning, and the output has at most 1 token | error | the oldest messages of a chat, or the start of the prompt, are removed |
+| Prompt longer than the context | the start is removed without a warning, and the output has at most 1 token | error | the oldest messages of a chat, or the start of the prompt, are removed; some models give an error |
 | Output reaches the context length | stops | stops | discards older tokens and continues; stops with some models, such as Qwen3.5 |
 | Context of the `tg` test in `bench` | the prompt of the `pp` test | empty (`-d` sets a length) | – |
 
