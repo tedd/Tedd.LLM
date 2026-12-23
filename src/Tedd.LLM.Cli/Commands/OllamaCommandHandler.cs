@@ -65,7 +65,7 @@ public static class OllamaCommandHandler
             }
 
             var keepForever = TimeSpan.FromMilliseconds(-1);
-            var loaded = manager.GetOrLoad(preloadRef, out _, opts.ContextSize, opts.GpuLayers, opts.Threads, keepForever);
+            using var use = manager.GetOrLoad(preloadRef, out var loaded, out _, opts.ContextSize, opts.GpuLayers, opts.Threads, keepForever);
             manager.DefaultModelName = loaded.Entry.Name;
             if (!opts.Quiet)
                 Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength})");

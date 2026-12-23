@@ -1,5 +1,6 @@
 // Purpose: zero-dependency async HTTP/1.1 server supporting Content-Length, Transfer-Encoding: chunked (request & response), NDJSON, SSE, CORS, and Expect: 100-continue.
-// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges and dispatch HTTP requests cleanly to ApiServer.
+// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, dispatch HTTP requests cleanly to ApiServer, and end the running requests before the owner
+// releases the models.
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -165,8 +166,12 @@ public sealed class MiniHttpServer : IAsyncDisposable
     private readonly Func<MiniHttpRequest, MiniHttpResponse, CancellationToken, Task> _handler;
     private readonly string[] _allowedOrigins;
     private readonly CancellationTokenSource _stopCts = new();
+    private readonly HashSet<Task> _running = []; // One task for each open connection. The set is also the lock for its content.
     private Task _acceptLoop;
     private bool _disposed;
+
+    /// <summary>Time that <see cref="StopAsync"/> waits for the running requests. They cannot stop during a forward pass or while a model is loaded.</summary>
+    internal TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     public IPEndPoint BoundEndPoint => (IPEndPoint)_listener.LocalEndpoint;
     public string BaseUrl
@@ -204,6 +209,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_stopCts.Token));
     }
 
+    /// <summary>Cancel the running requests, close the port, and wait until the requests have ended or <see cref="StopTimeout"/> has passed.</summary>
     public async Task StopAsync()
     {
         if (_disposed) return;
@@ -213,6 +219,9 @@ public sealed class MiniHttpServer : IAsyncDisposable
         {
             try { await _acceptLoop; } catch { }
         }
+        Task[] running;
+        lock (_running) running = [.. _running];
+        try { await Task.WhenAll(running).WaitAsync(StopTimeout); } catch { } // Continue after the time limit. The errors of the requests are not important here.
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -228,7 +237,9 @@ public sealed class MiniHttpServer : IAsyncDisposable
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { if (ct.IsCancellationRequested) break; continue; }
 
-            _ = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+            var request = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+            lock (_running) _running.Add(request);
+            _ = request.ContinueWith(r => { lock (_running) _running.Remove(r); }, TaskScheduler.Default);
         }
     }
 
@@ -470,8 +481,8 @@ public sealed class MiniHttpServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (_disposed) return;
+        await StopAsync(); // Before _disposed is set: a disposed server does not stop again.
         _disposed = true;
-        await StopAsync();
         _stopCts.Dispose();
     }
 }

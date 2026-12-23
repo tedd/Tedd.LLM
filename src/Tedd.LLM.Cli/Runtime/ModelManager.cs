@@ -1,5 +1,7 @@
 // Purpose: thread-safe resident model cache for the unified Ollama/OpenAI/llama.cpp HTTP server.
 // Responsibilities: load models on demand, enforce OLLAMA_MAX_LOADED_MODELS & keep_alive eviction, expose /api/ps running models, and support explicit unloading.
+// Design intent: a request gets a model together with its use count, thus no other request can release the model before or during the use. Loads and unloads of one name follow each
+// other, because a second copy of a large model can exhaust the memory; they do not delay the requests for other names.
 using Tedd.LLM.Cli.Models;
 
 namespace Tedd.LLM.Cli.Runtime;
@@ -17,6 +19,8 @@ public sealed class ModelManager : IDisposable
     private readonly bool? _repackWeights;
     private readonly object _gate = new();
     private readonly Dictionary<string, LoadedModel> _loaded = new(StringComparer.OrdinalIgnoreCase);
+    // Names that a thread loads or unloads now. A name is never in both dictionaries.
+    private readonly Dictionary<string, TaskCompletionSource> _changing = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
     private bool _disposed;
 
@@ -25,6 +29,9 @@ public sealed class ModelManager : IDisposable
 
     /// <summary>Simultaneous generations of a model without GPU layers.</summary>
     public int DefaultParallel => LoadedModel.ResolveParallel(_parallel, gpu: false);
+
+    /// <summary>Called before each load, for tests.</summary>
+    internal Action<LocalModelEntry> Loading { get; set; }
 
     public ModelManager(
         ModelStore store,
@@ -50,8 +57,12 @@ public sealed class ModelManager : IDisposable
         _evictionTimer = new Timer(_ => EvictExpired(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
     }
 
-    public LoadedModel GetOrLoad(
+    /// <summary>
+    /// Get a model that stays loaded until the caller disposes the result. The caller must do this before it calls <see cref="Unload"/>, which waits for the end of all uses.
+    /// </summary>
+    public IDisposable GetOrLoad(
         string modelName,
+        out LoadedModel model,
         out bool freshlyLoaded,
         int? numCtx = null,
         int? numGpu = null,
@@ -80,54 +91,96 @@ public sealed class ModelManager : IDisposable
                 effThreads = mfTh;
         }
 
-        LoadedModel toDispose = null;
-        lock (_gate)
+        LoadedModel existing;
+        while (true)
         {
-            if (_loaded.TryGetValue(entry.Name, out var existing))
+            TaskCompletionSource change;
+            lock (_gate)
             {
-                if (existing.MatchesConfig(effCtx, effGpu, effThreads))
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_loaded.TryGetValue(entry.Name, out existing) && IsSameFile(existing.Entry, entry) && existing.MatchesConfig(effCtx, effGpu, effThreads))
                 {
                     existing.Touch(keepAlive);
+                    model = existing;
                     freshlyLoaded = false;
-                    return existing;
+                    return existing.Use();
                 }
-                _loaded.Remove(entry.Name);
-                toDispose = existing;
+                if (!_changing.TryGetValue(entry.Name, out change))
+                {
+                    BeginChange(entry.Name);
+                    break;
+                }
             }
+            change.Task.Wait(); // Then look again: the other request can have loaded a different configuration, or its load failed.
         }
-        toDispose?.DisposeWhenIdle();
 
-        // Evict oldest models if over capacity before allocating new GPU VRAM.
-        List<LoadedModel> evicted = null;
+        try
+        {
+            existing?.DisposeWhenIdle();
+            EvictOldest();
+            Loading?.Invoke(entry);
+            model = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive, _kvCache, _repackWeights, _parallel);
+        }
+        catch
+        {
+            lock (_gate) EndChange(entry.Name);
+            throw;
+        }
+
         lock (_gate)
         {
-            while (_loaded.Count >= _maxLoaded)
+            EndChange(entry.Name);
+            if (!_disposed)
             {
-                var victim = _loaded.Values.OrderBy(m => m.ExpiresAtUtc).First();
-                _loaded.Remove(victim.Entry.Name);
-                evicted ??= [];
-                evicted.Add(victim);
+                _loaded.Add(entry.Name, model);
+                freshlyLoaded = true;
+                return model.Use();
             }
         }
-        if (evicted != null)
-            foreach (var v in evicted) v.DisposeWhenIdle();
+        model.Dispose();
+        throw new ObjectDisposedException(nameof(ModelManager));
+    }
 
-        var loaded = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive, _kvCache, _repackWeights, _parallel);
+    /// <summary>The name of a model file does not contain its directory, thus different files can have the same name.</summary>
+    private static bool IsSameFile(LocalModelEntry a, LocalModelEntry b) =>
+        string.Equals(a.ModelPath, b.ModelPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-        lock (_gate)
+    // The callers of the following two methods hold _gate.
+
+    /// <summary>Remove the name from the loaded models. Requests for it wait until <see cref="EndChange"/>.</summary>
+    private void BeginChange(string name)
+    {
+        _loaded.Remove(name);
+        _changing.Add(name, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+    }
+
+    private void EndChange(string name)
+    {
+        _changing.Remove(name, out var change);
+        change.SetResult();
+    }
+
+    /// <summary>Release a model after <see cref="BeginChange"/>, when its last use has ended.</summary>
+    private void Release(LoadedModel model)
+    {
+        try { model.DisposeWhenIdle(); }
+        finally { lock (_gate) EndChange(model.Entry.Name); }
+    }
+
+    /// <summary>Unload the oldest models until one more is permitted, before its GPU memory is allocated.</summary>
+    private void EvictOldest()
+    {
+        while (true)
         {
-            if (_loaded.TryGetValue(entry.Name, out var raced))
+            LoadedModel victim;
+            lock (_gate)
             {
-                loaded.Dispose();
-                raced.Touch(keepAlive);
-                freshlyLoaded = false;
-                return raced;
+                if (_loaded.Count < _maxLoaded) return;
+                victim = _loaded.Values.MinBy(m => m.ExpiresAtUtc);
+                BeginChange(victim.Entry.Name);
             }
-            _loaded[entry.Name] = loaded;
+            Release(victim);
         }
-
-        freshlyLoaded = true;
-        return loaded;
     }
 
     public bool Unload(string modelName)
@@ -147,11 +200,11 @@ public sealed class ModelManager : IDisposable
                 catch { }
             }
             if (victim != null)
-                _loaded.Remove(victim.Entry.Name);
+                BeginChange(victim.Entry.Name);
         }
 
         if (victim == null) return false;
-        victim.DisposeWhenIdle();
+        Release(victim);
         return true;
     }
 
@@ -161,7 +214,8 @@ public sealed class ModelManager : IDisposable
             return _loaded.Values.ToList();
     }
 
-    private void EvictExpired()
+    /// <summary>Unload the models that no request has used during their keep-alive time. The timer calls this.</summary>
+    internal void EvictExpired()
     {
         var now = DateTimeOffset.UtcNow;
         List<LoadedModel> expired = null;
@@ -176,24 +230,24 @@ public sealed class ModelManager : IDisposable
                 }
             }
             if (expired != null)
-                foreach (var m in expired) _loaded.Remove(m.Entry.Name);
+                foreach (var m in expired) BeginChange(m.Entry.Name);
         }
         if (expired != null)
-            foreach (var m in expired) m.DisposeWhenIdle();
+            foreach (var m in expired) Release(m);
     }
 
-
+    /// <summary>Release all models. A model that is in use after a time limit, or that is still being loaded, is released later by the request that uses or loads it.</summary>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _evictionTimer.Dispose();
         List<LoadedModel> all;
         lock (_gate)
         {
+            if (_disposed) return;
+            _disposed = true;
             all = _loaded.Values.ToList();
             _loaded.Clear();
         }
+        _evictionTimer.Dispose();
         foreach (var m in all) m.Dispose();
     }
 }

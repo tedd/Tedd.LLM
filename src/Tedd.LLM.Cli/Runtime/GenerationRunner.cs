@@ -146,6 +146,7 @@ public static class GenerationRunner
         Stopwatch ppSw = null;
         void PrefillChunk()
         {
+            ct.ThrowIfCancellationRequested(); // Here too, because the request can have waited for the chunks of other requests.
             if (slot == null)
             {
                 ppSw = Stopwatch.StartNew();

@@ -1,5 +1,5 @@
 // Purpose: live loaded model wrapper owning LlmWeights, LlmEngine (+ optional Vulkan GPU backend), the KV cache slots, and the engine scheduler.
-// Responsibilities: select the number of simultaneous generations, stay alive while a generation uses the model, track load latency & keep-alive expiration, and cleanly dispose native Vulkan/mmap handles.
+// Responsibilities: select the number of simultaneous generations, stay alive until the last use of the model ends, track load latency & keep-alive expiration, and cleanly dispose native Vulkan/mmap handles.
 using System.Diagnostics;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Model;
@@ -27,9 +27,14 @@ public sealed class LoadedModel : IDisposable
     internal SequenceSlots Slots { get; }
     internal EngineScheduler Scheduler { get; }
 
+    /// <summary>Time that <see cref="Dispose"/> waits for the end of the last use.</summary>
+    private static readonly TimeSpan DisposeLimit = TimeSpan.FromSeconds(2);
+
     private readonly object _useGate = new();
+    private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _users;
     private bool _trimming;
+    private bool _closing; // The last use releases the model.
     private bool _disposed;
 
     private LoadedModel(
@@ -147,7 +152,7 @@ public sealed class LoadedModel : IDisposable
     }
 
     /// <summary>Keep the model loaded until the result is disposed.</summary>
-    internal ModelUse Use()
+    internal IDisposable Use()
     {
         lock (_useGate)
         {
@@ -157,16 +162,21 @@ public sealed class LoadedModel : IDisposable
         return new ModelUse(this);
     }
 
-    internal readonly struct ModelUse(LoadedModel model) : IDisposable
+    /// <summary>Only the first call of <see cref="Dispose"/> counts: a request that unloads the model must end its use before the end of its scope.</summary>
+    private sealed class ModelUse(LoadedModel model) : IDisposable
     {
-        public void Dispose()
-        {
-            lock (model._useGate)
-                if (--model._users == 0) Monitor.PulseAll(model._useGate);
-        }
+        private LoadedModel _model = model;
+
+        public void Dispose() => Interlocked.Exchange(ref _model, null)?.EndUse();
     }
 
-    /// <summary>True while at least one generation runs or waits.</summary>
+    private void EndUse()
+    {
+        lock (_useGate) _users--;
+        ReleaseIfUnused();
+    }
+
+    /// <summary>True while at least one request uses the model, or while old KV caches are removed.</summary>
     public bool IsBusy { get { lock (_useGate) return _users > 0; } }
 
     /// <summary>Remove old idle KV caches in the background when they need more memory than one complete context.</summary>
@@ -175,7 +185,7 @@ public sealed class LoadedModel : IDisposable
         if (!Slots.NeedsTrim) return;
         lock (_useGate)
         {
-            if (_disposed || _trimming) return;
+            if (_closing || _trimming) return;
             _trimming = true;
             _users++;
         }
@@ -184,16 +194,41 @@ public sealed class LoadedModel : IDisposable
         finally
         {
             lock (_useGate) _trimming = false;
-            new ModelUse(this).Dispose();
+            EndUse();
         }
     }
 
-    /// <summary>Wait until no generation uses the model, then dispose it.</summary>
-    public void DisposeWhenIdle()
+    /// <summary>Wait until nothing uses the model, then release it. The caller must have ended its own use.</summary>
+    public void DisposeWhenIdle() => Close(Timeout.InfiniteTimeSpan);
+
+    /// <summary>
+    /// Release the model, but never while something uses it: a forward pass that reads released weights stops the process. A pass can take longer than the caller can wait,
+    /// thus the wait has a limit. After it, the end of the last use releases the model.
+    /// </summary>
+    public void Dispose() => Close(DisposeLimit);
+
+    private void Close(TimeSpan limit)
+    {
+        lock (_useGate) _closing = true;
+        ReleaseIfUnused();
+        _released.Task.Wait(limit);
+    }
+
+    private void ReleaseIfUnused()
     {
         lock (_useGate)
-            while (_users > 0) Monitor.Wait(_useGate);
-        Dispose();
+        {
+            if (!_closing || _users > 0 || _disposed) return;
+            _disposed = true; // In the same lock as the test, so that no new use starts between them.
+        }
+        try
+        {
+            Slots.Dispose();
+            Scheduler.Dispose();
+            Engine.Dispose();
+            Weights.Dispose();
+        }
+        finally { _released.SetResult(); }
     }
 
     public bool MatchesConfig(int? requestedCtx, int? requestedGpuLayers, int? requestedThreads)
@@ -274,18 +309,5 @@ public sealed class LoadedModel : IDisposable
     {
         var env = Environment.GetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH");
         return int.TryParse(env, out var v) && v >= 64 ? v : 4096;
-    }
-
-    public void Dispose()
-    {
-        lock (_useGate)
-        {
-            if (_disposed) return;
-            _disposed = true;
-        }
-        Slots.Dispose();
-        Scheduler.Dispose();
-        Engine.Dispose();
-        Weights.Dispose();
     }
 }
