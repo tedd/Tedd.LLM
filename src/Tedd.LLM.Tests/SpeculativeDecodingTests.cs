@@ -140,6 +140,32 @@ public sealed class NgramDrafterTests
 [Collection(WorkerPoolOwnerCollection.Name)]
 public sealed class SpeculativeDecoderTests
 {
+    [Fact]
+    public void PassesOfTheCallerAndOfTheDecoderCanAlternate() => WithModel("llama", GgmlType.Q4_K, engine =>
+    {
+        var rng = new Random(7);
+        var pattern = Enumerable.Range(0, 9).Select(_ => rng.Next(3, 60)).ToArray();
+        var prompt = Enumerable.Range(0, 27).Select(i => pattern[i % pattern.Length]).ToArray();
+        var expected = new float[engine.Weights.Params.VocabSize];
+        var logits = new float[expected.Length];
+        using var plain = engine.CreateSequence();
+        using var seq = engine.CreateSequence();
+        engine.ForwardTokens(plain, prompt, expected);
+        engine.ForwardTokens(seq, prompt, logits);
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0f };
+        for (var i = 0; i < 90; i++)
+        {
+            var token = i % 17 == 16 ? rng.Next(3, 60) : pattern[i % pattern.Length];
+            engine.ForwardTokens(plain, [token], expected);
+            if (i % 5 < 2) decoder.Advance(token, 90 - i);
+            else if (!decoder.AdvanceWithoutPass(token)) engine.ForwardTokens(seq, [token], logits);
+            Assert.True(SameBits(expected, decoder.Logits), $"token {i}");
+        }
+        decoder.Finish();
+        Assert.True(decoder.AcceptedTokens > 0);
+        AssertSameSequence(plain, seq);
+    });
+
     private const int Context = 160;
 
     private static void WithModel(string arch, GgmlType type, Action<LlmEngine> test)

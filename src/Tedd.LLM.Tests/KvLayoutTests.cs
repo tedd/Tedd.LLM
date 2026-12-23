@@ -192,6 +192,48 @@ public sealed unsafe class KvLayoutTests
     }
 
     [Theory]
+    [InlineData("qwen3", KvCacheType.F32)]
+    [InlineData("qwen3", KvCacheType.F16)]
+    [InlineData("qwen35", KvCacheType.F32)]
+    public void AForkOfAPrefixContinuesAsTheOriginal(string arch, KvCacheType type)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"kv-fork-{arch}-{type}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, GgmlType.F32);
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 120, KvCacheType = type });
+            using var seq = engine.CreateSequence();
+            var expected = new float[weights.Params.VocabSize];
+            var actual = new float[expected.Length];
+            var rng = new Random(5);
+            engine.ForwardTokens(seq, Enumerable.Range(0, 90).Select(_ => rng.Next(3, expected.Length)).ToArray(), expected);
+            Assert.Throws<ArgumentOutOfRangeException>(() => engine.ForkSequence(seq, 91));
+            if (weights.Params.HasAnyRecurrentLayer)
+            {
+                Assert.Throws<InvalidOperationException>(() => engine.ForkSequence(seq, 89));
+                return;
+            }
+            foreach (var prefix in new[] { 90, 70, 64, 63, 1 })
+            {
+                using var fork = engine.ForkSequence(seq, prefix);
+                Assert.Equal(prefix, fork.TokenCount);
+                engine.RewindSequence(seq, prefix);
+                foreach (var token in new[] { 7, 9 })
+                {
+                    engine.ForwardTokens(seq, [token], expected);
+                    engine.ForwardTokens(fork, [token], actual);
+                    Assert.True(expected.AsSpan().SequenceEqual(actual), $"prefix {prefix}");
+                }
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
     [InlineData(KvCacheType.F32)]
     [InlineData(KvCacheType.F16)]
     public void SnapshotHasPlainRows(KvCacheType type)

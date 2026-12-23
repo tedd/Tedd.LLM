@@ -1,5 +1,6 @@
 // Purpose: core autoregressive text generation loop with KV prefix caching, streaming UTF-8 decoding, stop-sequence holdback, and Ollama/llama.cpp telemetry.
 // Responsibilities: tokenize prompt, reuse matching KV prefix when safe, prefill in chunks, sample tokens, stream valid UTF-8 pieces, and report exact nanosecond metrics.
+// Design intent: several generations of one model run at the same time. Each one owns its slot and its sampler; only the forward passes go through the EngineScheduler.
 using System.Diagnostics;
 using System.Text;
 using Tedd.LLM.Cli.Sampling;
@@ -44,6 +45,9 @@ public sealed class GenerationResult
 
 public static class GenerationRunner
 {
+    /// <summary>Prompt tokens per engine operation while other generations decode: they wait for one operation per token.</summary>
+    private const int SharedPrefillTokens = 128;
+
     public static async Task<GenerationResult> GenerateAsync(
         LoadedModel model,
         GenerationRequest request,
@@ -52,29 +56,31 @@ public static class GenerationRunner
         CancellationToken ct)
     {
         var totalSw = Stopwatch.StartNew();
-        await model.ExecutionLock.WaitAsync(ct);
+        using var use = model.Use();
+        var promptTokens = TokenizePrompt(model, request);
+        await model.Slots.EnterAsync(ct);
+        SequenceSlot slot = null;
         try
         {
-            return await GenerateLockedAsync(model, request, onTextChunk, freshlyLoaded, totalSw, ct);
+            return await GenerateInSlotAsync(model, request, promptTokens, s => slot = s, onTextChunk, freshlyLoaded, totalSw, ct);
+        }
+        catch when (slot != null && model.Weights.Params.HasAnyRecurrentLayer)
+        {
+            // An attention cache keeps its first rows, thus the prompt stays valid. The state of a recurrent layer does not.
+            slot.Cached = SequenceSlot.Content.Empty;
+            throw;
         }
         finally
         {
-            model.ExecutionLock.Release();
+            model.Slots.Exit(slot);
+            model.TrimIdleCaches();
         }
     }
 
-    private static async Task<GenerationResult> GenerateLockedAsync(
-        LoadedModel model,
-        GenerationRequest request,
-        Func<string, Task> onTextChunk,
-        bool freshlyLoaded,
-        Stopwatch totalSw,
-        CancellationToken ct)
+    private static int[] TokenizePrompt(LoadedModel model, GenerationRequest request)
     {
-        var weights = model.Weights;
-        var tokenizer = weights.Tokenizer;
-        var engine = model.Engine;
-        var maxCtx = engine.MaxContextTokens;
+        var tokenizer = model.Weights.Tokenizer;
+        var maxCtx = model.Engine.MaxContextTokens;
 
         // 1. Tokenize prompt (or prepend Ollama legacy context token IDs).
         var addBos = request.AddBos ?? tokenizer.AddBosDefault;
@@ -105,67 +111,64 @@ public static class GenerationRunner
             Array.Copy(promptTokens, promptTokens.Length - keep, trimmed, 0, keep);
             promptTokens = trimmed;
         }
+        return promptTokens;
+    }
 
-        // 2. Prepare sequence with automatic KV prefix caching.
-        var seq = model.CachedSequence;
-        var cachedTokens = model.CachedTokens ?? [];
-        var commonPrefix = 0;
+    private static async Task<GenerationResult> GenerateInSlotAsync(
+        LoadedModel model,
+        GenerationRequest request,
+        int[] promptTokens,
+        Action<SequenceSlot> onSlot,
+        Func<string, Task> onTextChunk,
+        bool freshlyLoaded,
+        Stopwatch totalSw,
+        CancellationToken ct)
+    {
+        var weights = model.Weights;
+        var tokenizer = weights.Tokenizer;
+        var engine = model.Engine;
+        var scheduler = model.Scheduler;
+        var maxCtx = engine.MaxContextTokens;
 
-        if (request.CachePrompt && seq != null && cachedTokens.Length > 0)
-        {
-            var maxCommon = Math.Min(cachedTokens.Length, promptTokens.Length - 1);
-            while (commonPrefix < maxCommon && cachedTokens[commonPrefix] == promptTokens[commonPrefix])
-                commonPrefix++;
-
-            if (weights.Params.HasAnyRecurrentLayer)
-            {
-                // Recurrent layers (Qwen3.5 / LFM2) can only continue monotonically without partial rewind.
-                if (commonPrefix != cachedTokens.Length || commonPrefix != seq.TokenCount)
-                    commonPrefix = 0;
-            }
-            else if (commonPrefix > seq.TokenCount)
-            {
-                commonPrefix = 0;
-            }
-        }
-
-        if (seq == null)
-        {
-            seq = engine.CreateSequence();
-            model.CachedSequence = seq;
-            commonPrefix = 0;
-        }
-        else if (commonPrefix != seq.TokenCount)
-        {
-            engine.RewindSequence(seq, commonPrefix);
-        }
-
-        // The sequence changes from here on. If this generation is cancelled or fails, the next one must not reuse it.
-        model.CachedTokens = [];
-
-        // 3. Chunked prompt prefill.
+        // 2. Prepare the sampler and the buffers.
         var logits = new float[weights.Params.VocabSize];
-        var toEval = promptTokens.Length - commonPrefix;
         var batchSize = Math.Max(1, request.BatchSize);
-
         var sampling = request.Sampling ?? new SamplingParams();
         var sampler = new TokenSampler(tokenizer, sampling);
         sampler.SeedHistory(promptTokens);
 
-        var ppSw = Stopwatch.StartNew();
-        var offset = commonPrefix;
-        while (offset < promptTokens.Length)
+        // 3. Take a slot with the best cached prefix and evaluate the other prompt tokens in chunks. The slot is selected at the start of the first chunk, not when the
+        // request arrives: a request with the same system prompt can have finished its prefill in the meantime.
+        SequenceSlot slot = null;
+        LlmSequenceState seq = null;
+        int commonPrefix = 0, offset = 0;
+        Stopwatch ppSw = null;
+        void PrefillChunk()
         {
-            ct.ThrowIfCancellationRequested();
-            var chunkLen = Math.Min(batchSize, promptTokens.Length - offset);
-            var isLastChunk = offset + chunkLen == promptTokens.Length;
-            if (isLastChunk)
+            if (slot == null)
+            {
+                ppSw = Stopwatch.StartNew();
+                slot = model.Slots.Take(promptTokens, request.CachePrompt, out commonPrefix);
+                onSlot(slot);
+                seq = slot.Sequence;
+                offset = commonPrefix;
+            }
+            var chunkLen = Math.Min(scheduler.DecoderCount > 0 ? Math.Min(batchSize, SharedPrefillTokens) : batchSize, promptTokens.Length - offset);
+            if (offset + chunkLen == promptTokens.Length)
                 engine.ForwardTokensSelectedLogits(seq, promptTokens.AsSpan(offset, chunkLen), logits, sampler.AcceptedTokens());
             else
                 engine.ForwardTokens(seq, promptTokens.AsSpan(offset, chunkLen), Span<float>.Empty, computeLogits: false);
             offset += chunkLen;
+            if (request.CachePrompt) slot.Cached = new(promptTokens, offset);
         }
+        do
+        {
+            ct.ThrowIfCancellationRequested();
+            await scheduler.RunAsync(PrefillChunk);
+        }
+        while (offset < promptTokens.Length);
         ppSw.Stop();
+        var toEval = promptTokens.Length - commonPrefix;
         var promptEvalNs = (long)(ppSw.Elapsed.TotalSeconds * 1_000_000_000.0);
 
         // 4. Autoregressive decode loop.
@@ -182,7 +185,6 @@ public static class GenerationRunner
         var utf8Decoder = Encoding.UTF8.GetDecoder();
         var tokenByteBuf = new byte[512];
         var charBuf = new char[512];
-        var singleTok = new int[1];
         var generatedTokens = new List<int>(Math.Min(maxGen, 256));
         var fullOutput = new StringBuilder(256);
         var doneReason = "stop";
@@ -190,7 +192,18 @@ public static class GenerationRunner
             ? new SpeculativeDecoder(engine, seq, promptTokens, logits)
             : null;
 
+        // The text goes to the client while the next token is calculated, thus a slow client delays only its own generation.
+        var output = Task.CompletedTask;
+        async Task WriteAsync(string text)
+        {
+            fullOutput.Append(text);
+            if (onTextChunk == null) return;
+            await output;
+            output = onTextChunk(text);
+        }
+
         var evalSw = Stopwatch.StartNew();
+        using var participant = scheduler.Join(seq);
         for (var step = 0; step < maxGen; step++)
         {
             ct.ThrowIfCancellationRequested();
@@ -216,12 +229,7 @@ public static class GenerationRunner
                 {
                     var textPiece = new string(charBuf, 0, charCount);
                     var safe = stopDetector.Push(textPiece);
-                    if (safe.Length > 0)
-                    {
-                        fullOutput.Append(safe);
-                        if (onTextChunk != null)
-                            await onTextChunk(safe);
-                    }
+                    if (safe.Length > 0) await WriteAsync(safe);
                     if (stopDetector.IsStopped)
                     {
                         doneReason = "stop";
@@ -236,14 +244,21 @@ public static class GenerationRunner
                 break;
             }
 
+            // Drafts are useful only while no other generation decodes: a shared batch has one token per sequence.
+            var isAlone = scheduler.DecoderCount == 1;
             if (decoder != null)
             {
-                decoder.Advance(nextTok, maxGen - step - 1, sampler.AcceptedTokens());
-                continue;
+                if (isAlone)
+                {
+                    var remaining = maxGen - step - 1;
+                    await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, sampler.AcceptedTokens()));
+                    continue;
+                }
+                if (decoder.AdvanceWithoutPass(nextTok)) continue;
             }
-            singleTok[0] = nextTok;
-            engine.ForwardTokensSelectedLogits(seq, singleTok, logits, sampler.AcceptedTokens()); // With a grammar, often only a few tokens are possible.
+            await scheduler.DecodeAsync(participant, nextTok, logits, sampler.AcceptedTokens()); // With a grammar, often only a few tokens are possible.
         }
+        participant.Dispose();
         decoder?.Finish();
 
         // Flush any pending multi-byte UTF-8 state and stop-sequence holdback characters.
@@ -251,20 +266,11 @@ public static class GenerationRunner
         if (tailChars > 0 && !stopDetector.IsStopped)
         {
             var safe = stopDetector.Push(new string(charBuf, 0, tailChars));
-            if (safe.Length > 0)
-            {
-                fullOutput.Append(safe);
-                if (onTextChunk != null)
-                    await onTextChunk(safe);
-            }
+            if (safe.Length > 0) await WriteAsync(safe);
         }
         var flushed = stopDetector.Flush();
-        if (flushed.Length > 0)
-        {
-            fullOutput.Append(flushed);
-            if (onTextChunk != null)
-                await onTextChunk(flushed);
-        }
+        if (flushed.Length > 0) await WriteAsync(flushed);
+        await output;
 
         evalSw.Stop();
         var evalNs = (long)(evalSw.Elapsed.TotalSeconds * 1_000_000_000.0);
@@ -275,17 +281,8 @@ public static class GenerationRunner
         for (var i = 0; i < generatedTokens.Count; i++)
             contextTokens[promptTokens.Length + i] = generatedTokens[i];
 
-        if (request.CachePrompt)
-        {
-            // Keep cached token count synced with actual seq.TokenCount (the very last emitted token wasn't forwarded).
-            var synced = new int[seq.TokenCount];
-            Array.Copy(contextTokens, synced, Math.Min(synced.Length, contextTokens.Length));
-            model.CachedTokens = synced;
-        }
-        else
-        {
-            model.CachedTokens = [];
-        }
+        // The last token was sampled, but it is not in the cache.
+        slot.Cached = request.CachePrompt ? new(contextTokens, seq.TokenCount) : SequenceSlot.Content.Empty;
 
         totalSw.Stop();
         var fullText = fullOutput.ToString();

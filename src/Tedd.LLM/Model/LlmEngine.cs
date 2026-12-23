@@ -120,16 +120,23 @@ public sealed unsafe class LlmEngine : IDisposable
     }
 
     /// <summary>Fork an existing sequence state (copies KV/recurrent state on GPU or CPU).</summary>
-    public LlmSequenceState ForkSequence(LlmSequenceState source)
+    public LlmSequenceState ForkSequence(LlmSequenceState source) => ForkSequence(source, source.TokenCount);
+
+    /// <summary>Copy the first <paramref name="prefixTokens"/> tokens of a sequence into a new one. Models with recurrent layers permit only a copy of all tokens.</summary>
+    public LlmSequenceState ForkSequence(LlmSequenceState source, int prefixTokens)
     {
         if (IsGpuActive && source.GpuSlotId >= 0)
         {
+            if (prefixTokens < 0 || prefixTokens > source.TokenCount)
+                throw new ArgumentOutOfRangeException(nameof(prefixTokens));
+            if (_hp.HasAnyRecurrentLayer && prefixTokens != source.TokenCount)
+                throw new InvalidOperationException("Hybrid recurrent sequences have no state for a shorter prefix.");
             var fork = CreateSequence();
-            _gpu.CopySequenceSlot(source.GpuSlotId, fork.GpuSlotId, source.TokenCount);
-            fork.TokenCount = source.TokenCount;
+            _gpu.CopySequenceSlot(source.GpuSlotId, fork.GpuSlotId, prefixTokens);
+            fork.TokenCount = prefixTokens;
             return fork;
         }
-        return source.Fork();
+        return source.Fork(prefixTokens);
     }
 
     /// <summary>Rewind a sequence back to <paramref name="newTokenCount"/> tokens.</summary>

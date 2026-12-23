@@ -957,7 +957,7 @@ public sealed class ApiServer : IAsyncDisposable
         var active = _manager.GetRunningModels().FirstOrDefault();
         await resp.SendJsonAsync(200, new
         {
-            total_slots = 1,
+            total_slots = active?.Parallel ?? _manager.DefaultParallel,
             model_path = active?.Entry.ModelPath ?? _manager.DefaultModelName ?? string.Empty,
             chat_template = active?.Weights.File.GetString("tokenizer.chat_template") ?? string.Empty,
             default_generation_settings = new
@@ -971,16 +971,13 @@ public sealed class ApiServer : IAsyncDisposable
     private async Task HandleLlamaSlotsAsync(MiniHttpResponse resp, CancellationToken ct)
     {
         var active = _manager.GetRunningModels().FirstOrDefault();
-        await resp.SendJsonAsync(200, new[]
+        await resp.SendJsonAsync(200, Enumerable.Range(0, active?.Parallel ?? _manager.DefaultParallel).Select(id => new
         {
-            new
-            {
-                id = 0,
-                n_ctx = active?.ContextLength ?? LoadedModel.GetDefaultContextLength(),
-                is_processing = active != null && active.ExecutionLock.CurrentCount == 0,
-                model = active?.Entry.Name ?? string.Empty
-            }
-        }, JsonOpts, ct);
+            id,
+            n_ctx = active?.ContextLength ?? LoadedModel.GetDefaultContextLength(),
+            is_processing = active != null && active.Slots.All[id].InUse,
+            model = active?.Entry.Name ?? string.Empty
+        }), JsonOpts, ct);
     }
 
     private async Task HandleLlamaCompletionAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)

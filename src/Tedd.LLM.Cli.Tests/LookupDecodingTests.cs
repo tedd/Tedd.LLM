@@ -20,7 +20,7 @@ public sealed class LookupDecodingTests
     private const int Context = 128;
     private const string Repetitive = "abcdefg hijk abcdefg hijk abcdefg";
 
-    private static async Task WithModelsAsync(int count, Func<LoadedModel[], Task> test)
+    internal static async Task WithModelsAsync(int count, Func<LoadedModel[], Task> test, int? parallel = null, int context = Context)
     {
         var dir = Path.Combine(AppContext.BaseDirectory, $"lookup-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -30,7 +30,7 @@ public sealed class LookupDecodingTests
             var path = Path.Combine(dir, "tiny.gguf");
             TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path);
             var entry = new ModelStore(Path.Combine(dir, "models"), discoverOllamaStore: false).Resolve(path);
-            for (var i = 0; i < count; i++) models[i] = LoadedModel.Load(entry, Context, 0, 4, 3, TimeSpan.FromMilliseconds(-1));
+            for (var i = 0; i < count; i++) models[i] = LoadedModel.Load(entry, context, 0, 4, 3, TimeSpan.FromMilliseconds(-1), parallel: parallel);
             await test(models);
         }
         finally
@@ -54,7 +54,7 @@ public sealed class LookupDecodingTests
 
     public static TheoryData<string> Samplers() => ["greedy", "penalties", "seeded", "seeded-penalties", "mirostat", "grammar", "seeded-grammar", "stop", "short", "until-full"];
 
-    private static SamplingParams CreateSampling(string name, int seed)
+    internal static SamplingParams CreateSampling(string name, int seed)
     {
         var s = new SamplingParams { Temperature = 0f, RepeatPenalty = 1f, MaxTokens = 60, Seed = seed };
         switch (name)
@@ -102,8 +102,8 @@ public sealed class LookupDecodingTests
                 Assert.Equal(expected.EvalCount, actual.EvalCount);
                 Assert.Equal(expected.CachedPrefixCount, actual.CachedPrefixCount);
                 Assert.Equal(expected.ContextTokens, actual.ContextTokens);
-                Assert.Equal(models[0].CachedTokens, models[1].CachedTokens);
-                Assert.Equal(models[0].CachedSequence.TokenCount, models[1].CachedSequence.TokenCount);
+                Assert.Equal(models[0].Slots.All.Select(s => s.Cached.Span.ToArray()), models[1].Slots.All.Select(s => s.Cached.Span.ToArray()));
+                Assert.Equal(models[0].Slots.All.Select(s => s.Sequence?.TokenCount), models[1].Slots.All.Select(s => s.Sequence?.TokenCount));
                 Assert.Equal(0, expected.DraftedCount);
                 accepted += actual.DraftAcceptedCount;
                 if (actual.MatchedStop != null && actual.DraftAcceptedCount > 0) stopped++;
@@ -133,7 +133,7 @@ public sealed class LookupDecodingTests
         var (actual, _) = await GenerateAsync(models[0], Repetitive, sampling, lookup);
         var (expected, _) = await GenerateAsync(models[1], Repetitive, sampling, lookup);
         Assert.Equal(expected.GeneratedTokens, actual.GeneratedTokens);
-        Assert.Equal(expected.CachedPrefixCount, actual.CachedPrefixCount);
+        Assert.Equal(actual.ContextTokens, models[0].Slots.All.MaxBy(s => s.LastUse).Cached.Span.ToArray().Append(actual.GeneratedTokens[^1]));
     });
 
     [Fact]

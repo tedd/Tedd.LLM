@@ -13,6 +13,8 @@ public sealed class ModelManager : IDisposable
     private readonly int? _defaultThreads;
     private readonly int? _defaultBatchThreads;
     private readonly KvCacheSettings _kvCache;
+    private readonly int? _parallel;
+    private readonly bool? _repackWeights;
     private readonly object _gate = new();
     private readonly Dictionary<string, LoadedModel> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
@@ -21,13 +23,18 @@ public sealed class ModelManager : IDisposable
     public ModelStore Store => _store;
     public string DefaultModelName { get; set; }
 
+    /// <summary>Simultaneous generations of a model without GPU layers.</summary>
+    public int DefaultParallel => LoadedModel.ResolveParallel(_parallel, gpu: false);
+
     public ModelManager(
         ModelStore store,
         int? defaultCtx = null,
         int? defaultGpuLayers = null,
         int? defaultThreads = null,
         int? defaultBatchThreads = null,
-        KvCacheSettings kvCache = null)
+        KvCacheSettings kvCache = null,
+        int? parallel = null,
+        bool? repackWeights = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _defaultCtx = defaultCtx;
@@ -35,6 +42,8 @@ public sealed class ModelManager : IDisposable
         _defaultThreads = defaultThreads;
         _defaultBatchThreads = defaultBatchThreads;
         _kvCache = kvCache;
+        _parallel = parallel;
+        _repackWeights = repackWeights;
 
         var envMax = Environment.GetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS");
         _maxLoaded = int.TryParse(envMax, out var parsed) && parsed > 0 ? parsed : 1;
@@ -86,7 +95,7 @@ public sealed class ModelManager : IDisposable
                 toDispose = existing;
             }
         }
-        DisposeWhenIdle(toDispose);
+        toDispose?.DisposeWhenIdle();
 
         // Evict oldest models if over capacity before allocating new GPU VRAM.
         List<LoadedModel> evicted = null;
@@ -101,9 +110,9 @@ public sealed class ModelManager : IDisposable
             }
         }
         if (evicted != null)
-            foreach (var v in evicted) DisposeWhenIdle(v);
+            foreach (var v in evicted) v.DisposeWhenIdle();
 
-        var loaded = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive, _kvCache);
+        var loaded = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive, _kvCache, _repackWeights, _parallel);
 
         lock (_gate)
         {
@@ -142,7 +151,7 @@ public sealed class ModelManager : IDisposable
         }
 
         if (victim == null) return false;
-        DisposeWhenIdle(victim);
+        victim.DisposeWhenIdle();
         return true;
     }
 
@@ -160,7 +169,7 @@ public sealed class ModelManager : IDisposable
         {
             foreach (var m in _loaded.Values)
             {
-                if (m.ExpiresAtUtc <= now && m.ExecutionLock.CurrentCount > 0)
+                if (m.ExpiresAtUtc <= now && !m.IsBusy)
                 {
                     expired ??= [];
                     expired.Add(m);
@@ -170,20 +179,9 @@ public sealed class ModelManager : IDisposable
                 foreach (var m in expired) _loaded.Remove(m.Entry.Name);
         }
         if (expired != null)
-            foreach (var m in expired) DisposeWhenIdle(m);
+            foreach (var m in expired) m.DisposeWhenIdle();
     }
 
-    private static void DisposeWhenIdle(LoadedModel model)
-    {
-        if (model == null) return;
-        try
-        {
-            model.ExecutionLock.Wait();
-            model.ExecutionLock.Release();
-        }
-        catch { }
-        model.Dispose();
-    }
 
     public void Dispose()
     {

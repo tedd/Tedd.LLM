@@ -248,18 +248,25 @@ public sealed class LlmSequenceState : IDisposable
     }
 
     /// <summary>Create an independent deep copy of this sequence state (used to fork from shared system prefix).</summary>
-    public LlmSequenceState Fork()
+    public LlmSequenceState Fork() => Fork(TokenCount);
+
+    /// <summary>Create an independent deep copy of the first <paramref name="prefixTokens"/> tokens. Recurrent layers permit only a copy of all tokens.</summary>
+    public LlmSequenceState Fork(int prefixTokens)
     {
+        if (prefixTokens < 0 || prefixTokens > TokenCount)
+            throw new ArgumentOutOfRangeException(nameof(prefixTokens));
+        if (Params.HasAnyRecurrentLayer && prefixTokens != TokenCount)
+            throw new InvalidOperationException("Hybrid recurrent sequences have no state for a shorter prefix.");
         var kv = new LlmLayerKvCache[KvLayers.Length];
         var conv = new float[ConvStates.Length][];
         var ssm = new float[SsmStates.Length][];
         for (var il = 0; il < KvLayers.Length; il++)
         {
-            if (KvLayers[il] != null) kv[il] = KvLayers[il].Clone(TokenCount);
+            if (KvLayers[il] != null) kv[il] = KvLayers[il].Clone(prefixTokens);
             if (ConvStates[il] != null) conv[il] = (float[])ConvStates[il].Clone();
             if (SsmStates[il] != null) ssm[il] = (float[])SsmStates[il].Clone();
         }
-        return new LlmSequenceState(Params, MaxContextTokens, KvCacheType, TokenCount, kv, conv, ssm);
+        return new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, kv, conv, ssm);
     }
 
     private unsafe struct CheckpointTask

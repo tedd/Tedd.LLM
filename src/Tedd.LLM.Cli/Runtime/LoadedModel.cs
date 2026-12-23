@@ -1,5 +1,5 @@
-// Purpose: live loaded model wrapper owning LlmWeights, LlmEngine (+ optional Vulkan GPU backend), KV prefix cache, and concurrency lock.
-// Responsibilities: serialize forward passes safely, reuse KV/recurrent prefixes across turns, track load latency & keep-alive expiration, and cleanly dispose native Vulkan/mmap handles.
+// Purpose: live loaded model wrapper owning LlmWeights, LlmEngine (+ optional Vulkan GPU backend), the KV cache slots, and the engine scheduler.
+// Responsibilities: select the number of simultaneous generations, stay alive while a generation uses the model, track load latency & keep-alive expiration, and cleanly dispose native Vulkan/mmap handles.
 using System.Diagnostics;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Model;
@@ -21,12 +21,15 @@ public sealed class LoadedModel : IDisposable
     public long SizeVramBytes => Engine.IsGpuActive ? Entry.Size : 0;
     public DateTimeOffset ExpiresAtUtc { get; set; }
 
-    public SemaphoreSlim ExecutionLock { get; } = new(1, 1);
+    /// <summary>Generations that can run at the same time. Each one can use the complete <see cref="ContextLength"/>.</summary>
+    public int Parallel => Slots.Count;
 
-    // Prefix cache (must only be touched while holding ExecutionLock).
-    public LlmSequenceState CachedSequence { get; set; }
-    public int[] CachedTokens { get; set; } = [];
+    internal SequenceSlots Slots { get; }
+    internal EngineScheduler Scheduler { get; }
 
+    private readonly object _useGate = new();
+    private int _users;
+    private bool _trimming;
     private bool _disposed;
 
     private LoadedModel(
@@ -39,7 +42,8 @@ public sealed class LoadedModel : IDisposable
         int requestedGpuLayers,
         string gpuDiagnostic,
         long loadDurationNs,
-        DateTimeOffset expiresAtUtc)
+        DateTimeOffset expiresAtUtc,
+        int parallel)
     {
         Entry = entry;
         Weights = weights;
@@ -51,6 +55,8 @@ public sealed class LoadedModel : IDisposable
         GpuDiagnostic = gpuDiagnostic;
         LoadDurationNs = loadDurationNs;
         ExpiresAtUtc = expiresAtUtc;
+        Slots = new SequenceSlots(engine, parallel, maxIdleTokens: contextLength);
+        Scheduler = new EngineScheduler(engine);
     }
 
     public static LoadedModel Load(
@@ -61,7 +67,8 @@ public sealed class LoadedModel : IDisposable
         int? batchThreads = null,
         TimeSpan? keepAlive = null,
         KvCacheSettings kvCache = null,
-        bool? repackWeights = null)
+        bool? repackWeights = null,
+        int? parallel = null)
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
@@ -114,7 +121,7 @@ public sealed class LoadedModel : IDisposable
                 Console.Error.WriteLine(kvNote);
 
             var expiry = ComputeExpiry(keepAlive ?? GetDefaultKeepAlive());
-            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, expiry);
+            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, expiry, ResolveParallel(parallel, engine.IsGpuActive));
         }
         catch
         {
@@ -126,6 +133,68 @@ public sealed class LoadedModel : IDisposable
     /// <summary>LLAMA_ARG_REPACK, as in llama.cpp: a false value keeps only the mapped GGUF weights.</summary>
     private static bool GetDefaultRepack() =>
         Environment.GetEnvironmentVariable("LLAMA_ARG_REPACK")?.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "disabled" or "no");
+
+    /// <summary>
+    /// Simultaneous generations: the option, else OLLAMA_NUM_PARALLEL or LLAMA_ARG_N_PARALLEL, else 4 on the CPU, as in llama-server. A sequence needs memory only when it is used.
+    /// The GPU backend reserves the memory of each sequence, thus its default is 1.
+    /// </summary>
+    internal static int ResolveParallel(int? requested, bool gpu)
+    {
+        if (requested is > 0) return requested.Value;
+        foreach (var name in new[] { "OLLAMA_NUM_PARALLEL", "LLAMA_ARG_N_PARALLEL" })
+            if (int.TryParse(Environment.GetEnvironmentVariable(name), out var n) && n > 0) return n;
+        return gpu ? 1 : 4;
+    }
+
+    /// <summary>Keep the model loaded until the result is disposed.</summary>
+    internal ModelUse Use()
+    {
+        lock (_useGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _users++;
+        }
+        return new ModelUse(this);
+    }
+
+    internal readonly struct ModelUse(LoadedModel model) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (model._useGate)
+                if (--model._users == 0) Monitor.PulseAll(model._useGate);
+        }
+    }
+
+    /// <summary>True while at least one generation runs or waits.</summary>
+    public bool IsBusy { get { lock (_useGate) return _users > 0; } }
+
+    /// <summary>Remove old idle KV caches in the background when they need more memory than one complete context.</summary>
+    internal async void TrimIdleCaches()
+    {
+        if (!Slots.NeedsTrim) return;
+        lock (_useGate)
+        {
+            if (_disposed || _trimming) return;
+            _trimming = true;
+            _users++;
+        }
+        try { await Scheduler.RunAsync(Slots.Trim); }
+        catch (Exception e) { Console.Error.WriteLine("Cannot remove idle KV caches: " + e.Message); }
+        finally
+        {
+            lock (_useGate) _trimming = false;
+            new ModelUse(this).Dispose();
+        }
+    }
+
+    /// <summary>Wait until no generation uses the model, then dispose it.</summary>
+    public void DisposeWhenIdle()
+    {
+        lock (_useGate)
+            while (_users > 0) Monitor.Wait(_useGate);
+        Dispose();
+    }
 
     public bool MatchesConfig(int? requestedCtx, int? requestedGpuLayers, int? requestedThreads)
     {
@@ -209,12 +278,14 @@ public sealed class LoadedModel : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        CachedSequence?.Dispose();
-        CachedSequence = null;
+        lock (_useGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        Slots.Dispose();
+        Scheduler.Dispose();
         Engine.Dispose();
         Weights.Dispose();
-        ExecutionLock.Dispose();
     }
 }

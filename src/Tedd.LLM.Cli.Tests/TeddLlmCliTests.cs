@@ -470,6 +470,14 @@ public sealed class TeddLlmCliTests
                 Assert.True(lcDoc.RootElement.GetProperty("timings").GetProperty("prompt_n").GetInt32() > 0);
             }
 
+            using (var slots = JsonDocument.Parse(await http.GetStringAsync("/slots")))
+            using (var props = JsonDocument.Parse(await http.GetStringAsync("/props")))
+            {
+                Assert.Equal(manager.DefaultParallel, slots.RootElement.GetArrayLength());
+                Assert.Equal(manager.DefaultParallel, props.RootElement.GetProperty("total_slots").GetInt32());
+                Assert.All(slots.RootElement.EnumerateArray(), s => Assert.False(s.GetProperty("is_processing").GetBoolean()));
+            }
+
             // 10. DELETE /api/delete
             using (var delReq = new HttpRequestMessage(HttpMethod.Delete, "/api/delete")
             {

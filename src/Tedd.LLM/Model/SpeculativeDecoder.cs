@@ -64,16 +64,7 @@ public sealed class SpeculativeDecoder
     /// </summary>
     public void Advance(int token, int remaining, ReadOnlySpan<int> accepted = default)
     {
-        _drafter.Append(token);
-        if (_position + 1 < _batchLength && _batch[_position + 1] == token)
-        {
-            _position++;
-            AcceptedTokens++;
-            return;
-        }
-
-        RemoveUnusedTokens();
-        _batch[0] = token;
+        if (AdvanceWithoutPass(token)) return;
         var drafted = _drafter.Draft(_batch.AsSpan(1, Math.Clamp(remaining - 1, 0, _batch.Length - 1)), FixedCost ?? Math.Max(_cost, MinCost));
         // The caller cannot choose a draft that the grammar rejects.
         if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
@@ -82,12 +73,10 @@ public sealed class SpeculativeDecoder
             if (_engine.Weights.Tokenizer.IsEndOfGeneration(_batch[i])) drafted = i - 1;
 
         _batchLength = 1 + drafted;
-        _position = 0;
         DraftedTokens += drafted;
         var start = Stopwatch.GetTimestamp();
         if (drafted == 0)
         {
-            _logits = _singleLogits;
             _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, accepted);
             if (!accepted.IsEmpty) return; // Shorter than a complete pass, thus not a measure for the cost of a draft.
         }
@@ -98,6 +87,28 @@ public sealed class SpeculativeDecoder
             _engine.ForwardTokensAllLogits(_seq, _batch.AsSpan(0, _batchLength), _logits);
         }
         UpdateCost(Stopwatch.GetTimestamp() - start);
+    }
+
+    /// <summary>
+    /// As <see cref="Advance"/>, but never run a pass. Returns true if <see cref="Logits"/> are known already from an accepted draft. Otherwise the caller must append the
+    /// token to the sequence itself and write the logits into the buffer that it gave to the constructor. This lets a caller decode several sequences in one batch.
+    /// </summary>
+    public bool AdvanceWithoutPass(int token)
+    {
+        _drafter.Append(token);
+        if (_position + 1 < _batchLength && _batch[_position + 1] == token)
+        {
+            _position++;
+            AcceptedTokens++;
+            return true;
+        }
+
+        RemoveUnusedTokens();
+        _batch[0] = token;
+        _batchLength = 1;
+        _position = 0;
+        _logits = _singleLogits;
+        return false;
     }
 
     /// <summary>Remove the drafted tokens that the caller did not choose. The sequence is then the same as after token-by-token decoding.</summary>

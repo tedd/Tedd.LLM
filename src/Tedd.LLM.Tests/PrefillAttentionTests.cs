@@ -240,6 +240,28 @@ public sealed unsafe class PrefillAttentionTests
         Assert.True(expected.AsSpan().SequenceEqual(c.Run(threads: 4, gate: gate)));
     }
 
+    [Theory]
+    [InlineData(KvCacheType.F32)]
+    [InlineData(KvCacheType.F16)]
+    public void NaNInACachedValueReachesTheOutputsOfItsKvHead(KvCacheType type)
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        const int position = 4, kvHead = 1, column = 3;
+        var c = new Case(6, 2, 64, 37, 11, 0, type);
+        var element = (position * c.KvDim + kvHead * c.HeadDim + column) * c.ElementSize;
+        if (type == KvCacheType.F16) BitConverter.TryWriteBytes(c.VCache.AsSpan(element), Half.NaN);
+        else BitConverter.TryWriteBytes(c.VCache.AsSpan(element), float.NaN);
+
+        var perToken = c.RunPerToken();
+        var packed = c.Run(threads: 4);
+        for (var i = 0; i < packed.Length; i++)
+        {
+            var expected = i / c.HeadDim % c.Heads / (c.Heads / c.KvHeads) == kvHead && i % c.HeadDim == column;
+            Assert.True(expected == float.IsNaN(perToken[i]), $"per token at {i}: {perToken[i]}");
+            Assert.True(expected == float.IsNaN(packed[i]), $"packed at {i}: {packed[i]}");
+        }
+    }
+
     [Fact]
     public void LargeScoresAndLongRangesMatchTheScalarReference()
     {
