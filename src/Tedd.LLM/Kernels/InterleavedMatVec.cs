@@ -141,8 +141,17 @@ internal static unsafe class InterleavedMatVec
 
     private static void Dwords(byte* src, long rowBytes, int count, byte* dst)
     {
+        var i = 0;
+        for (; i <= count - 4; i += 4, src += 16, dst += 128)
+        {
+            PackedGemm.Transpose4(src, rowBytes, out var v0, out var v1, out var v2, out var v3);
+            Avx.Store(dst, v0);
+            Avx.Store(dst + 32, v1);
+            Avx.Store(dst + 64, v2);
+            Avx.Store(dst + 96, v3);
+        }
         var d = (uint*)dst;
-        for (var i = 0; i < count; i++, src += 4)
+        for (; i < count; i++, src += 4)
             for (var r = 0; r < Rows; r++)
                 *d++ = Unsafe.ReadUnaligned<uint>(src + r * rowBytes);
     }

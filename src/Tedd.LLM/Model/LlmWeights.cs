@@ -175,7 +175,9 @@ public sealed class LlmWeights : IDisposable
         }
     }
 
+    private readonly object _interleaveLock = new();
     private readonly List<GgufTensorInfo> _interleaved = [];
+    private unsafe byte* _interleavedMemory;
     private bool _interleaveDone;
 
     /// <summary>Bytes of private memory that the interleaved copies use.</summary>
@@ -183,91 +185,119 @@ public sealed class LlmWeights : IDisposable
 
     /// <summary>
     /// Copy the projection matrices into the layout of the single-token CPU kernels. The copies need private memory of about the size of the matrices.
-    /// The GGUF rows stay mapped for the embedding lookup and the prefill. If memory is insufficient, the remaining matrices keep only their GGUF rows.
+    /// The GGUF rows stay mapped for the embedding lookup. If memory is insufficient, all matrices keep only their GGUF rows.
     /// </summary>
     internal unsafe void InterleaveForDecode(int threads)
     {
-        lock (_interleaved)
+        lock (_interleaveLock)
         {
             if (_interleaveDone || _disposed) return;
             _interleaveDone = true;
-            try
+
+            List<GgufTensorInfo> tensors = [];
+            void Add(params ReadOnlySpan<GgufTensorInfo> candidates)
             {
-                Interleave(OutputWeight, threads);
-                Interleave(PerLayerModelProj, threads);
-                foreach (var l in Layers)
+                foreach (var t in candidates)
+                    if (t != null && t.Ne2 == 1 && t.Ne3 == 1 && InterleavedMatVec.Supports(t.Type, t.Ne0, t.Ne1) && !tensors.Contains(t))
+                        tensors.Add(t);
+            }
+            foreach (var l in Layers)
+                Add(l.AttnQ, l.AttnK, l.AttnV, l.AttnO, l.FfnGate, l.FfnUp, l.FfnDown,
+                    l.SsmQkv, l.SsmGate, l.SsmAlpha, l.SsmBeta, l.SsmOut,
+                    l.ShortConvInProj, l.ShortConvOutProj, l.PleInpGate, l.PleProj);
+            Add(OutputWeight, PerLayerModelProj);
+            if (tensors.Count == 0) return;
+
+            // One allocation and one dispatch for all tensors: the page faults of the copy then occur in parallel, in blocks of successive pages.
+            var tasks = new InterleaveTask[tensors.Count];
+            long bytes = 0;
+            var units = 0;
+            for (var i = 0; i < tasks.Length; i++)
+            {
+                var t = tensors[i];
+                var k = checked((int)t.Ne0);
+                var panelBytes = InterleavedMatVec.PanelBytes(t.Type, k);
+                var panels = checked((int)(t.Ne1 / InterleavedMatVec.Rows));
+                var unitPanels = (int)Math.Clamp(InterleaveUnitBytes / panelBytes, 1, panels);
+                tasks[i] = new InterleaveTask
                 {
-                    GgufTensorInfo[] projections =
-                    [
-                        l.AttnQ, l.AttnK, l.AttnV, l.AttnO, l.FfnGate, l.FfnUp, l.FfnDown,
-                        l.SsmQkv, l.SsmGate, l.SsmAlpha, l.SsmBeta, l.SsmOut,
-                        l.ShortConvInProj, l.ShortConvOutProj, l.PleInpGate, l.PleProj
-                    ];
-                    foreach (var tensor in projections)
-                        Interleave(tensor, threads);
-                }
+                    Type = t.Type, Source = t.DataPointer, TargetOffset = bytes, RowBytes = t.RowBytes, PanelBytes = panelBytes, K = k,
+                    Panels = panels, UnitPanels = unitPanels, FirstUnit = units
+                };
+                units += (panels + unitPanels - 1) / unitPanels;
+                bytes += (panels * panelBytes + 4095) & ~4095L;
             }
-            catch (OutOfMemoryException)
+
+            byte* memory;
+            try { memory = (byte*)NativeMemory.AlignedAlloc(checked((nuint)bytes), 4096); }
+            catch (OutOfMemoryException) { return; } // All matrices use the GGUF rows.
+            fixed (InterleaveTask* first = tasks)
             {
-                // The matrices without a copy use the GGUF rows.
+                var job = new InterleaveJob { Tasks = first, TaskCount = tasks.Length, Units = units, Memory = memory };
+                CpuWorkerPool.Shared.Run(Math.Clamp(units, 1, Math.Max(1, threads)), &InterleaveWorker, &job, workSharing: true);
             }
+            for (var i = 0; i < tasks.Length; i++)
+            {
+                tensors[i].InterleavedRowBytes = tasks[i].PanelBytes / InterleavedMatVec.Rows;
+                tensors[i].Interleaved = memory + tasks[i].TargetOffset;
+            }
+            _interleavedMemory = memory;
+            _interleaved.AddRange(tensors);
+            InterleavedBytes = bytes;
         }
     }
+
+    private const long InterleaveUnitBytes = 256 * 1024;
 
     private unsafe struct InterleaveTask
     {
         public GgmlType Type;
         public byte* Source;
-        public byte* Target;
+        public long TargetOffset;
         public long RowBytes;
         public long PanelBytes;
         public int K;
         public int Panels;
-        public int Next;
+        public int UnitPanels;
+        public int FirstUnit;
     }
 
-    private unsafe void Interleave(GgufTensorInfo tensor, int threads)
+    private unsafe struct InterleaveJob
     {
-        if (tensor == null || tensor.Interleaved != null || tensor.Ne2 != 1 || tensor.Ne3 != 1 || !InterleavedMatVec.Supports(tensor.Type, tensor.Ne0, tensor.Ne1))
-            return;
-        var k = checked((int)tensor.Ne0);
-        var panels = checked((int)(tensor.Ne1 / InterleavedMatVec.Rows));
-        var panelBytes = InterleavedMatVec.PanelBytes(tensor.Type, k);
-        var target = (byte*)NativeMemory.AlignedAlloc((nuint)(panels * panelBytes), 64);
-        var task = new InterleaveTask
-        {
-            Type = tensor.Type, Source = tensor.DataPointer, Target = target, RowBytes = tensor.RowBytes, PanelBytes = panelBytes, K = k, Panels = panels
-        };
-        CpuWorkerPool.Shared.Run(Math.Clamp(panels / 8, 1, Math.Max(1, threads)), &InterleaveWorker, &task, workSharing: true);
-        tensor.InterleavedRowBytes = panelBytes / InterleavedMatVec.Rows;
-        tensor.Interleaved = target;
-        InterleavedBytes += panels * panelBytes;
-        _interleaved.Add(tensor);
+        public InterleaveTask* Tasks;
+        public int TaskCount;
+        public int Units;
+        public byte* Memory;
+        public int NextUnit;
     }
 
     private static unsafe void InterleaveWorker(int tid, int nThreads, void* state)
     {
-        ref var t = ref *(InterleaveTask*)state;
+        ref var job = ref *(InterleaveJob*)state;
+        var i = 0;
         while (true)
         {
-            var p = Interlocked.Increment(ref t.Next) - 1;
-            if (p >= t.Panels) return;
-            InterleavedMatVec.Interleave(t.Type, t.Source + p * InterleavedMatVec.Rows * t.RowBytes, t.RowBytes, t.K, t.Target + p * t.PanelBytes);
+            var unit = Interlocked.Increment(ref job.NextUnit) - 1;
+            if (unit >= job.Units) return;
+            // The units of one worker only increase.
+            while (i + 1 < job.TaskCount && job.Tasks[i + 1].FirstUnit <= unit) i++;
+            ref var t = ref job.Tasks[i];
+            var p = (unit - t.FirstUnit) * t.UnitPanels;
+            for (var end = Math.Min(t.Panels, p + t.UnitPanels); p < end; p++)
+                InterleavedMatVec.Interleave(t.Type, t.Source + p * InterleavedMatVec.Rows * t.RowBytes, t.RowBytes, t.K, job.Memory + t.TargetOffset + p * t.PanelBytes);
         }
     }
 
     public unsafe void Dispose()
     {
-        lock (_interleaved)
+        lock (_interleaveLock)
         {
             if (_disposed) return;
             _disposed = true;
-            foreach (var tensor in _interleaved)
-            {
-                NativeMemory.AlignedFree(tensor.Interleaved);
-                tensor.Interleaved = null;
-            }
+            foreach (var tensor in _interleaved) tensor.Interleaved = null;
             _interleaved.Clear();
+            NativeMemory.AlignedFree(_interleavedMemory);
+            _interleavedMemory = null;
         }
         File.Dispose();
     }

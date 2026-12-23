@@ -583,7 +583,7 @@ internal static unsafe partial class PackedGemm
 
     /// <summary>Transpose 16 bytes of 8 rows as dwords. Output i holds dword i of each row.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose4(byte* p, long rowBytes, out Vector256<byte> v0, out Vector256<byte> v1, out Vector256<byte> v2, out Vector256<byte> v3)
+    internal static void Transpose4(byte* p, long rowBytes, out Vector256<byte> v0, out Vector256<byte> v1, out Vector256<byte> v2, out Vector256<byte> v3)
     {
         var r4 = p + 4 * rowBytes;
         var r3 = 3 * rowBytes;
