@@ -53,6 +53,11 @@ public static unsafe class CpuTensorOps
         GgmlType type, byte* wPtr, long rowBytes, float* x, BlockQ8_1* q81, BlockQ8_K* q8k,
         float* output, float* bias, int k, int r0, int r1)
     {
+        if (InterleavedMatVec.IsTagged(type))
+        {
+            InterleavedMatVec.MatVecRows(type, wPtr, rowBytes, q81, q8k, output, bias, k, r0, r1);
+            return;
+        }
         if (bias == null)
         {
             switch (type)
@@ -600,6 +605,25 @@ public static unsafe class CpuTensorOps
     // Single MatVec / MatMul (zero-alloc spin-barrier + dynamic work-stealing!)
     // =========================================================================
 
+    /// <summary>The weight rows that a single-token dispatch reads: the interleaved panels when the tensor has them, else the GGUF rows.</summary>
+    private readonly struct WeightRows
+    {
+        public readonly byte* Ptr;
+        public readonly long RowBytes;
+        public readonly GgmlType Type;
+
+        public WeightRows(GgufTensorInfo w, bool interleaved)
+        {
+            Ptr = interleaved ? w.Interleaved : w.DataPointer;
+            RowBytes = interleaved ? w.InterleavedRowBytes : w.RowBytes;
+            Type = interleaved ? InterleavedMatVec.Tagged(w.Type) : w.Type;
+        }
+    }
+
+    private static bool HasInterleaved(GgufTensorInfo w) => w.Interleaved != null && !UseExactFloat32Dot;
+
+    private static WeightRows RowsFor(GgufTensorInfo w, int tokenCount) => new(w, tokenCount == 1 && HasInterleaved(w));
+
     private struct MatVecTask
     {
         public byte* WPtr;
@@ -638,6 +662,7 @@ public static unsafe class CpuTensorOps
         var k = checked((int)weight.Ne0);
         var m = checked((int)weight.Ne1);
         var type = weight.Type;
+        var rows = RowsFor(weight, 1);
         var needsQ8K = NeedsQ8K(type, k);
         var needsQ81 = NeedsQ80(type, k);
 
@@ -664,15 +689,15 @@ public static unsafe class CpuTensorOps
 
                 if (threads <= 1 || m < 64)
                 {
-                    ComputeMatVecRows(type, weight.DataPointer, weight.RowBytes, x, q81, q8k, output, bias, k, 0, m);
+                    ComputeMatVecRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, 0, m);
                 }
                 else
                 {
                     var chunk = m >= 16384 ? 128 : (m >= 2048 ? 64 : 32);
                     var task = new MatVecTask
                     {
-                        WPtr = weight.DataPointer,
-                        RowBytes = weight.RowBytes,
+                        WPtr = rows.Ptr,
+                        RowBytes = rows.RowBytes,
                         X = x,
                         Q81 = q81,
                         Q8K = q8k,
@@ -681,7 +706,7 @@ public static unsafe class CpuTensorOps
                         K = k,
                         M = m,
                         Chunk = chunk,
-                        Type = type,
+                        Type = rows.Type,
                         NextRow = 0
                     };
                     pool.RunOwned(Math.Min(threads, (m + chunk - 1) / chunk), &MatVecWorker, &task, workSharing: true);
@@ -696,7 +721,7 @@ public static unsafe class CpuTensorOps
             {
                 if (needsQ8K) { q8k = pK; GgmlQuant.QuantizeRowQ8_K(x, q8k, k); }
                 else if (needsQ81) { q81 = p1; GgmlQuant.QuantizeRowQ8_1(x, q81, k); }
-                ComputeMatVecRows(type, weight.DataPointer, weight.RowBytes, x, q81, q8k, output, bias, k, 0, m);
+                ComputeMatVecRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, 0, m);
             }
         }
         finally
@@ -1052,11 +1077,14 @@ public static unsafe class CpuTensorOps
 
             var totalRows = mQ + mK + mV;
             var chunk = tokenCount == 1 ? 32 : 16;
+            var rowsQ = RowsFor(wQ, tokenCount);
+            var rowsK = RowsFor(wK, tokenCount);
+            var rowsV = wV != null ? RowsFor(wV, tokenCount) : default;
             var task = new FusedQkvTask
             {
-                Wq = wQ.DataPointer, RbQ = wQ.RowBytes, Tq = wQ.Type, Mq = mQ, Bq = biasQ, OutQ = outQ,
-                Wk = wK.DataPointer, RbK = wK.RowBytes, Tk = wK.Type, Mk = mK, Bk = biasK, OutK = outK,
-                Wv = wV != null ? wV.DataPointer : null, RbV = wV?.RowBytes ?? 0, Tv = wV?.Type ?? GgmlType.F32, Mv = mV, Bv = biasV, OutV = outV,
+                Wq = rowsQ.Ptr, RbQ = rowsQ.RowBytes, Tq = rowsQ.Type, Mq = mQ, Bq = biasQ, OutQ = outQ,
+                Wk = rowsK.Ptr, RbK = rowsK.RowBytes, Tk = rowsK.Type, Mk = mK, Bk = biasK, OutK = outK,
+                Wv = rowsV.Ptr, RbV = rowsV.RowBytes, Tv = rowsV.Type, Mv = mV, Bv = biasV, OutV = outV,
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, K = k, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, NextRow = 0
             };
@@ -1203,12 +1231,16 @@ public static unsafe class CpuTensorOps
 
             var totalRows = m0 + m1 + m2 + m3;
             var chunk = tokenCount == 1 ? 32 : 16;
+            var rows0 = RowsFor(w0, tokenCount);
+            var rows1 = RowsFor(w1, tokenCount);
+            var rows2 = RowsFor(w2, tokenCount);
+            var rows3 = RowsFor(w3, tokenCount);
             var task = new FusedMatMul4Task
             {
-                W0 = w0.DataPointer, Rb0 = w0.RowBytes, T0 = w0.Type, M0 = m0, Out0 = out0,
-                W1 = w1.DataPointer, Rb1 = w1.RowBytes, T1 = w1.Type, M1 = m1, Out1 = out1,
-                W2 = w2.DataPointer, Rb2 = w2.RowBytes, T2 = w2.Type, M2 = m2, Out2 = out2,
-                W3 = w3.DataPointer, Rb3 = w3.RowBytes, T3 = w3.Type, M3 = m3, Out3 = out3,
+                W0 = rows0.Ptr, Rb0 = rows0.RowBytes, T0 = rows0.Type, M0 = m0, Out0 = out0,
+                W1 = rows1.Ptr, Rb1 = rows1.RowBytes, T1 = rows1.Type, M1 = m1, Out1 = out1,
+                W2 = rows2.Ptr, Rb2 = rows2.RowBytes, T2 = rows2.Type, M2 = m2, Out2 = out2,
+                W3 = rows3.Ptr, Rb3 = rows3.RowBytes, T3 = rows3.Type, M3 = m3, Out3 = out3,
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, K = k, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, NextRow = 0
             };
@@ -1268,8 +1300,21 @@ public static unsafe class CpuTensorOps
         if (s.TokenCount == 1)
         {
             var outAct = s.OutAct;
-            float* gBuf = stackalloc float[4];
-            float* uBuf = stackalloc float[4];
+            float* gBuf = stackalloc float[8];
+            float* uBuf = stackalloc float[8];
+            if (InterleavedMatVec.IsTagged(s.TGate))
+            {
+                // r0 and r1 are multiples of 8: the chunk is 32 rows and an interleaved matrix has a multiple of 8 rows.
+                var lastGate = InterleavedMatVec.LastLine(wGate, rbGate, r1);
+                var lastUp = InterleavedMatVec.LastLine(wUp, rbUp, r1);
+                for (var r = r0; r < r1; r += InterleavedMatVec.Rows)
+                {
+                    InterleavedMatVec.Panel(s.TGate, wGate + r * rbGate, lastGate, s.Q81, s.Q8K, k, gBuf);
+                    InterleavedMatVec.Panel(s.TUp, wUp + r * rbUp, lastUp, s.Q81, s.Q8K, k, uBuf);
+                    ApplyAct8(gBuf, uBuf, outAct + r, isGelu);
+                }
+                return;
+            }
             if (s.TGate == s.TUp)
             {
                 switch (s.TGate)
@@ -1701,10 +1746,14 @@ public static unsafe class CpuTensorOps
             }
 
             var chunk = tokenCount == 1 ? 32 : 16;
+            // The worker reads both matrices in the same layout.
+            var interleaved = tokenCount == 1 && HasInterleaved(wGate) && HasInterleaved(wUp);
+            var rowsGate = new WeightRows(wGate, interleaved);
+            var rowsUp = new WeightRows(wUp, interleaved);
             var task = new FusedGateUpTask
             {
-                WGate = wGate.DataPointer, RbGate = wGate.RowBytes, TGate = wGate.Type,
-                WUp = wUp.DataPointer, RbUp = wUp.RowBytes, TUp = wUp.Type,
+                WGate = rowsGate.Ptr, RbGate = rowsGate.RowBytes, TGate = rowsGate.Type,
+                WUp = rowsUp.Ptr, RbUp = rowsUp.RowBytes, TUp = rowsUp.Type,
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, OutAct = outAct,
                 K = k, M = m, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK,

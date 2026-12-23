@@ -11,7 +11,7 @@ namespace Tedd.LLM.Tests;
 
 public sealed unsafe class PackedGemmTests
 {
-    private static byte[] RandomRows(GgmlType type, int rows, int k, int seed)
+    internal static byte[] RandomRows(GgmlType type, int rows, int k, int seed)
     {
         var rng = new Random(seed);
         var raw = new byte[rows * (int)GgmlTypeInfo.RowBytes(type, k)];
@@ -28,7 +28,7 @@ public sealed unsafe class PackedGemmTests
         return raw;
     }
 
-    private static float[] RandomActivations(int tokens, int k, int seed)
+    internal static float[] RandomActivations(int tokens, int k, int seed)
     {
         var rng = new Random(seed);
         var x = new float[tokens * k];
@@ -38,7 +38,7 @@ public sealed unsafe class PackedGemmTests
     }
 
     /// <summary>Per-token, per-row results of the single-row kernels, which the other tests check against dequantized rows.</summary>
-    private static float[] Reference(GgmlType type, byte* w, int rows, float* x, int tokens, int k)
+    internal static float[] Reference(GgmlType type, byte* w, int rows, float* x, int tokens, int k)
     {
         var rowBytes = (int)GgmlTypeInfo.RowBytes(type, k);
         var result = new float[tokens * rows];
@@ -70,7 +70,7 @@ public sealed unsafe class PackedGemmTests
         return result;
     }
 
-    private static void AssertClose(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual, string what)
+    internal static void AssertClose(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual, string what)
     {
         var scale = 0f;
         foreach (var v in expected) scale = MathF.Max(scale, MathF.Abs(v));

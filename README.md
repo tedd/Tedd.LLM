@@ -83,6 +83,8 @@ tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
 
 You can also rename or symlink `tedd-llm` to `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to match their default entry points directly.
 
+For CPU inference, the engine copies the projection weights into a layout that decodes faster. The copy needs private memory of about the size of the model file. `--no-repack` (or `LLAMA_ARG_REPACK=0`) turns it off, as in llama.cpp.
+
 ## Library Quick Start
 
 ```csharp

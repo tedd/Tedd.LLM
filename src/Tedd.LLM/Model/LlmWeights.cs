@@ -1,6 +1,8 @@
 // Purpose: own resident GGUF weights, parsed tokenizer, hyperparameters, and per-layer tensor descriptors.
 // Responsibilities: map named GGUF tensors into typed layer structures for all six architectures with zero weight copying on CPU.
 // Design intent: clean lifetime owner replacing LLamaWeights; supports both CPU-only and partial/full Vulkan GPU offload.
+using Tedd.LLM.Kernels;
+using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Tokenizer;
 
@@ -173,10 +175,100 @@ public sealed class LlmWeights : IDisposable
         }
     }
 
-    public void Dispose()
+    private readonly List<GgufTensorInfo> _interleaved = [];
+    private bool _interleaveDone;
+
+    /// <summary>Bytes of private memory that the interleaved copies use.</summary>
+    internal long InterleavedBytes { get; private set; }
+
+    /// <summary>
+    /// Copy the projection matrices into the layout of the single-token CPU kernels. The copies need private memory of about the size of the matrices.
+    /// The GGUF rows stay mapped for the embedding lookup and the prefill. If memory is insufficient, the remaining matrices keep only their GGUF rows.
+    /// </summary>
+    internal unsafe void InterleaveForDecode(int threads)
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_interleaved)
+        {
+            if (_interleaveDone || _disposed) return;
+            _interleaveDone = true;
+            try
+            {
+                Interleave(OutputWeight, threads);
+                Interleave(PerLayerModelProj, threads);
+                foreach (var l in Layers)
+                {
+                    GgufTensorInfo[] projections =
+                    [
+                        l.AttnQ, l.AttnK, l.AttnV, l.AttnO, l.FfnGate, l.FfnUp, l.FfnDown,
+                        l.SsmQkv, l.SsmGate, l.SsmAlpha, l.SsmBeta, l.SsmOut,
+                        l.ShortConvInProj, l.ShortConvOutProj, l.PleInpGate, l.PleProj
+                    ];
+                    foreach (var tensor in projections)
+                        Interleave(tensor, threads);
+                }
+            }
+            catch (OutOfMemoryException)
+            {
+                // The matrices without a copy use the GGUF rows.
+            }
+        }
+    }
+
+    private unsafe struct InterleaveTask
+    {
+        public GgmlType Type;
+        public byte* Source;
+        public byte* Target;
+        public long RowBytes;
+        public long PanelBytes;
+        public int K;
+        public int Panels;
+        public int Next;
+    }
+
+    private unsafe void Interleave(GgufTensorInfo tensor, int threads)
+    {
+        if (tensor == null || tensor.Interleaved != null || tensor.Ne2 != 1 || tensor.Ne3 != 1 || !InterleavedMatVec.Supports(tensor.Type, tensor.Ne0, tensor.Ne1))
+            return;
+        var k = checked((int)tensor.Ne0);
+        var panels = checked((int)(tensor.Ne1 / InterleavedMatVec.Rows));
+        var panelBytes = InterleavedMatVec.PanelBytes(tensor.Type, k);
+        var target = (byte*)NativeMemory.AlignedAlloc((nuint)(panels * panelBytes), 64);
+        var task = new InterleaveTask
+        {
+            Type = tensor.Type, Source = tensor.DataPointer, Target = target, RowBytes = tensor.RowBytes, PanelBytes = panelBytes, K = k, Panels = panels
+        };
+        CpuWorkerPool.Shared.Run(Math.Clamp(panels / 8, 1, Math.Max(1, threads)), &InterleaveWorker, &task, workSharing: true);
+        tensor.InterleavedRowBytes = panelBytes / InterleavedMatVec.Rows;
+        tensor.Interleaved = target;
+        InterleavedBytes += panels * panelBytes;
+        _interleaved.Add(tensor);
+    }
+
+    private static unsafe void InterleaveWorker(int tid, int nThreads, void* state)
+    {
+        ref var t = ref *(InterleaveTask*)state;
+        while (true)
+        {
+            var p = Interlocked.Increment(ref t.Next) - 1;
+            if (p >= t.Panels) return;
+            InterleavedMatVec.Interleave(t.Type, t.Source + p * InterleavedMatVec.Rows * t.RowBytes, t.RowBytes, t.K, t.Target + p * t.PanelBytes);
+        }
+    }
+
+    public unsafe void Dispose()
+    {
+        lock (_interleaved)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var tensor in _interleaved)
+            {
+                NativeMemory.AlignedFree(tensor.Interleaved);
+                tensor.Interleaved = null;
+            }
+            _interleaved.Clear();
+        }
         File.Dispose();
     }
 }

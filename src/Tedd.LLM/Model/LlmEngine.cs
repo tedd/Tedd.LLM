@@ -73,7 +73,13 @@ public sealed unsafe class LlmEngine : IDisposable
         ? $"Vulkan ({_gpu.DeviceName}); GPU layers {_gpu.OffloadedLayerCount}/{_hp.BlockCount}"
         : $"CPU ({_decodeThreads}d/{_batchThreads}b threads)";
 
-    public LlmEngine(LlmWeights weights, int maxContextTokens, int decodeThreads, int batchThreads, ILlmGpuBackend gpuBackend = null)
+    /// <param name="weights">The model. The caller keeps ownership.</param>
+    /// <param name="maxContextTokens">Context limit of each sequence.</param>
+    /// <param name="decodeThreads">CPU threads for single-token steps.</param>
+    /// <param name="batchThreads">CPU threads for batches.</param>
+    /// <param name="gpuBackend">Optional GPU backend.</param>
+    /// <param name="repackWeights">Copy the CPU projection matrices into the layout of the decode kernels. This makes decode faster and needs private memory of about the size of the model file.</param>
+    public LlmEngine(LlmWeights weights, int maxContextTokens, int decodeThreads, int batchThreads, ILlmGpuBackend gpuBackend = null, bool repackWeights = true)
     {
         _weights = weights ?? throw new ArgumentNullException(nameof(weights));
         _hp = weights.Params;
@@ -81,6 +87,8 @@ public sealed unsafe class LlmEngine : IDisposable
         _decodeThreads = Math.Max(1, decodeThreads);
         _batchThreads = Math.Max(1, batchThreads);
         _gpu = gpuBackend;
+        if (repackWeights && !IsGpuActive)
+            weights.InterleaveForDecode(_decodeThreads);
     }
 
     /// <summary>Create a new empty sequence state (attached to a GPU slot if Vulkan full offload is active).</summary>

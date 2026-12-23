@@ -75,7 +75,7 @@ public static class LlamaCliHandler
         if (opts.Prompt == null && Console.IsInputRedirected)
             opts.Prompt = await Console.In.ReadToEndAsync(ct);
 
-        using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1));
+        using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1), opts.Repack);
         if (!opts.Quiet)
         {
             Console.Error.WriteLine(
@@ -245,6 +245,7 @@ public static class LlamaCliHandler
               -c,  --ctx-size <n>             Context window size (default: 4096, 0 = model native)
               -t,  --threads <n>              Decode CPU threads
               -tb, --threads-batch <n>        Prompt prefill CPU threads
+              -nr, --no-repack                Do not copy the CPU weights into the decode layout (less memory, slower decode; env: LLAMA_ARG_REPACK=0)
               -b,  --batch-size <n>           Prefill chunk size (default: 512)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)
                    --device <cpu|none|vulkan> Select execution device

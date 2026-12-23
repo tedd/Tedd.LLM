@@ -19,6 +19,7 @@ public sealed class LlamaCliOptions
     public int? ThreadsBatch { get; set; }
     public int? GpuLayers { get; set; }
     public int BatchSize { get; set; } = 512;
+    public bool? Repack { get; set; }
     public bool Interactive { get; set; }
     public bool? Conversation { get; set; }
     public bool SingleTurn { get; set; }
@@ -80,6 +81,8 @@ public sealed class LlamaCliOptions
                 case "-tb": case "--threads-batch": opt.ThreadsBatch = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "-b": case "--batch-size": opt.BatchSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "-ub": case "--ubatch-size": _ = Next(); break;
+                case "--repack": opt.Repack = true; break;
+                case "-nr": case "--no-repack": opt.Repack = false; break;
                 case "-ngl": case "--gpu-layers": case "--n-gpu-layers":
                 {
                     var v = Next().Trim().ToLowerInvariant();

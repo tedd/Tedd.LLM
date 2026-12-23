@@ -45,6 +45,10 @@ public sealed unsafe class GgufTensorInfo
     public long ElementCount => Ne0 * RowCount;
     internal byte* DataPointer { get; }
 
+    /// <summary>A copy of the rows in the layout of the single-token decode kernels, or null. <see cref="Model.LlmWeights"/> owns the memory.</summary>
+    internal byte* Interleaved { get; set; }
+    internal long InterleavedRowBytes { get; set; }
+
     internal GgufTensorInfo(string name, long[] dimensions, GgmlType type, long dataOffset, long byteLength, long rowBytes, byte* dataPointer)
     {
         Name = name;

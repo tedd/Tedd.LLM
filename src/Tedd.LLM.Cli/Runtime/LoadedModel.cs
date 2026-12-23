@@ -59,7 +59,8 @@ public sealed class LoadedModel : IDisposable
         int? requestedGpuLayers = null,
         int? decodeThreads = null,
         int? batchThreads = null,
-        TimeSpan? keepAlive = null)
+        TimeSpan? keepAlive = null,
+        bool? repackWeights = null)
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
@@ -94,7 +95,7 @@ public sealed class LoadedModel : IDisposable
                 gpuDiag = "CPU-only mode requested.";
             }
 
-            var engine = new LlmEngine(weights, ctx, dThreads, bThreads, gpu);
+            var engine = new LlmEngine(weights, ctx, dThreads, bThreads, gpu, repackWeights ?? GetDefaultRepack());
             sw.Stop();
             var loadNs = (long)(sw.Elapsed.TotalSeconds * 1_000_000_000.0);
 
@@ -107,6 +108,10 @@ public sealed class LoadedModel : IDisposable
             throw;
         }
     }
+
+    /// <summary>LLAMA_ARG_REPACK, as in llama.cpp: a false value keeps only the mapped GGUF weights.</summary>
+    private static bool GetDefaultRepack() =>
+        Environment.GetEnvironmentVariable("LLAMA_ARG_REPACK")?.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "disabled" or "no");
 
     public bool MatchesConfig(int? requestedCtx, int? requestedGpuLayers, int? requestedThreads)
     {
