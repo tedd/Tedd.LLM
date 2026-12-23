@@ -440,41 +440,45 @@ public sealed unsafe class LlmEngine : IDisposable
             if (isGemma4 && _weights.PerLayerTokenEmbd != null)
                 ComputeGemma4Ple(tokens, xPtr, bCount, threads);
 
+            // As in ForwardCpuTokens, the first projection of each block runs the residual add and the RMSNorm.
+            float* pendingResidual = null;
             for (var il = 0; il < _hp.BlockCount; il++)
             {
                 var layer = _weights.Layers[il];
-                var attnNormW = (float*)layer.AttnNorm.DataPointer;
-                CpuTensorOps.RmsNormBatch(xPtr, attnNormW, normPtr, bCount, embd, _hp.RmsNormEps, threads);
+                var attnPrologue = new GemmPrologue(xPtr, pendingResidual, (float*)layer.AttnNorm.DataPointer, _hp.RmsNormEps);
+                pendingResidual = null;
 
                 if (_hp.IsRecurrentLayer[il])
                 {
                     if (_hp.Architecture == LlmArchitectureKind.Qwen35)
                     {
-                        RunQwen35DeltaNetBatchCpu(seqs, layer, normPtr, projPtr, bCount, threads);
+                        RunQwen35DeltaNetBatchCpu(seqs, layer, normPtr, projPtr, bCount, threads, attnPrologue);
                     }
                     else if (_hp.Architecture == LlmArchitectureKind.Lfm2)
                     {
+                        attnPrologue.RunAll(normPtr, embd, bCount, threads);
                         for (var b = 0; b < bCount; b++)
                             RunLfm2ShortConvCpu(seqs[b], layer, normPtr + (long)b * embd, projPtr + (long)b * embd, 1, threads);
                     }
                 }
                 else
                 {
-                    RunAttentionBatchCpu(seqs, positions, layer, normPtr, qPtr, kPtr, vPtr, gatePtr, attnOutPtr, projPtr, bCount, threads);
+                    RunAttentionBatchCpu(seqs, positions, layer, normPtr, qPtr, kPtr, vPtr, gatePtr, attnOutPtr, projPtr, bCount, threads, attnPrologue);
                 }
 
                 if (isGemma4 && layer.AttnPostNorm != null)
                     CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.AttnPostNorm.DataPointer, projPtr, bCount, embd, _hp.RmsNormEps, threads);
 
-                var ffnNormW = (float*)layer.FfnNorm.DataPointer;
-                CpuTensorOps.AddAndRmsNormBatch(xPtr, projPtr, ffnNormW, normPtr, bCount, embd, _hp.RmsNormEps, threads);
-
-                CpuTensorOps.MatMulFusedGateUpAct(layer.FfnGate, layer.FfnUp, normPtr, ffnActPtr, bCount, isGelu: isGemma4, threads);
-                CpuTensorOps.MatMul(layer.FfnDown, ffnActPtr, projPtr, bCount, threads);
+                RunFfnCpu(layer, xPtr, projPtr, normPtr, ffnActPtr, bCount, threads);
 
                 if (isGemma4 && layer.FfnPostNorm != null)
                     CpuTensorOps.RmsNormBatch(projPtr, (float*)layer.FfnPostNorm.DataPointer, projPtr, bCount, embd, _hp.RmsNormEps, threads);
 
+                if (!isGemma4 && layer.LayerOutputScale == null && il < _hp.BlockCount - 1)
+                {
+                    pendingResidual = projPtr;
+                    continue;
+                }
                 CpuTensorOps.AddAndRmsNormBatch(xPtr, projPtr, null, null, bCount, embd, _hp.RmsNormEps, threads);
 
                 if (isGemma4 && layer.PleInpGate != null)
@@ -660,7 +664,8 @@ public sealed unsafe class LlmEngine : IDisposable
         float* attnOutPtr,
         float* projPtr,
         int bCount,
-        int threads)
+        int threads,
+        GemmPrologue prologue)
     {
         var il = layer.Index;
         var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
@@ -693,7 +698,7 @@ public sealed unsafe class LlmEngine : IDisposable
             {
                 fixed (float* qgPtr = _ssmQkv)
                 {
-                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, bCount, threads, qBias, kBias, vBias);
+                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue);
                     var headBytes = headDim * 4L;
                     for (var b = 0; b < bCount; b++)
                     {
@@ -710,13 +715,14 @@ public sealed unsafe class LlmEngine : IDisposable
             }
             else
             {
-                CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qPtr, kPtr, vPtr, bCount, threads, qBias, kBias, vBias);
+                CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qPtr, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue);
             }
             if (layer.AttnV == null)
                 Buffer.MemoryCopy(kPtr, vPtr, (long)bCount * kvDim * 4, (long)bCount * kvDim * 4);
         }
         else
         {
+            prologue.RunAll(normPtr, _hp.EmbeddingLength, bCount, threads);
             CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, bCount, threads, qBias);
         }
 
@@ -806,7 +812,7 @@ public sealed unsafe class LlmEngine : IDisposable
         }
     }
 
-    private void RunQwen35DeltaNetBatchCpu(IReadOnlyList<LlmSequenceState> seqs, LlmLayerWeights layer, float* normPtr, float* projPtr, int bCount, int threads)
+    private void RunQwen35DeltaNetBatchCpu(IReadOnlyList<LlmSequenceState> seqs, LlmLayerWeights layer, float* normPtr, float* projPtr, int bCount, int threads, GemmPrologue prologue)
     {
         var il = layer.Index;
         var headDim = _hp.SsmStateSize;
@@ -832,9 +838,22 @@ public sealed unsafe class LlmEngine : IDisposable
             // Share all 4 input projections across B sequences in ONE batched MatMul4!
             CpuTensorOps.MatMul4(
                 layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
-                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, bCount, threads);
+                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, bCount, threads, prologue);
 
-            for (var b = 0; b < bCount; b++)
+            var fused = CpuTensorOps.FusesDeltaNetConv(nKHeads, nVHeads, headDim, kernel);
+            if (fused)
+            {
+                const int MaxPinChunk = 32;
+                var states = stackalloc CpuTensorOps.DeltaNetState[MaxPinChunk];
+                for (var b0 = 0; b0 < bCount; b0 += MaxPinChunk)
+                {
+                    RunDeltaNetMultiSeqPinned(seqs, il, b0, 0, Math.Min(MaxPinChunk, bCount - b0), states,
+                        qkvPtr + (long)b0 * convDim, convWeight, zPtr + (long)b0 * valDim, alphaPtr + (long)b0 * nVHeads, betaPtr + (long)b0 * nVHeads,
+                        ssmA, ssmDtBias, ssmNormW, attnOutPtr + (long)b0 * valDim, nKHeads, nVHeads, headDim, threads);
+                }
+            }
+
+            for (var b = 0; b < bCount && !fused; b++)
             {
                 fixed (float* convStatePtr = seqs[b].ConvStates[il])
                 fixed (float* ssmStatePtr = seqs[b].SsmStates[il])
@@ -849,6 +868,29 @@ public sealed unsafe class LlmEngine : IDisposable
 
             // Share output projection across all B sequences in ONE batched MatMul!
             CpuTensorOps.MatMul(layer.SsmOut, attnOutPtr, projPtr, bCount, threads);
+        }
+    }
+
+    // Pins the recurrent states of all sequences, then runs their heads in one dispatch.
+    private void RunDeltaNetMultiSeqPinned(
+        IReadOnlyList<LlmSequenceState> seqs, int il, int seqOffset, int localIdx, int count, CpuTensorOps.DeltaNetState* states,
+        float* qkvPtr, float* convWeight, float* zPtr, float* alphaPtr, float* betaPtr, float* ssmA, float* ssmDtBias, float* ssmNormW, float* attnOutPtr,
+        int nKHeads, int nVHeads, int headDim, int threads)
+    {
+        if (localIdx == count)
+        {
+            CpuTensorOps.ConvGatedDeltaNetAndNormMultiSeq(
+                qkvPtr, convWeight, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW, states, attnOutPtr,
+                nKHeads, nVHeads, headDim, count, _hp.RmsNormEps, threads);
+            return;
+        }
+        fixed (float* conv = seqs[seqOffset + localIdx].ConvStates[il])
+        fixed (float* ssm = seqs[seqOffset + localIdx].SsmStates[il])
+        {
+            states[localIdx].Conv = conv;
+            states[localIdx].Ssm = ssm;
+            RunDeltaNetMultiSeqPinned(seqs, il, seqOffset, localIdx + 1, count, states,
+                qkvPtr, convWeight, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW, attnOutPtr, nKHeads, nVHeads, headDim, threads);
         }
     }
 

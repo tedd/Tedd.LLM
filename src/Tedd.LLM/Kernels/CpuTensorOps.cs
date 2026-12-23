@@ -3716,6 +3716,71 @@ public static unsafe partial class CpuTensorOps
             for (var i = 0; i < 3; i++) Interleave3(hist + i * 3, s.ConvState + segments[i] * 3, headDim);
     }
 
+    /// <summary>The recurrent states of one sequence of a lockstep step.</summary>
+    internal struct DeltaNetState
+    {
+        public float* Conv, Ssm;
+    }
+
+    private struct GdnMultiSeqTask
+    {
+        public GdnBatchTask* Sequences;
+        public long* Claimed; // One bit per unit. Unit = sequence * NVHeads + head.
+        public int Units;
+    }
+
+    private static void GdnMultiSeqWorker(int tid, int nThreads, void* state)
+    {
+        ref var s = ref *(GdnMultiSeqTask*)state;
+        for (var u = tid; u < s.Units; u += nThreads) ClaimAndCompute(ref s, u);
+
+        // Then the units that no worker has started. Each worker looks from its own point, so that two workers rarely want the same unit.
+        var first = (int)((long)tid * s.Units / nThreads);
+        for (var i = 0; i < s.Units; i++) ClaimAndCompute(ref s, first + i < s.Units ? first + i : first + i - s.Units);
+
+        static void ClaimAndCompute(ref GdnMultiSeqTask s, int unit)
+        {
+            ref var claimed = ref s.Claimed[unit >> 6];
+            var bit = 1L << unit;
+            if ((Volatile.Read(ref claimed) & bit) != 0 || (Interlocked.Or(ref claimed, bit) & bit) != 0) return;
+            var heads = s.Sequences->NVHeads;
+            ComputeGdnAndNormHeadBatch(ref s.Sequences[unit / heads], unit % heads);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ConvGatedDeltaNetAndNormBatch"/> for the next token of several sequences. All heads of all sequences share one dispatch.
+    /// The shape must satisfy <see cref="FusesDeltaNetConv"/>.
+    /// </summary>
+    internal static void ConvGatedDeltaNetAndNormMultiSeq(
+        float* qkvBatch, float* convWeight, float* zBatch, float* alphaBatch, float* betaBatch,
+        float* ssmA, float* dtBias, float* ssmNormW, DeltaNetState* states, float* attnOutBatch,
+        int nKHeads, int nVHeads, int headDim, int sequences, float rmsEps, int threads)
+    {
+        var valDim = nVHeads * headDim;
+        var convDim = 2 * nKHeads * headDim + valDim;
+        var tasks = stackalloc GdnBatchTask[sequences];
+        for (var b = 0; b < sequences; b++)
+        {
+            tasks[b] = new GdnBatchTask
+            {
+                QkvBatch = qkvBatch + (long)b * convDim, ConvState = states[b].Conv, ConvWeight = convWeight, ZBatch = zBatch + (long)b * valDim,
+                AlphaBatch = alphaBatch + (long)b * nVHeads, BetaBatch = betaBatch + (long)b * nVHeads,
+                SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = states[b].Ssm, AttnOutBatch = attnOutBatch + (long)b * valDim,
+                NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = 1,
+                RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim)
+            };
+        }
+
+        var units = sequences * nVHeads;
+        var claimedWords = (units + 63) / 64;
+        var claimed = stackalloc long[claimedWords];
+        new Span<long>(claimed, claimedWords).Clear();
+        var task = new GdnMultiSeqTask { Sequences = tasks, Claimed = claimed, Units = units };
+        if (threads <= 1) GdnMultiSeqWorker(0, 1, &task);
+        else CpuWorkerPool.Shared.Run(Math.Min(threads, units), &GdnMultiSeqWorker, &task, workSharing: true);
+    }
+
     private static void GdnBatchWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(GdnBatchTask*)state;

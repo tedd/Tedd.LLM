@@ -420,6 +420,92 @@ public sealed unsafe class SmallBatchDecodeTests
         }
     }
 
+    [Theory]
+    [MemberData(nameof(Models))]
+    public void LockstepDecodeHasTheBitsOfSingleTokenDecode(string arch, GgmlType type)
+    {
+        const int Sequences = 7;
+        var path = Path.Combine(AppContext.BaseDirectory, $"lockstep-{arch}-{type}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            var vocab = weights.Params.VocabSize;
+            var rng = new Random(7);
+            var single = new float[vocab];
+            var logits = Enumerable.Range(0, Sequences).Select(_ => new float[vocab]).ToArray();
+            var expected = Enumerable.Range(0, Sequences).Select(_ => engine.CreateSequence()).ToArray();
+            var actual = Enumerable.Range(0, Sequences).Select(_ => engine.CreateSequence()).ToArray();
+
+            // Each sequence has its own length, one of them is empty.
+            for (var s = 1; s < Sequences; s++)
+            {
+                var prompt = Enumerable.Range(0, 2 * s).Select(_ => rng.Next(3, vocab)).ToArray();
+                engine.ForwardTokens(expected[s], prompt, single);
+                engine.ForwardTokens(actual[s], prompt, single);
+            }
+            foreach (var count in new[] { 2, 7, 1, 5, 7 })
+            {
+                var tokens = Enumerable.Range(0, count).Select(_ => rng.Next(3, vocab)).ToArray();
+                engine.ForwardBatchSingleToken(actual[..count], tokens, logits);
+                for (var s = 0; s < count; s++)
+                {
+                    engine.ForwardTokens(expected[s], tokens.AsSpan(s, 1), single);
+                    Assert.True(single.All(float.IsFinite) && single.Distinct().Count() > 1);
+                    Assert.True(SameBits(single, logits[s]), $"{arch} {type}: logits of sequence {s} of {count}");
+                    AssertSameState(expected[s], actual[s], $"{arch} {type}: sequence {s} of {count}");
+                }
+            }
+            foreach (var s in expected.Concat(actual)) s.Dispose();
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData("llama")]
+    [InlineData("qwen3")]
+    [InlineData("qwen35")]
+    [InlineData("lfm2")]
+    [InlineData("gemma4")]
+    public void LargeLockstepBatchAgreesWithSingleTokenDecode(string arch)
+    {
+        // More sequences than one attention or DeltaNet dispatch can take. FP32 weights have no activation rounding, which would hide small errors.
+        const int Sequences = 40;
+        var path = Path.Combine(AppContext.BaseDirectory, $"lockstep-large-{arch}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, GgmlType.F32);
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            var vocab = weights.Params.VocabSize;
+            var rng = new Random(9);
+            var single = new float[vocab];
+            var logits = Enumerable.Range(0, Sequences).Select(_ => new float[vocab]).ToArray();
+            var expected = Enumerable.Range(0, Sequences).Select(_ => engine.CreateSequence()).ToArray();
+            var actual = Enumerable.Range(0, Sequences).Select(_ => engine.CreateSequence()).ToArray();
+            for (var step = 0; step < 4; step++)
+            {
+                var tokens = Enumerable.Range(0, Sequences).Select(_ => rng.Next(3, vocab)).ToArray();
+                engine.ForwardBatchSingleToken(actual, tokens, logits);
+                for (var s = 0; s < Sequences; s++)
+                {
+                    engine.ForwardTokens(expected[s], tokens.AsSpan(s, 1), single);
+                    var error = single.Zip(logits[s], (a, b) => MathF.Abs(a - b)).Max();
+                    Assert.True(error <= 1e-4f * single.Max(MathF.Abs), $"{arch}: sequence {s}, step {step}, error {error}");
+                }
+            }
+            foreach (var s in expected.Concat(actual)) s.Dispose();
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static void AssertSameState(LlmSequenceState expected, LlmSequenceState actual, string label)
     {
         Assert.Equal(expected.TokenCount, actual.TokenCount);
