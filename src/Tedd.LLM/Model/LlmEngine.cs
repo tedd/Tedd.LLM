@@ -557,8 +557,7 @@ public sealed unsafe class LlmEngine : IDisposable
         var scale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
         var swaWindow = isSwa ? _hp.SlidingWindow : 0;
 
-        // The packed attention prepares the queries itself. The last layer keeps the per-token path, because only one token has an output there.
-        var packed = firstOut == 0 && nTok >= PrefillAttention.MinTokens && PrefillAttention.Supports(nHeads, nKvHeads, headDim);
+        bool packed;
 
         // 1 & 2. Q, K, V projections + cached-table RoPE (single barrier & single activation quant for all own-KV attention!).
         var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
@@ -598,26 +597,45 @@ public sealed unsafe class LlmEngine : IDisposable
 
                 if (layer.AttnV == null)
                     Buffer.MemoryCopy(kPtr, vPtr, (long)nTok * kvDim * 4, (long)nTok * kvDim * 4);
-
-                var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
-                fixed (byte* kCachePtr = &kvLayer.KData)
-                fixed (byte* vCachePtr = &kvLayer.VData)
-                {
-                    CpuTensorOps.ApplyQkNormRopeAndStoreKv(
-                        qPtr, kPtr, vPtr, kCachePtr, vCachePtr, kvLayer.Type,
-                        qNormW, kNormW, isGemma4,
-                        nTok, startPos, packed ? 0 : nHeads, nKvHeads, headDim, rotDim,
-                        _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
-                        cosPtr, sinPtr);
-                }
             }
             else
             {
                 var qBias = layer.AttnQBias != null ? (float*)layer.AttnQBias.DataPointer : null;
                 prologue.RunAll(normPtr, _hp.EmbeddingLength, nTok, threads);
                 CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, nTok, threads, qBias);
+            }
+
+            var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
+            fixed (byte* kCachePtr = &kvLayer.KData)
+            fixed (byte* vCachePtr = &kvLayer.VData)
+            {
+                // The last layer keeps the per-token path, because at most one token has an output there.
+                packed = firstOut == 0 && nTok >= PrefillAttention.MinTokens && PrefillAttention.Supports(nHeads, nKvHeads, headDim);
+                if (packed)
+                {
+                    PrefillAttention.Run(new PrefillAttentionArgs
+                    {
+                        Q = qPtr, K = hasOwnKv ? kPtr : null, V = vPtr, Out = attnOutPtr, KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type,
+                        QNormW = qNormW, KNormW = kNormW, NormalizeV = isGemma4, Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode,
+                        Tokens = nTok, StartPos = startPos, Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim,
+                        Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
+                    }, threads);
+                }
+                else if (hasOwnKv)
+                {
+                    CpuTensorOps.ApplyQkNormRopeAndStoreKv(
+                        qPtr, kPtr, vPtr, kCachePtr, vCachePtr, kvLayer.Type,
+                        qNormW, kNormW, isGemma4,
+                        nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
+                        _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
+                        cosPtr, sinPtr);
+                }
+            }
+
+            if (!packed && !hasOwnKv)
+            {
                 var half = rotDim / 2;
-                for (var t = 0; t < nTok && !packed; t++)
+                for (var t = 0; t < nTok; t++)
                 {
                     var qT = qPtr + (long)t * qDim;
                     if (qNormW != null)
@@ -625,21 +643,6 @@ public sealed unsafe class LlmEngine : IDisposable
                             CpuTensorOps.RmsNorm(qT + h * headDim, qNormW, qT + h * headDim, headDim, _hp.RmsNormEps);
                     var ropeOff = (long)(startPos + t) * half;
                     CpuTensorOps.ApplyRoPEWithTables(qT, nHeads, headDim, half, _hp.RopeMode, cosPtr + ropeOff, sinPtr + ropeOff);
-                }
-            }
-
-            if (packed)
-            {
-                fixed (byte* kCachePtr = &kvLayer.KData)
-                fixed (byte* vCachePtr = &kvLayer.VData)
-                {
-                    PrefillAttention.Run(new PrefillAttentionArgs
-                    {
-                        Q = qPtr, Out = attnOutPtr, KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type,
-                        QNormW = qNormW, Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode,
-                        Tokens = nTok, StartPos = startPos, Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim,
-                        Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
-                    }, threads);
                 }
             }
         }

@@ -75,21 +75,37 @@ public sealed unsafe class PrefillAttentionTests
             }
         }
 
-        public float[] Run(int threads)
+        /// <summary>
+        /// Packed attention. With <paramref name="fromCache"/>, the KV cache already holds the rows of the tokens (Gemma 4 layers without their own KV).
+        /// Otherwise the call must store them, and the cache content must be identical to the content after the old store path.
+        /// </summary>
+        public float[] Run(int threads, bool fromCache = false)
         {
             var output = new float[Tokens * QDim + 1];
             Array.Fill(output, float.NaN);
-            fixed (float* q = Q, o = output, nq = NormQ, cos = Cos, sin = Sin)
-            fixed (byte* kc = KCache, vc = VCache)
+            var kCache = (byte[])KCache.Clone();
+            var vCache = (byte[])VCache.Clone();
+            if (!fromCache)
+            {
+                kCache.AsSpan(StartPos * KvDim * ElementSize).Fill(0xFF);
+                vCache.AsSpan(StartPos * KvDim * ElementSize).Fill(0xFF);
+            }
+            var k = K.AsSpan(StartPos * KvDim).ToArray();
+            var v = V.AsSpan(StartPos * KvDim).ToArray();
+            fixed (float* q = Q, kp = k, vp = v, o = output, nq = NormQ, nk = NormK, cos = Cos, sin = Sin)
+            fixed (byte* kc = kCache, vc = vCache)
             {
                 PrefillAttention.Run(new PrefillAttentionArgs
                 {
-                    Q = q, Out = o, KCache = kc, VCache = vc, KvType = Type, QNormW = nq, Cos = cos, Sin = sin, RopeMode = Mode,
+                    Q = q, K = fromCache ? null : kp, V = fromCache ? null : vp, Out = o, KCache = kc, VCache = vc, KvType = Type,
+                    QNormW = nq, KNormW = nk, NormalizeV = NormalizeV, Cos = cos, Sin = sin, RopeMode = Mode,
                     Tokens = Tokens, StartPos = StartPos, Heads = Heads, KvHeads = KvHeads, HeadDim = HeadDim, RotDim = RotDim,
                     Window = Window, Eps = Eps, Scale = Scale
                 }, threads);
             }
             Assert.True(float.IsNaN(output[^1]), "write past the end of the output");
+            Assert.True(KCache.AsSpan().SequenceEqual(kCache), "K cache");
+            Assert.True(VCache.AsSpan().SequenceEqual(vCache), "V cache");
             return output[..^1];
         }
 
@@ -178,8 +194,9 @@ public sealed unsafe class PrefillAttentionTests
             var expected = c.Reference();
             var single = c.Run(threads: 1);
             AssertClose(expected, single, label);
-            // The result does not depend on the worker that computes a unit.
+            // The result does not depend on the worker that computes a unit, or on where K and V come from.
             Assert.True(single.AsSpan().SequenceEqual(c.Run(threads: 6)), "threads " + label);
+            Assert.True(single.AsSpan().SequenceEqual(c.Run(threads: 6, fromCache: true)), "from cache " + label);
         }
     }
 
@@ -188,7 +205,7 @@ public sealed unsafe class PrefillAttentionTests
     [InlineData(RopeMode.Normal, true, 64)]
     [InlineData(RopeMode.NeoX, true, 64)]
     [InlineData(RopeMode.NeoX, true, 32)]   // partial RoPE (Qwen3.5)
-    public void NormalizesAndRotatesAsThePerTokenOperators(RopeMode mode, bool norm, int rotDim)
+    public void NormalizesRotatesAndStoresAsThePerTokenOperators(RopeMode mode, bool norm, int rotDim)
     {
         if (!Avx2.IsSupported || !Fma.IsSupported) return;
         foreach (var type in new[] { KvCacheType.F32, KvCacheType.F16 })

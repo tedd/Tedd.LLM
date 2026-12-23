@@ -1,5 +1,5 @@
 // Purpose: prefill attention on AVX2+FMA CPUs as two register-blocked float GEMMs: scores = K * Q^T, output = softmax(scores)^T * V.
-// Responsibilities: pack K and V per KV head, normalize, rotate and interleave the queries of 16 tokens, and run a 6x16 FMA kernel with causal and sliding-window masks.
+// Responsibilities: normalize and rotate K, store K and V in the KV cache, pack them per KV head, normalize, rotate and interleave the queries of 16 tokens, and run a 6x16 FMA kernel with causal and sliding-window masks.
 // Design intent: K and V are read once per 16 tokens instead of once per token (MEM-11), every lane belongs to one token so the softmax is vertical (SIMD-09), and a worker stays on one KV head while that head has work.
 // Only K and V are shared between workers. The queries, scores and sums of a tile stay in the private memory of the worker that computes it.
 // The result differs from CpuTensorOps.GqaAttentionBatch only by rounding. That operator stays the path for small batches and other shapes.
@@ -20,12 +20,18 @@ internal unsafe struct PrefillAttentionArgs
     /// <summary>Attention output [token][head][HeadDim].</summary>
     public float* Out;
 
-    /// <summary>KV cache rows. They must hold every position before StartPos + Tokens.</summary>
+    /// <summary>Projected keys and values [token][KV head][HeadDim], before normalization and RoPE. Null when the KV cache already has the rows of these tokens.</summary>
+    public float* K, V;
+
+    /// <summary>KV cache rows. The rows of K and V are stored at StartPos.</summary>
     public byte* KCache, VCache;
     public KvCacheType KvType;
 
-    /// <summary>Optional RMSNorm weight of the queries.</summary>
-    public float* QNormW;
+    /// <summary>Optional RMSNorm weights of the queries and keys.</summary>
+    public float* QNormW, KNormW;
+
+    /// <summary>RMSNorm of the values without a weight (Gemma 4).</summary>
+    public bool NormalizeV;
 
     /// <summary>RoPE tables [position][RotDim / 2].</summary>
     public float* Cos, Sin;
@@ -52,8 +58,8 @@ internal static unsafe class PrefillAttention
     // Positions per value block: 8 KB of weights and 8 KB of one value column stay in L1 for the 16 tokens of a tile.
     private const int BlockPositions = 128;
 
-    // Positions of the KV cache that one claim packs.
-    private const int PackPositions = 64;
+    // Positions that one claim stores and packs.
+    private const int PackPositions = 16;
 
     private const int CounterInts = 16; // one cache line per claim counter
 
@@ -144,7 +150,7 @@ internal static unsafe class PrefillAttention
         var scores = queries + tileFloats;
         var home = (int)((long)tid * kvHeads / nThreads);
 
-        // Phase 1: pack K and V. No worker reads the panels before all blocks are complete.
+        // Phase 1: store and pack K and V. No worker reads the panels before all blocks are complete.
         int g = home, empty = 0, packed = 0;
         for (; TryClaim(j.NextBlock, j.Blocks, kvHeads, ref g, ref empty, out var block); packed++)
             PackBlock(ref j, g, block, rows);
@@ -166,13 +172,47 @@ internal static unsafe class PrefillAttention
     }
 
     // =========================================================================
-    // Phase 1: pack K and V
+    // Phase 1: store and pack K and V
     // =========================================================================
 
     private static void PackBlock(ref Job j, int g, int block, float* row)
     {
         var end = Math.Min(j.Positions, (block + 1) * PackPositions);
-        for (var p = block * PackPositions; p < end; p++) PackPosition(ref j, g, p, row);
+        for (var p = block * PackPositions; p < end; p++)
+        {
+            var t = j.LowPos + p - j.A.StartPos;
+            if (t >= 0 && j.A.K != null) StorePosition(ref j.A, g, t, row);
+            PackPosition(ref j, g, p, row);
+        }
+    }
+
+    /// <summary>QK-norm, RoPE and KV cache store of one token for KV head <paramref name="g"/>, with the operators of the per-token path. The cache content is therefore identical.</summary>
+    private static void StorePosition(ref PrefillAttentionArgs a, int g, int t, float* row)
+    {
+        var headDim = a.HeadDim;
+        var pos = a.StartPos + t;
+        var elementSize = a.KvType == KvCacheType.F16 ? sizeof(ushort) : sizeof(float);
+        var source = ((long)t * a.KvHeads + g) * headDim;
+        var target = ((long)pos * a.KvHeads + g) * headDim * elementSize;
+        NormalizeAndRotate(ref a, a.K + source, a.KNormW, row, pos);
+        CpuTensorOps.StoreKvRow(row, a.KCache + target, a.KvType, 0, headDim);
+        var v = a.V + source;
+        if (a.NormalizeV)
+        {
+            CpuTensorOps.RmsNorm(v, null, row, headDim, a.Eps);
+            v = row;
+        }
+        CpuTensorOps.StoreKvRow(v, a.VCache + target, a.KvType, 0, headDim);
+    }
+
+    /// <summary>row = RoPE(RmsNorm(src)) at position <paramref name="pos"/>.</summary>
+    private static void NormalizeAndRotate(ref PrefillAttentionArgs a, float* src, float* normW, float* row, int pos)
+    {
+        var half = a.RotDim / 2;
+        var table = (long)pos * half;
+        if (normW != null) CpuTensorOps.RmsNorm(src, normW, row, a.HeadDim, a.Eps);
+        else new ReadOnlySpan<float>(src, a.HeadDim).CopyTo(new Span<float>(row, a.HeadDim));
+        CpuTensorOps.ApplyRoPEWithTables(row, 1, a.HeadDim, half, a.RopeMode, a.Cos + table, a.Sin + table);
     }
 
     /// <summary>Copy the K and V rows of one position from the KV cache into the panels. An F16 row is decoded into <paramref name="row"/>.</summary>
@@ -219,11 +259,7 @@ internal static unsafe class PrefillAttention
         var skip = first - j.LowPos;
 
         for (var t = 0; t < n; t++)
-        {
-            var src = a.Q + ((long)(t0 + t) * a.Heads + h) * headDim;
-            var table = (long)(tilePos + t) * (a.RotDim / 2);
-            NormalizeAndRotate(ref a, src, a.QNormW, rows + t * headDim, a.Cos + table, a.Sin + table);
-        }
+            NormalizeAndRotate(ref a, a.Q + ((long)(t0 + t) * a.Heads + h) * headDim, a.QNormW, rows + t * headDim, tilePos + t);
         new Span<float>(rows + n * headDim, (Lanes - n) * headDim).Clear();
         InterleaveQueries(rows, headDim, a.Scale, queries);
 
@@ -249,13 +285,6 @@ internal static unsafe class PrefillAttention
 
         for (var t = 0; t < n; t++)
             WriteOutput(rows + t * headDim, invSum[t], a.Out + ((long)(t0 + t) * a.Heads + h) * headDim, headDim);
-    }
-
-    private static void NormalizeAndRotate(ref PrefillAttentionArgs a, float* src, float* normW, float* dst, float* cos, float* sin)
-    {
-        if (normW != null) CpuTensorOps.RmsNorm(src, normW, dst, a.HeadDim, a.Eps);
-        else new ReadOnlySpan<float>(src, a.HeadDim).CopyTo(new Span<float>(dst, a.HeadDim));
-        CpuTensorOps.ApplyRoPEWithTables(dst, 1, a.HeadDim, a.RotDim / 2, a.RopeMode, cos, sin);
     }
 
     /// <summary>panel[d][t] = scale * rows[t][d]. With the scale in the queries, the kernel gives the final scores.</summary>
