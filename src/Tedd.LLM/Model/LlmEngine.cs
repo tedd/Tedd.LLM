@@ -171,6 +171,40 @@ public sealed unsafe class LlmEngine : IDisposable
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
+    /// <summary>
+    /// As <see cref="ForwardTokens"/>, but return only the logits of <paramref name="selected"/>, in any order. All other logits are negative infinity.
+    /// An empty selection returns all logits. Use this when a grammar permits few tokens: on the CPU, the other rows of the output matrix are not computed.
+    /// </summary>
+    public void ForwardTokensSelectedLogits(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, ReadOnlySpan<int> selected)
+    {
+        if (tokens.IsEmpty) return;
+        if (selected.IsEmpty)
+        {
+            ForwardTokens(seq, tokens, outLogits);
+            return;
+        }
+        if (outLogits.Length < _hp.VocabSize)
+            throw new ArgumentException($"The buffer must hold {_hp.VocabSize} logits.", nameof(outLogits));
+        if (IsGpuActive && seq.GpuSlotId >= 0)
+        {
+            ForwardTokens(seq, tokens, outLogits);
+            var kept = System.Buffers.ArrayPool<float>.Shared.Rent(selected.Length);
+            for (var i = 0; i < selected.Length; i++) kept[i] = (uint)selected[i] < (uint)_hp.VocabSize ? outLogits[selected[i]] : 0f;
+            outLogits[.._hp.VocabSize].Fill(float.NegativeInfinity);
+            for (var i = 0; i < selected.Length; i++)
+                if ((uint)selected[i] < (uint)_hp.VocabSize) outLogits[selected[i]] = kept[i];
+            System.Buffers.ArrayPool<float>.Shared.Return(kept);
+            return;
+        }
+        if (seq.TokenCount + tokens.Length > _maxContextTokens)
+            throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
+
+        var threads = tokens.Length > 1 ? _batchThreads : _decodeThreads;
+        CpuWorkerPool.Shared.BeginBurst(threads);
+        try { ForwardCpuTokens(seq, tokens, outLogits, tokens.Length - 1, threads, selected); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
     /// <summary>Longest batch of <see cref="ForwardTokensAllLogits"/>.</summary>
     public const int MaxAllLogitsTokens = PackedGemm.MinTokens - 1;
 
@@ -233,7 +267,8 @@ public sealed unsafe class LlmEngine : IDisposable
     // =========================================================================
 
     // Writes the logits of the tokens from firstLogit to the last one. firstLogit = tokens.Length: no logits.
-    private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads)
+    // With a selection of vocabulary rows, only the last token can have logits.
+    private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads, ReadOnlySpan<int> selected = default)
     {
         var nTok = tokens.Length;
         var startPos = seq.TokenCount;
@@ -345,6 +380,11 @@ public sealed unsafe class LlmEngine : IDisposable
                 CpuTensorOps.RmsNormBatch(xPtr + (long)firstLogit * embd, (float*)_weights.OutputNorm.DataPointer, normPtr, nLogits, embd, _hp.RmsNormEps, threads);
                 fixed (float* logitsPtr = outLogits)
                 {
+                    if (!selected.IsEmpty)
+                    {
+                        CpuTensorOps.MatVecSelected(_weights.OutputWeight, normPtr, logitsPtr, selected, threads, _hp.FinalLogitSoftcapping);
+                        return;
+                    }
                     CpuTensorOps.MatMul(_weights.OutputWeight, normPtr, logitsPtr, nLogits, threads);
                     if (_hp.FinalLogitSoftcapping > 0f)
                         CpuTensorOps.SoftcapInPlace(logitsPtr, nLogits * _hp.VocabSize, _hp.FinalLogitSoftcapping, threads);

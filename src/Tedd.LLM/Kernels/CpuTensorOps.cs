@@ -19,7 +19,7 @@ public enum RopeMode
 }
 
 /// <summary>High-performance AVX2/FMA CPU tensor kernels used by the pure-C# inference engine.</summary>
-public static unsafe class CpuTensorOps
+public static unsafe partial class CpuTensorOps
 {
     /// <summary>When true, bypass Q8 activation quantization and use exact F32 dequantized dot products for numerical verification.</summary>
     public static bool UseExactFloat32Dot;

@@ -70,6 +70,23 @@ public sealed class TokenSampler
         _grammarState?.Reset();
     }
 
+    /// <summary>
+    /// The only tokens that the next <see cref="Sample"/> call can return, or an empty list when there is no short list: without a grammar, or in open text.
+    /// The caller can then compute the logits of these tokens only. The list does not change afterwards.
+    /// </summary>
+    public ReadOnlySpan<int> AcceptedTokens()
+    {
+        ReadOnlySpan<int> ids = default;
+        if (_grammar != null)
+        {
+            if (IsGreedy) _greedyGrammar.TryGetAcceptedTokens(out ids);
+            else _grammarFilter.TryGetAcceptedTokens(out ids);
+        }
+        return ids;
+    }
+
+    private bool IsGreedy => _params.Mirostat == 0 && (_params.Temperature <= 0f || _params.TopK == 1);
+
     public int Sample(ReadOnlySpan<float> logits)
     {
         var vocab = Math.Min(logits.Length, _tokenizer.VocabSize);
@@ -80,7 +97,7 @@ public sealed class TokenSampler
              MathF.Abs(_params.FrequencyPenalty) > 1e-6f ||
              MathF.Abs(_params.PresencePenalty) > 1e-6f);
 
-        var isGreedy = _params.Mirostat == 0 && (_params.Temperature <= 0f || _params.TopK == 1);
+        var isGreedy = IsGreedy;
 
         // Ultra-fast AVX2 greedy path when no penalties are active.
         if (isGreedy && !hasPenalties)

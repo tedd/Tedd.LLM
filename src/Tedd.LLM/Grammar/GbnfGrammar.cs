@@ -729,9 +729,6 @@ public sealed partial class GbnfState
     private int _pendingUtf8Needed;
     private uint _pendingUtf8Codepoint;
 
-    /// <summary>Changes with each accepted input and each reset.</summary>
-    internal int Version { get; private set; }
-
     internal GbnfState(GbnfGrammar grammar)
     {
         _grammar = grammar;
@@ -780,7 +777,6 @@ public sealed partial class GbnfState
         _acceptsEnd = _grammar.RootAcceptsEnd;
         _pendingUtf8Needed = 0;
         _pendingUtf8Codepoint = 0;
-        Version++;
     }
 
     /// <summary>Test whether appending raw UTF-8 token bytes <paramref name="utf8"/> keeps at least one valid grammar path alive.</summary>
@@ -858,7 +854,6 @@ public sealed partial class GbnfState
     {
         var len = utf8.Length;
         if (len == 0) return;
-        Version++;
 
         ref byte utf8Ref = ref MemoryMarshal.GetReference(utf8);
         for (var i = 0; i < len; i++)

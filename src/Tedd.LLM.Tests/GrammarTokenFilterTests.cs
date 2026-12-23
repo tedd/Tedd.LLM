@@ -104,11 +104,11 @@ public sealed class GrammarTokenFilterTests
                 Assert.Equal(expected, ids.ToArray().Order());
             }
             var all = new int[vocab];
-            var count = state.EnumerateTokens(tokenizer.GrammarIndex, all, onlyIfFew: false);
+            var count = state.EnumerateTokens(tokenizer.GrammarIndex, all);
             if (state.IsAligned) Assert.Equal(expected, all.Take(count).Order());
             else Assert.Equal(-1, count);
             if (state.IsAligned && expected.Length > 1)
-                Assert.Equal(-1, state.EnumerateTokens(tokenizer.GrammarIndex, all.AsSpan(0, expected.Length - 1), onlyIfFew: false));
+                Assert.Equal(-1, state.EnumerateTokens(tokenizer.GrammarIndex, all.AsSpan(0, expected.Length - 1)));
 
             for (var t = 0; t < vocab; t++)
                 logits[t] = rng.Next(20) switch { 0 => float.NaN, 1 => float.NegativeInfinity, 2 => 0f, 3 => -0f, 4 => 3f, _ => (float)(rng.NextDouble() * 20 - 10) };

@@ -141,6 +141,10 @@ public static class GenerationRunner
         var toEval = promptTokens.Length - commonPrefix;
         var batchSize = Math.Max(1, request.BatchSize);
 
+        var sampling = request.Sampling ?? new SamplingParams();
+        var sampler = new TokenSampler(tokenizer, sampling);
+        sampler.SeedHistory(promptTokens);
+
         var ppSw = Stopwatch.StartNew();
         var offset = commonPrefix;
         while (offset < promptTokens.Length)
@@ -148,18 +152,16 @@ public static class GenerationRunner
             ct.ThrowIfCancellationRequested();
             var chunkLen = Math.Min(batchSize, promptTokens.Length - offset);
             var isLastChunk = offset + chunkLen == promptTokens.Length;
-            engine.ForwardTokens(
-                seq,
-                promptTokens.AsSpan(offset, chunkLen),
-                isLastChunk ? logits : Span<float>.Empty,
-                computeLogits: isLastChunk);
+            if (isLastChunk)
+                engine.ForwardTokensSelectedLogits(seq, promptTokens.AsSpan(offset, chunkLen), logits, sampler.AcceptedTokens());
+            else
+                engine.ForwardTokens(seq, promptTokens.AsSpan(offset, chunkLen), Span<float>.Empty, computeLogits: false);
             offset += chunkLen;
         }
         ppSw.Stop();
         var promptEvalNs = (long)(ppSw.Elapsed.TotalSeconds * 1_000_000_000.0);
 
         // 4. Autoregressive decode loop.
-        var sampling = request.Sampling ?? new SamplingParams();
         var remainingCtx = Math.Max(0, maxCtx - seq.TokenCount);
         var maxGen = sampling.MaxTokens switch
         {
@@ -168,8 +170,6 @@ public static class GenerationRunner
             var n => Math.Min(n, remainingCtx)
         };
 
-        var sampler = new TokenSampler(tokenizer, sampling);
-        sampler.SeedHistory(promptTokens);
         var stopDetector = new StopSequenceDetector(sampling.StopSequences);
 
         var utf8Decoder = Encoding.UTF8.GetDecoder();
@@ -227,7 +227,7 @@ public static class GenerationRunner
             }
 
             singleTok[0] = nextTok;
-            engine.ForwardTokens(seq, singleTok, logits, computeLogits: true);
+            engine.ForwardTokensSelectedLogits(seq, singleTok, logits, sampler.AcceptedTokens()); // With a grammar, often only a few tokens are possible.
         }
 
         // Flush any pending multi-byte UTF-8 state and stop-sequence holdback characters.

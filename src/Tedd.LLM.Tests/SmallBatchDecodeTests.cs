@@ -292,6 +292,77 @@ public sealed unsafe class SmallBatchDecodeTests
         }
     }
 
+    [Theory]
+    [MemberData(nameof(WeightTypes))]
+    public void SelectedRowsHaveTheBitsOfMatVec(GgmlType type)
+    {
+        const int k = 512;
+        var x = RandomActivations(2, k, 3);
+        var rng = new Random(4);
+        foreach (var interleave in new[] { false, true })
+        foreach (var rows in new[] { 1, 6, 64, 203, 2056 })
+        {
+            using var w = new Matrix(type, rows, k, 10 + rows, interleave);
+            var all = new float[rows];
+            var actual = new float[rows + 1];
+            fixed (float* px = x, pe = all, pa = actual)
+            {
+                foreach (var threads in new[] { 1, 4 })
+                foreach (var softcap in new[] { 0f, 30f })
+                {
+                    CpuTensorOps.MatVec(w.Info, px, pe, threads);
+                    if (softcap > 0f) CpuTensorOps.SoftcapInPlace(pe, rows, softcap, threads);
+                    foreach (var count in new[] { 0, 1, 3, 100, 2 * rows })
+                    {
+                        // Random order, with duplicates and with rows outside the matrix.
+                        var selected = Enumerable.Range(0, count).Select(_ => rng.Next(-1, rows + 1)).ToArray();
+                        var expected = Enumerable.Range(0, rows).Select(r => selected.Contains(r) ? all[r] : float.NegativeInfinity).ToArray();
+                        Array.Fill(actual, float.NaN);
+                        CpuTensorOps.MatVecSelected(w.Info, px, pa, selected, threads, softcap);
+                        Assert.True(SameBits(expected, actual.AsSpan(0, rows)), $"{type} rows={rows} count={count} threads={threads} interleave={interleave} softcap={softcap}");
+                        Assert.True(float.IsNaN(actual[rows]));
+                    }
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Models))]
+    public void SelectedLogitsHaveTheBitsOfAllLogits(string arch, GgmlType type)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"selected-{arch}-{type}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            var vocab = weights.Params.VocabSize;
+            var rng = new Random(7);
+            var all = new float[vocab];
+            var actual = new float[vocab];
+            using var a = engine.CreateSequence();
+            using var b = engine.CreateSequence();
+            foreach (var n in new[] { 3, 1, 1, 12, 1, 5 })
+            {
+                var tokens = Enumerable.Range(0, n).Select(_ => rng.Next(3, vocab)).ToArray();
+                int[] selected = [vocab - 1, 0, rng.Next(vocab), rng.Next(vocab)];
+                engine.ForwardTokens(a, tokens, all);
+                engine.ForwardTokensSelectedLogits(b, tokens, actual, selected);
+                var expected = Enumerable.Range(0, vocab).Select(t => selected.Contains(t) ? all[t] : float.NegativeInfinity).ToArray();
+                Assert.True(SameBits(expected, actual), $"{arch} {type}: {n} tokens");
+                AssertSameState(a, b, $"{arch} {type} after {n} tokens");
+            }
+            engine.ForwardTokens(a, [4], all);
+            engine.ForwardTokensSelectedLogits(b, [4], actual, []);
+            Assert.True(SameBits(all, actual), $"{arch} {type}: an empty selection");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     public static TheoryData<string, GgmlType> Models()
     {
         var data = new TheoryData<string, GgmlType>();

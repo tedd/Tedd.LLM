@@ -17,10 +17,7 @@ public sealed class GrammarTokenFilter
 
     private readonly LlmTokenizer _tokenizer;
     private readonly GbnfState _state;
-    private int[] _accepted = [];
-    private int _acceptedCount;
-    private int _acceptedVersion;
-    private bool _hasAccepted;
+    private int[] _ids = [];
     private TokenCandidate[] _candidates = [];
 
     public GrammarTokenFilter(LlmTokenizer tokenizer, GbnfState state)
@@ -31,19 +28,12 @@ public sealed class GrammarTokenFilter
 
     /// <summary>
     /// The ids of all tokens that the state accepts now, in no specified order. Returns false when the state accepts open text or more than
-    /// <see cref="MaxAcceptedTokens"/> tokens. The list is valid until the next call of a method of this filter.
+    /// <see cref="MaxAcceptedTokens"/> tokens. The list does not change afterwards.
     /// </summary>
     public bool TryGetAcceptedTokens(out ReadOnlySpan<int> ids)
     {
-        if (!_hasAccepted || _acceptedVersion != _state.Version)
-        {
-            if (_accepted.Length < MaxAcceptedTokens) _accepted = new int[MaxAcceptedTokens];
-            _acceptedCount = _state.EnumerateTokens(_tokenizer.GrammarIndex, _accepted.AsSpan(0, MaxAcceptedTokens), onlyIfFew: true);
-            _acceptedVersion = _state.Version;
-            _hasAccepted = true;
-        }
-        ids = _acceptedCount >= 0 ? _accepted.AsSpan(0, _acceptedCount) : default;
-        return _acceptedCount >= 0;
+        if (_ids.Length < MaxAcceptedTokens) _ids = new int[MaxAcceptedTokens];
+        return _state.TryGetFewTokens(_tokenizer.GrammarIndex, _ids.AsSpan(0, MaxAcceptedTokens), out ids);
     }
 
     /// <summary>
@@ -75,10 +65,9 @@ public sealed class GrammarTokenFilter
         if (count > MaxAcceptedTokens && _state.IsAligned)
         {
             // All or most of the vocabulary: walk the grammar once per common prefix, not once per token.
-            if (_accepted.Length < _tokenizer.VocabSize) _accepted = new int[_tokenizer.VocabSize];
-            _hasAccepted = false;
-            var accepted = _state.EnumerateTokens(_tokenizer.GrammarIndex, _accepted, onlyIfFew: false);
-            if (accepted >= 0) return Best(logits, _accepted.AsSpan(0, accepted), count);
+            if (_ids.Length < _tokenizer.VocabSize) _ids = new int[_tokenizer.VocabSize];
+            var accepted = _state.EnumerateTokens(_tokenizer.GrammarIndex, _ids);
+            if (accepted >= 0) return Best(logits, _ids.AsSpan(0, accepted), count);
         }
 
         if (_candidates.Length < logits.Length) _candidates = new TokenCandidate[logits.Length];
