@@ -1,5 +1,6 @@
 // Purpose: end-to-end architecture tests (Llama, Qwen2, Qwen3, Qwen3.5, LFM2, Gemma4) verifying CPU prefill/decode/batch/fork/rewind parity and Vulkan GPU vs CPU parity.
 // Responsibilities: build compact synthetic GGUF models in every architecture and assert exact numerical agreement across execution paths.
+using System.Runtime.InteropServices;
 using System.Text;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Kernels;
@@ -132,15 +133,21 @@ public sealed class ArchitectureAndVulkanParityTests
         Assert.True(maxDiff <= maxTol, $"{label}: maxDiff={maxDiff:E3} > {maxTol:E3} at idx={worstIdx} ({expected[worstIdx]:F5} vs {actual[worstIdx]:F5})");
     }
 
-    internal static void WriteSyntheticArchitectureGguf(string path, string arch)
+    /// <summary>
+    /// Write a random model. With a <paramref name="matrixType"/> other than F32, the model is wide enough for 256-column blocks, and every matrix with such rows
+    /// has random blocks of that type.
+    /// </summary>
+    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32)
     {
         const int vocab = 64;
-        var embd = arch == "qwen35" ? 128 : 64;
-        var ff = arch == "qwen35" ? 256 : 128;
+        var wide = matrixType != GgmlType.F32;
+        var embd = wide ? 256 : arch == "qwen35" ? 128 : 64;
+        var ff = wide ? 512 : arch == "qwen35" ? 256 : 128;
         var nLayers = arch is "qwen35" or "gemma4" ? 4 : 2;
-        var heads = arch == "qwen35" ? 2 : 4;
-        var kvHeads = arch == "qwen35" ? 1 : 2;
-        var headDim = arch == "qwen35" ? 64 : 16;
+        var heads = arch == "qwen35" && !wide ? 2 : 4;
+        var kvHeads = arch == "qwen35" && !wide ? 1 : 2;
+        var headDim = arch == "qwen35" || wide ? 64 : 16;
+        GgmlType TypeOf(ulong[] dims) => wide && dims.Length == 2 && dims[0] % 256 == 0 ? matrixType : GgmlType.F32;
 
         var tokens = new string[vocab];
         var types = new int[vocab];
@@ -333,17 +340,22 @@ public sealed class ArchitectureAndVulkanParityTests
             WriteStr(bw, t.Name);
             bw.Write((uint)t.Dims.Length);
             foreach (var d in t.Dims) bw.Write(d);
-            bw.Write((uint)GgmlType.F32);
+            var type = TypeOf(t.Dims);
+            bw.Write((uint)type);
             bw.Write(dataOffset);
-            var bytes = (ulong)t.Data.Length * sizeof(float);
+            var bytes = (ulong)(GgmlTypeInfo.RowBytes(type, (long)t.Dims[0]) * (t.Data.Length / (int)t.Dims[0]));
             dataOffset = (dataOffset + bytes + 31UL) & ~31UL;
         }
         var pad = (32 - (int)(ms.Position % 32)) % 32;
         for (var i = 0; i < pad; i++) bw.Write((byte)0);
         foreach (var t in tensors)
         {
-            foreach (var f in t.Data) bw.Write(f);
-            var bLen = t.Data.Length * sizeof(float);
+            var type = TypeOf(t.Dims);
+            var raw = type == GgmlType.F32
+                ? MemoryMarshal.AsBytes(t.Data.AsSpan()).ToArray()
+                : SyntheticWeights.RandomRows(type, (int)t.Dims[1], (int)t.Dims[0], 0.1f, rng);
+            bw.Write(raw);
+            var bLen = raw.Length;
             var tPad = (32 - (bLen % 32)) % 32;
             for (var i = 0; i < tPad; i++) bw.Write((byte)0);
         }

@@ -161,12 +161,15 @@ internal static unsafe class InterleavedMatVec
     // Row ranges
     // =========================================================================
 
-    /// <summary>output[r] = W[r] * x + bias[r] for r0 to r1. A range that starts or ends in a panel is permitted.</summary>
+    /// <summary>
+    /// output[r] = W[r] * x + bias[r] for r0 to r1. A range that starts or ends in a panel is permitted.
+    /// <paramref name="prefetchEnd"/> is the end of the rows that the caller will read after r1, or 0.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void MatVecRows(GgmlType tagged, byte* w, long rowBytes, BlockQ8_1* q81, BlockQ8_K* q8k, float* output, float* bias, int k, int r0, int r1)
+    internal static void MatVecRows(GgmlType tagged, byte* w, long rowBytes, BlockQ8_1* q81, BlockQ8_K* q8k, float* output, float* bias, int k, int r0, int r1, int prefetchEnd = 0)
     {
         float* part = stackalloc float[Rows];
-        var last = LastLine(w, rowBytes, r1);
+        var last = LastLine(w, rowBytes, Math.Max(r1, prefetchEnd));
         for (var r = r0 & ~(Rows - 1); r < r1; r += Rows)
         {
             if (r >= r0 && r + Rows <= r1)

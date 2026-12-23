@@ -51,11 +51,11 @@ public static unsafe class CpuTensorOps
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ComputeMatVecRows(
         GgmlType type, byte* wPtr, long rowBytes, float* x, BlockQ8_1* q81, BlockQ8_K* q8k,
-        float* output, float* bias, int k, int r0, int r1)
+        float* output, float* bias, int k, int r0, int r1, int prefetchEnd)
     {
         if (InterleavedMatVec.IsTagged(type))
         {
-            InterleavedMatVec.MatVecRows(type, wPtr, rowBytes, q81, q8k, output, bias, k, r0, r1);
+            InterleavedMatVec.MatVecRows(type, wPtr, rowBytes, q81, q8k, output, bias, k, r0, r1, prefetchEnd);
             return;
         }
         if (bias == null)
@@ -66,9 +66,9 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
+                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 4, r, prefetchEnd));
                     for (; r <= r1 - 2; r += 2)
-                        GgmlQuant.MatVec2RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 2, r, r1));
+                        GgmlQuant.MatVec2RowsQ4_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 2, r, prefetchEnd));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wPtr + r * rowBytes), q8k, k);
                     return;
@@ -77,7 +77,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 2; r += 2)
-                        GgmlQuant.MatVec2RowsQ6_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 2, r, r1));
+                        GgmlQuant.MatVec2RowsQ6_K_Q8_K(wPtr + r * rowBytes, rowBytes, q8k, k, output + r, PrefetchOffset(rowBytes, 2, r, prefetchEnd));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)(wPtr + r * rowBytes), q8k, k);
                     return;
@@ -90,7 +90,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ8_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
+                        GgmlQuant.MatVec4RowsQ8_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, prefetchEnd));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wPtr + r * rowBytes), q81, k);
                     return;
@@ -99,7 +99,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ5_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
+                        GgmlQuant.MatVec4RowsQ5_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, prefetchEnd));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)(wPtr + r * rowBytes), q81, k);
                     return;
@@ -108,7 +108,7 @@ public static unsafe class CpuTensorOps
                 {
                     var r = r0;
                     for (; r <= r1 - 4; r += 4)
-                        GgmlQuant.MatVec4RowsQ4_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, r1));
+                        GgmlQuant.MatVec4RowsQ4_0_Q8_1(wPtr + r * rowBytes, rowBytes, q81, k, output + r, PrefetchOffset(rowBytes, 4, r, prefetchEnd));
                     for (; r < r1; r++)
                         output[r] = GgmlQuant.VecDotQ4_0_Q8_1((BlockQ4_0*)(wPtr + r * rowBytes), q81, k);
                     return;
@@ -133,8 +133,32 @@ public static unsafe class CpuTensorOps
         }
 
         // With bias: compute dot products via fast path then add bias.
-        ComputeMatVecRows(type, wPtr, rowBytes, x, q81, q8k, output, null, k, r0, r1);
+        ComputeMatVecRows(type, wPtr, rowBytes, x, q81, q8k, output, null, k, r0, r1, prefetchEnd);
         for (var r = r0; r < r1; r++) output[r] += bias[r];
+    }
+
+    // Rows that all tokens of a small batch process before the next rows. The gate and up rows of one group (up to 17 KB) stay in L1. A multiple of 4 keeps
+    // the row groups of the micro-kernels, and thus the bits, of an ungrouped range.
+    private const int SmallBatchRowGroup = 8;
+
+    /// <summary>
+    /// Rows [r0, r1) for a batch below <see cref="PackedGemm.MinTokens"/> tokens. Each row group is read from memory for the first token and from L1 for the others.
+    /// Every token uses the same kernels as single-token decode, so a batch gives the same bits as one call per token.
+    /// </summary>
+    private static void ComputeSmallBatchRows(
+        GgmlType type, byte* wPtr, long rowBytes, float* xBatch, BlockQ8_1* q81, BlockQ8_K* q8k,
+        float* outputBatch, float* bias, int k, int m, int tokenCount, int r0, int r1)
+    {
+        var group = tokenCount == 1 ? r1 - r0 : SmallBatchRowGroup;
+        for (var r = r0; r < r1; r += group)
+        {
+            for (var t = 0; t < tokenCount; t++)
+            {
+                ComputeMatVecRows(
+                    type, wPtr, rowBytes, xBatch + (long)t * k, q81 == null ? null : q81 + (long)t * (k / 32), q8k == null ? null : q8k + (long)t * (k / 256),
+                    outputBatch + (long)t * m, bias, k, r, Math.Min(r1, r + group), prefetchEnd: t == 0 ? r1 : 0);
+            }
+        }
     }
 
     /// <summary>Transpose 4 rows x 8 tokens from row-major buf[4][8] and store 4 contiguous floats per token into outBase[t*m + r..r+3] (+ optional bias).</summary>
@@ -605,7 +629,7 @@ public static unsafe class CpuTensorOps
     // Single MatVec / MatMul (zero-alloc spin-barrier + dynamic work-stealing!)
     // =========================================================================
 
-    /// <summary>The weight rows that a single-token dispatch reads: the interleaved panels when the tensor has them, else the GGUF rows.</summary>
+    /// <summary>The weight rows that a dispatch reads: for a small batch the interleaved panels when the tensor has them, else the GGUF rows.</summary>
     private readonly struct WeightRows
     {
         public readonly byte* Ptr;
@@ -622,7 +646,7 @@ public static unsafe class CpuTensorOps
 
     private static bool HasInterleaved(GgufTensorInfo w) => w.Interleaved != null && !UseExactFloat32Dot;
 
-    private static WeightRows RowsFor(GgufTensorInfo w, int tokenCount) => new(w, tokenCount == 1 && HasInterleaved(w));
+    private static WeightRows RowsFor(GgufTensorInfo w, int tokenCount) => new(w, tokenCount < PackedGemm.MinTokens && HasInterleaved(w));
 
     private struct MatVecTask
     {
@@ -635,6 +659,7 @@ public static unsafe class CpuTensorOps
         public float* Bias;
         public int K;
         public int M;
+        public int TokenCount;
         public int Chunk;
         public GgmlType Type;
         public long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
@@ -651,18 +676,22 @@ public static unsafe class CpuTensorOps
             var r0 = Interlocked.Add(ref s.NextRow, chunk) - chunk;
             if (r0 >= m) return;
             var r1 = Math.Min(m, r0 + chunk);
-            ComputeMatVecRows(s.Type, s.WPtr, s.RowBytes, s.X, s.Q81, s.Q8K, s.Output, s.Bias, s.K, r0, r1);
+            ComputeSmallBatchRows(s.Type, s.WPtr, s.RowBytes, s.X, s.Q81, s.Q8K, s.Output, s.Bias, s.K, m, s.TokenCount, r0, r1);
         }
     }
 
     /// <summary>Parallel quantized matrix-vector multiply: out[M] = W[M x K] * x[K].</summary>
+    public static void MatVec(GgufTensorInfo weight, float* x, float* output, int threads, float* bias = null) =>
+        MatMulSmallBatch(weight, x, output, 1, threads, bias);
+
+    /// <summary>Matrix multiply for a batch below <see cref="PackedGemm.MinTokens"/> tokens, with the bits of one <see cref="MatVec"/> per token.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static void MatVec(GgufTensorInfo weight, float* x, float* output, int threads, float* bias = null)
+    private static void MatMulSmallBatch(GgufTensorInfo weight, float* x, float* output, int tokenCount, int threads, float* bias)
     {
         var k = checked((int)weight.Ne0);
         var m = checked((int)weight.Ne1);
         var type = weight.Type;
-        var rows = RowsFor(weight, 1);
+        var rows = RowsFor(weight, tokenCount);
         var needsQ8K = NeedsQ8K(type, k);
         var needsQ81 = NeedsQ80(type, k);
 
@@ -676,20 +705,13 @@ public static unsafe class CpuTensorOps
             BlockQ8_1* q81 = null;
             if (acquired)
             {
-                if (needsQ8K)
-                {
-                    q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(k / 256) * (nuint)sizeof(BlockQ8_K));
-                    GgmlQuant.QuantizeRowQ8_K(x, q8k, k);
-                }
-                else if (needsQ81)
-                {
-                    q81 = (BlockQ8_1*)pool.GetAlignedScratchA((nuint)(k / 32) * (nuint)sizeof(BlockQ8_1));
-                    GgmlQuant.QuantizeRowQ8_1(x, q81, k);
-                }
+                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * (k / 256)) * (nuint)sizeof(BlockQ8_K));
+                else if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchA((nuint)(tokenCount * (k / 32)) * (nuint)sizeof(BlockQ8_1));
+                QuantizeSmallBatch(x, q8k, q81, tokenCount, k);
 
                 if (threads <= 1 || m < 64)
                 {
-                    ComputeMatVecRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, 0, m);
+                    ComputeSmallBatchRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, m, tokenCount, 0, m);
                 }
                 else
                 {
@@ -705,6 +727,7 @@ public static unsafe class CpuTensorOps
                         Bias = bias,
                         K = k,
                         M = m,
+                        TokenCount = tokenCount,
                         Chunk = chunk,
                         Type = rows.Type,
                         NextRow = 0
@@ -714,14 +737,15 @@ public static unsafe class CpuTensorOps
                 return;
             }
 
-            if (needsQ8K) rentedQ8K = ArrayPool<BlockQ8_K>.Shared.Rent(k / 256);
-            else if (needsQ81) rentedQ81 = ArrayPool<BlockQ8_1>.Shared.Rent(k / 32);
+            if (needsQ8K) rentedQ8K = ArrayPool<BlockQ8_K>.Shared.Rent(tokenCount * (k / 256));
+            else if (needsQ81) rentedQ81 = ArrayPool<BlockQ8_1>.Shared.Rent(tokenCount * (k / 32));
             fixed (BlockQ8_K* pK = rentedQ8K)
             fixed (BlockQ8_1* p1 = rentedQ81)
             {
-                if (needsQ8K) { q8k = pK; GgmlQuant.QuantizeRowQ8_K(x, q8k, k); }
-                else if (needsQ81) { q81 = p1; GgmlQuant.QuantizeRowQ8_1(x, q81, k); }
-                ComputeMatVecRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, 0, m);
+                q8k = pK;
+                q81 = p1;
+                QuantizeSmallBatch(x, q8k, q81, tokenCount, k);
+                ComputeSmallBatchRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, m, tokenCount, 0, m);
             }
         }
         finally
@@ -729,6 +753,17 @@ public static unsafe class CpuTensorOps
             if (acquired) pool.Release();
             if (rentedQ8K != null) ArrayPool<BlockQ8_K>.Shared.Return(rentedQ8K);
             if (rentedQ81 != null) ArrayPool<BlockQ8_1>.Shared.Return(rentedQ81);
+        }
+    }
+
+    /// <summary>Quantize the activations of a small batch on the calling thread. A null destination is skipped.</summary>
+    private static void QuantizeSmallBatch(float* xBatch, BlockQ8_K* q8k, BlockQ8_1* q81, int tokenCount, int k)
+    {
+        for (var t = 0; t < tokenCount; t++)
+        {
+            var xt = xBatch + (long)t * k;
+            if (q8k != null) GgmlQuant.QuantizeRowQ8_K(xt, q8k + (long)t * (k / 256), k);
+            if (q81 != null) GgmlQuant.QuantizeRowQ8_1(xt, q81 + (long)t * (k / 32), k);
         }
     }
 
@@ -864,9 +899,9 @@ public static unsafe class CpuTensorOps
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void MatMul(GgufTensorInfo weight, float* xBatch, float* outputBatch, int tokenCount, int threads, float* bias = null)
     {
-        if (tokenCount == 1)
+        if (tokenCount < PackedGemm.MinTokens)
         {
-            MatVec(weight, xBatch, outputBatch, threads, bias);
+            MatMulSmallBatch(weight, xBatch, outputBatch, tokenCount, threads, bias);
             return;
         }
 
@@ -979,14 +1014,14 @@ public static unsafe class CpuTensorOps
             if (g0 >= totalRows) return;
             var g1 = Math.Min(totalRows, g0 + chunk);
 
-            if (s.TokenCount == 1)
+            if (s.TokenCount < PackedGemm.MinTokens)
             {
                 if (g0 < qEnd)
-                    ComputeMatVecRows(s.Tq, s.Wq, s.RbQ, s.XBatch, s.Q81, s.Q8K, s.OutQ, s.Bq, s.K, g0, Math.Min(g1, qEnd));
+                    ComputeSmallBatchRows(s.Tq, s.Wq, s.RbQ, s.XBatch, s.Q81, s.Q8K, s.OutQ, s.Bq, s.K, s.Mq, s.TokenCount, g0, Math.Min(g1, qEnd));
                 if (g1 > qEnd && g0 < kEnd)
-                    ComputeMatVecRows(s.Tk, s.Wk, s.RbK, s.XBatch, s.Q81, s.Q8K, s.OutK, s.Bk, s.K, Math.Max(g0, qEnd) - qEnd, Math.Min(g1, kEnd) - qEnd);
+                    ComputeSmallBatchRows(s.Tk, s.Wk, s.RbK, s.XBatch, s.Q81, s.Q8K, s.OutK, s.Bk, s.K, s.Mk, s.TokenCount, Math.Max(g0, qEnd) - qEnd, Math.Min(g1, kEnd) - qEnd);
                 if (g1 > kEnd && s.Wv != null)
-                    ComputeMatVecRows(s.Tv, s.Wv, s.RbV, s.XBatch, s.Q81, s.Q8K, s.OutV, s.Bv, s.K, Math.Max(g0, kEnd) - kEnd, g1 - kEnd);
+                    ComputeSmallBatchRows(s.Tv, s.Wv, s.RbV, s.XBatch, s.Q81, s.Q8K, s.OutV, s.Bv, s.K, s.Mv, s.TokenCount, Math.Max(g0, kEnd) - kEnd, g1 - kEnd);
             }
             else
             {
@@ -1046,10 +1081,11 @@ public static unsafe class CpuTensorOps
         try
         {
             BlockQ8_K* q8k = null; BlockQ8_1* q81 = null; PanelQ8K_8* p8k = null; PanelQ81_8* p81 = null;
-            if (tokenCount == 1)
+            if (tokenCount < PackedGemm.MinTokens)
             {
-                if (needsQ8K) { q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)blocksPerTokK * (nuint)sizeof(BlockQ8_K)); GgmlQuant.QuantizeRowQ8_K(xBatch, q8k, k); }
-                if (needsQ81) { q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)blocksPerTok0 * (nuint)sizeof(BlockQ8_1)); GgmlQuant.QuantizeRowQ8_1(xBatch, q81, k); }
+                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
+                if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
+                QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
             }
             else
             {
@@ -1076,7 +1112,7 @@ public static unsafe class CpuTensorOps
             }
 
             var totalRows = mQ + mK + mV;
-            var chunk = tokenCount == 1 ? 32 : 16;
+            var chunk = tokenCount < PackedGemm.MinTokens ? 32 : 16;
             var rowsQ = RowsFor(wQ, tokenCount);
             var rowsK = RowsFor(wK, tokenCount);
             var rowsV = wV != null ? RowsFor(wV, tokenCount) : default;
@@ -1135,12 +1171,12 @@ public static unsafe class CpuTensorOps
             if (g0 >= total) return;
             var g1 = Math.Min(total, g0 + chunk);
 
-            if (s.TokenCount == 1)
+            if (s.TokenCount < PackedGemm.MinTokens)
             {
-                if (g0 < e0) ComputeMatVecRows(s.T0, s.W0, s.Rb0, s.XBatch, s.Q81, s.Q8K, s.Out0, null, s.K, g0, Math.Min(g1, e0));
-                if (g1 > e0 && g0 < e1) ComputeMatVecRows(s.T1, s.W1, s.Rb1, s.XBatch, s.Q81, s.Q8K, s.Out1, null, s.K, Math.Max(g0, e0) - e0, Math.Min(g1, e1) - e0);
-                if (g1 > e1 && g0 < e2) ComputeMatVecRows(s.T2, s.W2, s.Rb2, s.XBatch, s.Q81, s.Q8K, s.Out2, null, s.K, Math.Max(g0, e1) - e1, Math.Min(g1, e2) - e1);
-                if (g1 > e2) ComputeMatVecRows(s.T3, s.W3, s.Rb3, s.XBatch, s.Q81, s.Q8K, s.Out3, null, s.K, Math.Max(g0, e2) - e2, g1 - e2);
+                if (g0 < e0) ComputeSmallBatchRows(s.T0, s.W0, s.Rb0, s.XBatch, s.Q81, s.Q8K, s.Out0, null, s.K, s.M0, s.TokenCount, g0, Math.Min(g1, e0));
+                if (g1 > e0 && g0 < e1) ComputeSmallBatchRows(s.T1, s.W1, s.Rb1, s.XBatch, s.Q81, s.Q8K, s.Out1, null, s.K, s.M1, s.TokenCount, Math.Max(g0, e0) - e0, Math.Min(g1, e1) - e0);
+                if (g1 > e1 && g0 < e2) ComputeSmallBatchRows(s.T2, s.W2, s.Rb2, s.XBatch, s.Q81, s.Q8K, s.Out2, null, s.K, s.M2, s.TokenCount, Math.Max(g0, e1) - e1, Math.Min(g1, e2) - e1);
+                if (g1 > e2) ComputeSmallBatchRows(s.T3, s.W3, s.Rb3, s.XBatch, s.Q81, s.Q8K, s.Out3, null, s.K, s.M3, s.TokenCount, Math.Max(g0, e2) - e2, g1 - e2);
             }
             else
             {
@@ -1198,10 +1234,11 @@ public static unsafe class CpuTensorOps
         try
         {
             BlockQ8_K* q8k = null; BlockQ8_1* q81 = null; PanelQ8K_8* p8k = null; PanelQ81_8* p81 = null;
-            if (tokenCount == 1)
+            if (tokenCount < PackedGemm.MinTokens)
             {
-                if (needsQ8K) { q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)blocksPerTokK * (nuint)sizeof(BlockQ8_K)); GgmlQuant.QuantizeRowQ8_K(xBatch, q8k, k); }
-                if (needsQ81) { q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)blocksPerTok0 * (nuint)sizeof(BlockQ8_1)); GgmlQuant.QuantizeRowQ8_1(xBatch, q81, k); }
+                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
+                if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
+                QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
             }
             else
             {
@@ -1230,7 +1267,7 @@ public static unsafe class CpuTensorOps
             }
 
             var totalRows = m0 + m1 + m2 + m3;
-            var chunk = tokenCount == 1 ? 32 : 16;
+            var chunk = tokenCount < PackedGemm.MinTokens ? 32 : 16;
             var rows0 = RowsFor(w0, tokenCount);
             var rows1 = RowsFor(w1, tokenCount);
             var rows2 = RowsFor(w2, tokenCount);
@@ -1288,7 +1325,8 @@ public static unsafe class CpuTensorOps
         return 0.5f * g * (1f + MathF.Tanh(Sqrt2OverPi * g * (1f + Coeff * g * g))) * u;
     }
 
-    private static void ComputeFusedGateUpRange(ref FusedGateUpTask s, int r0, int r1)
+    /// <summary>Gate, up and activation of token <paramref name="t"/> of a small batch for rows [r0, r1).</summary>
+    private static void ComputeGateUpTokenRows(ref FusedGateUpTask s, int t, int r0, int r1, int prefetchEnd)
     {
         var k = s.K;
         var isGelu = s.IsGelu;
@@ -1296,109 +1334,126 @@ public static unsafe class CpuTensorOps
         var wUp = s.WUp;
         var rbGate = s.RbGate;
         var rbUp = s.RbUp;
-
-        if (s.TokenCount == 1)
+        var x = s.XBatch + (long)t * k;
+        var q8k = s.Q8K == null ? null : s.Q8K + (long)t * s.BlocksPerTokK;
+        var q81 = s.Q81 == null ? null : s.Q81 + (long)t * s.BlocksPerTok0;
+        var outAct = s.OutAct + (long)t * s.M;
+        float* gBuf = stackalloc float[8];
+        float* uBuf = stackalloc float[8];
+        if (InterleavedMatVec.IsTagged(s.TGate))
         {
-            var outAct = s.OutAct;
-            float* gBuf = stackalloc float[8];
-            float* uBuf = stackalloc float[8];
-            if (InterleavedMatVec.IsTagged(s.TGate))
+            // r0 and r1 are multiples of 8: the chunk is 32 rows and an interleaved matrix has a multiple of 8 rows.
+            var lastGate = InterleavedMatVec.LastLine(wGate, rbGate, Math.Max(r1, prefetchEnd));
+            var lastUp = InterleavedMatVec.LastLine(wUp, rbUp, Math.Max(r1, prefetchEnd));
+            for (var r = r0; r < r1; r += InterleavedMatVec.Rows)
             {
-                // r0 and r1 are multiples of 8: the chunk is 32 rows and an interleaved matrix has a multiple of 8 rows.
-                var lastGate = InterleavedMatVec.LastLine(wGate, rbGate, r1);
-                var lastUp = InterleavedMatVec.LastLine(wUp, rbUp, r1);
-                for (var r = r0; r < r1; r += InterleavedMatVec.Rows)
-                {
-                    InterleavedMatVec.Panel(s.TGate, wGate + r * rbGate, lastGate, s.Q81, s.Q8K, k, gBuf);
-                    InterleavedMatVec.Panel(s.TUp, wUp + r * rbUp, lastUp, s.Q81, s.Q8K, k, uBuf);
-                    ApplyAct8(gBuf, uBuf, outAct + r, isGelu);
-                }
-                return;
-            }
-            if (s.TGate == s.TUp)
-            {
-                switch (s.TGate)
-                {
-                    case GgmlType.Q4_K when s.Q8K != null:
-                    {
-                        var r = r0;
-                        for (; r <= r1 - 4; r += 4)
-                        {
-                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf, PrefetchOffset(rbGate, 4, r, r1));
-                            GgmlQuant.MatVec4RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf, PrefetchOffset(rbUp, 4, r, r1));
-                            outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
-                            outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
-                            outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
-                            outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
-                        }
-                        for (; r <= r1 - 2; r += 2)
-                        {
-                            GgmlQuant.MatVec2RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf, PrefetchOffset(rbGate, 2, r, r1));
-                            GgmlQuant.MatVec2RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf, PrefetchOffset(rbUp, 2, r, r1));
-                            outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
-                            outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
-                        }
-                        for (; r < r1; r++)
-                            outAct[r] = ApplyAct(GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wGate + r * rbGate), s.Q8K, k), GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wUp + r * rbUp), s.Q8K, k), isGelu);
-                        return;
-                    }
-                    case GgmlType.Q5_0 when s.Q81 != null:
-                    {
-                        var r = r0;
-                        for (; r <= r1 - 4; r += 4)
-                        {
-                            GgmlQuant.MatVec4RowsQ5_0_Q8_1(wGate + r * rbGate, rbGate, s.Q81, k, gBuf, PrefetchOffset(rbGate, 4, r, r1));
-                            GgmlQuant.MatVec4RowsQ5_0_Q8_1(wUp + r * rbUp, rbUp, s.Q81, k, uBuf, PrefetchOffset(rbUp, 4, r, r1));
-                            outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
-                            outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
-                            outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
-                            outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
-                        }
-                        for (; r < r1; r++)
-                            outAct[r] = ApplyAct(GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)(wGate + r * rbGate), s.Q81, k), GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)(wUp + r * rbUp), s.Q81, k), isGelu);
-                        return;
-                    }
-                    case GgmlType.Q8_0 when s.Q81 != null:
-                    {
-                        var r = r0;
-                        for (; r <= r1 - 4; r += 4)
-                        {
-                            GgmlQuant.MatVec4RowsQ8_0_Q8_1(wGate + r * rbGate, rbGate, s.Q81, k, gBuf, PrefetchOffset(rbGate, 4, r, r1));
-                            GgmlQuant.MatVec4RowsQ8_0_Q8_1(wUp + r * rbUp, rbUp, s.Q81, k, uBuf, PrefetchOffset(rbUp, 4, r, r1));
-                            outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
-                            outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
-                            outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
-                            outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
-                        }
-                        for (; r < r1; r++)
-                            outAct[r] = ApplyAct(GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wGate + r * rbGate), s.Q81, k), GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wUp + r * rbUp), s.Q81, k), isGelu);
-                        return;
-                    }
-                    case GgmlType.Q6_K when s.Q8K != null:
-                    {
-                        var r = r0;
-                        for (; r <= r1 - 2; r += 2)
-                        {
-                            GgmlQuant.MatVec2RowsQ6_K_Q8_K(wGate + r * rbGate, rbGate, s.Q8K, k, gBuf, PrefetchOffset(rbGate, 2, r, r1));
-                            GgmlQuant.MatVec2RowsQ6_K_Q8_K(wUp + r * rbUp, rbUp, s.Q8K, k, uBuf, PrefetchOffset(rbUp, 2, r, r1));
-                            outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
-                            outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
-                        }
-                        for (; r < r1; r++)
-                            outAct[r] = ApplyAct(GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)(wGate + r * rbGate), s.Q8K, k), GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)(wUp + r * rbUp), s.Q8K, k), isGelu);
-                        return;
-                    }
-                }
-            }
-
-            for (var r = r0; r < r1; r++)
-            {
-                var g = GgmlQuant.VecDot(s.TGate, wGate + r * rbGate, s.XBatch, null, s.Q8K, k);
-                var u = GgmlQuant.VecDot(s.TUp, wUp + r * rbUp, s.XBatch, null, s.Q8K, k);
-                outAct[r] = ApplyAct(g, u, isGelu);
+                InterleavedMatVec.Panel(s.TGate, wGate + r * rbGate, lastGate, q81, q8k, k, gBuf);
+                InterleavedMatVec.Panel(s.TUp, wUp + r * rbUp, lastUp, q81, q8k, k, uBuf);
+                ApplyAct8(gBuf, uBuf, outAct + r, isGelu);
             }
             return;
         }
+        if (s.TGate == s.TUp)
+        {
+            switch (s.TGate)
+            {
+                case GgmlType.Q4_K when q8k != null:
+                {
+                    var r = r0;
+                    for (; r <= r1 - 4; r += 4)
+                    {
+                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, q8k, k, gBuf, PrefetchOffset(rbGate, 4, r, prefetchEnd));
+                        GgmlQuant.MatVec4RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, q8k, k, uBuf, PrefetchOffset(rbUp, 4, r, prefetchEnd));
+                        outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
+                        outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
+                        outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
+                        outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
+                    }
+                    for (; r <= r1 - 2; r += 2)
+                    {
+                        GgmlQuant.MatVec2RowsQ4_K_Q8_K(wGate + r * rbGate, rbGate, q8k, k, gBuf, PrefetchOffset(rbGate, 2, r, prefetchEnd));
+                        GgmlQuant.MatVec2RowsQ4_K_Q8_K(wUp + r * rbUp, rbUp, q8k, k, uBuf, PrefetchOffset(rbUp, 2, r, prefetchEnd));
+                        outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
+                        outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
+                    }
+                    for (; r < r1; r++)
+                        outAct[r] = ApplyAct(GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wGate + r * rbGate), q8k, k), GgmlQuant.VecDotQ4_K_Q8_K((BlockQ4_K*)(wUp + r * rbUp), q8k, k), isGelu);
+                    return;
+                }
+                case GgmlType.Q5_0 when q81 != null:
+                {
+                    var r = r0;
+                    for (; r <= r1 - 4; r += 4)
+                    {
+                        GgmlQuant.MatVec4RowsQ5_0_Q8_1(wGate + r * rbGate, rbGate, q81, k, gBuf, PrefetchOffset(rbGate, 4, r, prefetchEnd));
+                        GgmlQuant.MatVec4RowsQ5_0_Q8_1(wUp + r * rbUp, rbUp, q81, k, uBuf, PrefetchOffset(rbUp, 4, r, prefetchEnd));
+                        outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
+                        outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
+                        outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
+                        outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
+                    }
+                    for (; r < r1; r++)
+                        outAct[r] = ApplyAct(GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)(wGate + r * rbGate), q81, k), GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)(wUp + r * rbUp), q81, k), isGelu);
+                    return;
+                }
+                case GgmlType.Q8_0 when q81 != null:
+                {
+                    var r = r0;
+                    for (; r <= r1 - 4; r += 4)
+                    {
+                        GgmlQuant.MatVec4RowsQ8_0_Q8_1(wGate + r * rbGate, rbGate, q81, k, gBuf, PrefetchOffset(rbGate, 4, r, prefetchEnd));
+                        GgmlQuant.MatVec4RowsQ8_0_Q8_1(wUp + r * rbUp, rbUp, q81, k, uBuf, PrefetchOffset(rbUp, 4, r, prefetchEnd));
+                        outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
+                        outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
+                        outAct[r + 2] = ApplyAct(gBuf[2], uBuf[2], isGelu);
+                        outAct[r + 3] = ApplyAct(gBuf[3], uBuf[3], isGelu);
+                    }
+                    for (; r < r1; r++)
+                        outAct[r] = ApplyAct(GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wGate + r * rbGate), q81, k), GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)(wUp + r * rbUp), q81, k), isGelu);
+                    return;
+                }
+                case GgmlType.Q6_K when q8k != null:
+                {
+                    var r = r0;
+                    for (; r <= r1 - 2; r += 2)
+                    {
+                        GgmlQuant.MatVec2RowsQ6_K_Q8_K(wGate + r * rbGate, rbGate, q8k, k, gBuf, PrefetchOffset(rbGate, 2, r, prefetchEnd));
+                        GgmlQuant.MatVec2RowsQ6_K_Q8_K(wUp + r * rbUp, rbUp, q8k, k, uBuf, PrefetchOffset(rbUp, 2, r, prefetchEnd));
+                        outAct[r] = ApplyAct(gBuf[0], uBuf[0], isGelu);
+                        outAct[r + 1] = ApplyAct(gBuf[1], uBuf[1], isGelu);
+                    }
+                    for (; r < r1; r++)
+                        outAct[r] = ApplyAct(GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)(wGate + r * rbGate), q8k, k), GgmlQuant.VecDotQ6_K_Q8_K((BlockQ6_K*)(wUp + r * rbUp), q8k, k), isGelu);
+                    return;
+                }
+            }
+        }
+
+        for (var r = r0; r < r1; r++)
+        {
+            var g = GgmlQuant.VecDot(s.TGate, wGate + r * rbGate, x, null, q8k, k);
+            var u = GgmlQuant.VecDot(s.TUp, wUp + r * rbUp, x, null, q8k, k);
+            outAct[r] = ApplyAct(g, u, isGelu);
+        }
+    }
+
+    private static void ComputeFusedGateUpRange(ref FusedGateUpTask s, int r0, int r1)
+    {
+        if (s.TokenCount < PackedGemm.MinTokens)
+        {
+            var group = s.TokenCount == 1 ? r1 - r0 : SmallBatchRowGroup;
+            for (var r = r0; r < r1; r += group)
+                for (var t = 0; t < s.TokenCount; t++)
+                    ComputeGateUpTokenRows(ref s, t, r, Math.Min(r1, r + group), prefetchEnd: t == 0 ? r1 : 0);
+            return;
+        }
+
+        var k = s.K;
+        var isGelu = s.IsGelu;
+        var wGate = s.WGate;
+        var wUp = s.WUp;
+        var rbGate = s.RbGate;
+        var rbUp = s.RbUp;
 
         // Batched prefill fused Gate + Up + AVX2 SwiGLU + 4x8 transposed stores!
         var nTok = s.TokenCount;
@@ -1721,10 +1776,11 @@ public static unsafe class CpuTensorOps
         try
         {
             BlockQ8_K* q8k = null; BlockQ8_1* q81 = null; PanelQ8K_8* p8k = null; PanelQ81_8* p81 = null;
-            if (tokenCount == 1)
+            if (tokenCount < PackedGemm.MinTokens)
             {
-                if (needsQ8K) { q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)blocksPerTokK * (nuint)sizeof(BlockQ8_K)); GgmlQuant.QuantizeRowQ8_K(xBatch, q8k, k); }
-                if (needsQ81) { q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)blocksPerTok0 * (nuint)sizeof(BlockQ8_1)); GgmlQuant.QuantizeRowQ8_1(xBatch, q81, k); }
+                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
+                if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
+                QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
             }
             else
             {
@@ -1745,9 +1801,9 @@ public static unsafe class CpuTensorOps
                 }
             }
 
-            var chunk = tokenCount == 1 ? 32 : 16;
+            var chunk = tokenCount < PackedGemm.MinTokens ? 32 : 16;
             // The worker reads both matrices in the same layout.
-            var interleaved = tokenCount == 1 && HasInterleaved(wGate) && HasInterleaved(wUp);
+            var interleaved = tokenCount < PackedGemm.MinTokens && HasInterleaved(wGate) && HasInterleaved(wUp);
             var rowsGate = new WeightRows(wGate, interleaved);
             var rowsUp = new WeightRows(wUp, interleaved);
             var task = new FusedGateUpTask

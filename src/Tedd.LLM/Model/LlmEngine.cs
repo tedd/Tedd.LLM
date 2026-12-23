@@ -165,8 +165,33 @@ public sealed unsafe class LlmEngine : IDisposable
             return;
         }
 
-        CpuWorkerPool.Shared.BeginBurst(tokens.Length > 1 ? _batchThreads : _decodeThreads);
-        try { ForwardCpuTokens(seq, tokens, outLogits, computeLogits); }
+        var threads = tokens.Length > 1 ? _batchThreads : _decodeThreads;
+        CpuWorkerPool.Shared.BeginBurst(threads);
+        try { ForwardCpuTokens(seq, tokens, outLogits, computeLogits ? tokens.Length - 1 : tokens.Length, threads); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
+    /// <summary>Longest batch of <see cref="ForwardTokensAllLogits"/>.</summary>
+    public const int MaxAllLogitsTokens = PackedGemm.MinTokens - 1;
+
+    /// <summary>
+    /// Process 1 to <see cref="MaxAllLogitsTokens"/> tokens on the CPU with the decode threads and return the logits of every position in <paramref name="logits"/>
+    /// ([tokens x vocabulary]). The logits and the sequence state have the same bits as one <see cref="ForwardTokens"/> call per token, but the weights are read
+    /// from memory only once. This is the verification step of speculative decoding.
+    /// </summary>
+    public void ForwardTokensAllLogits(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> logits)
+    {
+        if (tokens.IsEmpty || tokens.Length > MaxAllLogitsTokens)
+            throw new ArgumentOutOfRangeException(nameof(tokens), $"The batch must have 1 to {MaxAllLogitsTokens} tokens.");
+        if (logits.Length < tokens.Length * _hp.VocabSize)
+            throw new ArgumentException($"The buffer must hold {tokens.Length} x {_hp.VocabSize} logits.", nameof(logits));
+        if (IsGpuActive)
+            throw new NotSupportedException("The logits of all positions are available on the CPU only.");
+        if (seq.TokenCount + tokens.Length > _maxContextTokens)
+            throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
+
+        CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
+        try { ForwardCpuTokens(seq, tokens, logits, firstLogit: 0, _decodeThreads); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
@@ -207,14 +232,14 @@ public sealed unsafe class LlmEngine : IDisposable
     // CPU Forward Pass (Single-Sequence Chunked Prefill / Single-Token Decode)
     // =========================================================================
 
-    private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, bool computeLogits)
+    // Writes the logits of the tokens from firstLogit to the last one. firstLogit = tokens.Length: no logits.
+    private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads)
     {
         var nTok = tokens.Length;
         var startPos = seq.TokenCount;
         seq.EnsureKvCapacity(startPos + nTok);
         EnsureScratch(nTok);
 
-        var threads = nTok > 1 ? _batchThreads : _decodeThreads;
         var embd = _hp.EmbeddingLength;
         var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
         var embdScale = isGemma4 ? MathF.Sqrt(embd) : 1f;
@@ -254,9 +279,9 @@ public sealed unsafe class LlmEngine : IDisposable
                 var attnPrologue = new GemmPrologue(xPtr, pendingResidual, (float*)layer.AttnNorm.DataPointer, _hp.RmsNormEps);
                 pendingResidual = null;
 
-                // Only the logits of the last token leave this function. After the last layer has updated its KV or recurrent state,
-                // the other tokens have no further use.
-                var firstOut = il == _hp.BlockCount - 1 && !isGemma4 ? (computeLogits ? nTok - 1 : nTok) : 0;
+                // Only the logits from firstLogit leave this function. After the last layer has updated its KV or recurrent state,
+                // the tokens before firstLogit have no further use.
+                var firstOut = il == _hp.BlockCount - 1 && !isGemma4 ? firstLogit : 0;
 
                 if (_hp.IsRecurrentLayer[il])
                 {
@@ -276,9 +301,9 @@ public sealed unsafe class LlmEngine : IDisposable
                     {
                         var off = (long)firstOut * embd;
                         RunFfnCpu(layer, xPtr + off, projPtr + off, normPtr, ffnActPtr, nTok - firstOut, threads);
-                        CpuTensorOps.AddInPlace(xPtr + off, projPtr + off, embd);
+                        CpuTensorOps.AddInPlace(xPtr + off, projPtr + off, (nTok - firstOut) * embd);
                         if (layer.LayerOutputScale != null)
-                            CpuTensorOps.ScaleInPlace(xPtr + off, embd, *(float*)layer.LayerOutputScale.DataPointer);
+                            CpuTensorOps.ScaleInPlace(xPtr + off, (nTok - firstOut) * embd, *(float*)layer.LayerOutputScale.DataPointer);
                     }
                     break;
                 }
@@ -313,16 +338,16 @@ public sealed unsafe class LlmEngine : IDisposable
 
             seq.TokenCount = startPos + nTok;
 
-            // 4. Final norm + LM head for last token only.
-            if (computeLogits)
+            // 4. Final norm + LM head for the requested tokens only.
+            var nLogits = nTok - firstLogit;
+            if (nLogits > 0)
             {
-                var lastX = xPtr + (long)(nTok - 1) * embd;
-                CpuTensorOps.RmsNorm(lastX, (float*)_weights.OutputNorm.DataPointer, normPtr, embd, _hp.RmsNormEps);
+                CpuTensorOps.RmsNormBatch(xPtr + (long)firstLogit * embd, (float*)_weights.OutputNorm.DataPointer, normPtr, nLogits, embd, _hp.RmsNormEps, threads);
                 fixed (float* logitsPtr = outLogits)
                 {
-                    CpuTensorOps.MatVec(_weights.OutputWeight, normPtr, logitsPtr, threads);
+                    CpuTensorOps.MatMul(_weights.OutputWeight, normPtr, logitsPtr, nLogits, threads);
                     if (_hp.FinalLogitSoftcapping > 0f)
-                        CpuTensorOps.SoftcapInPlace(logitsPtr, _hp.VocabSize, _hp.FinalLogitSoftcapping, threads);
+                        CpuTensorOps.SoftcapInPlace(logitsPtr, nLogits * _hp.VocabSize, _hp.FinalLogitSoftcapping, threads);
                 }
             }
         }
@@ -559,9 +584,20 @@ public sealed unsafe class LlmEngine : IDisposable
         fixed (float* vCachePtr = kvLayer.V)
         {
             var kvLen = startPos + nTok;
-            CpuTensorOps.GqaAttentionBatch(
-                qPtr, kCachePtr, vCachePtr, attnOutPtr,
-                nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
+            if (nTok < PackedGemm.MinTokens)
+            {
+                // A small batch has the bits of single-token decode, thus it uses the attention of single-token decode.
+                for (var t = 0; t < nTok; t++)
+                    CpuTensorOps.GqaAttentionSingle(
+                        qPtr + (long)t * qDim, kCachePtr, vCachePtr, attnOutPtr + (long)t * qDim,
+                        nHeads, nKvHeads, headDim, startPos + t, kvLen, swaWindow, scale, threads);
+            }
+            else
+            {
+                CpuTensorOps.GqaAttentionBatch(
+                    qPtr, kCachePtr, vCachePtr, attnOutPtr,
+                    nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
+            }
         }
 
         // Qwen3.5 full-attention output sigmoid gating (AVX2+FMA FastExp256!)
