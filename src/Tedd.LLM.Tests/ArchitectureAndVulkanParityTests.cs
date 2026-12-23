@@ -164,7 +164,8 @@ public sealed class ArchitectureAndVulkanParityTests
         }
 
         var tensors = new List<(string Name, ulong[] Dims, float[] Data)>();
-        var rng = new Random(arch.GetHashCode(StringComparison.Ordinal) ^ 0x5A5A);
+        // string.GetHashCode is random for each process; a stable seed gives the same model in each test run.
+        var rng = new Random(arch.Aggregate(17, (hash, c) => unchecked(hash * 31 + c)) ^ 0x5A5A);
 
         void AddT(string name, float initScale, params int[] dims)
         {
