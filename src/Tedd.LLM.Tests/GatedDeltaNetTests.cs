@@ -72,6 +72,18 @@ public sealed unsafe class GatedDeltaNetTests
         return output;
     }
 
+    private static float[] RunTokenByToken(Layer l, Input x, int nTok)
+    {
+        int c = l.Channels, nV = l.NV, o = nV * l.D;
+        var output = new float[nTok * o];
+        for (var t = 0; t < nTok; t++)
+        {
+            var xt = new Input(x.Qkv[(t * c)..((t + 1) * c)], x.Z[(t * o)..((t + 1) * o)], x.Alpha[(t * nV)..((t + 1) * nV)], x.Beta[(t * nV)..((t + 1) * nV)]);
+            RunCombined(l, xt, 1, threads: 1).CopyTo(output, t * o);
+        }
+        return output;
+    }
+
     private static void AssertSameBits(float[] expected, float[] actual, string what)
     {
         Assert.Equal(expected.Length, actual.Length);
@@ -96,7 +108,7 @@ public sealed unsafe class GatedDeltaNetTests
         var combined = new Layer(separate);
 
         // The recurrent state carries over: short calls follow long calls and each other.
-        foreach (var nTok in new[] { 1, 2, 3, 33, 1, 1, 2, 4, 31, 32, 65 })
+        foreach (var nTok in new[] { 1, 2, 3, 33, 1, 1, 2, 4, 8, 11, 31, 32, 65 })
         {
             var x = NextInput(rng, separate, nTok);
             var expected = RunSeparate(separate, x, nTok);
@@ -124,6 +136,7 @@ public sealed unsafe class GatedDeltaNetTests
     [InlineData(4, 4, 128)]
     [InlineData(3, 3, 24)]
     [InlineData(2, 4, 64)]
+    [InlineData(2, 2, 16)]
     public void OutputAndStateMatchDoublePrecisionReference(int nK, int nV, int d)
     {
         var rng = new Random(91);
@@ -140,6 +153,52 @@ public sealed unsafe class GatedDeltaNetTests
             for (var i = 0; i < state.Length; i++)
                 Assert.True(Math.Abs(state[i] - layer.SsmState[i]) < 1e-4, $"state after {nTok} tokens at {i}: {state[i]} vs {layer.SsmState[i]}");
         }
+    }
+
+    [Theory]
+    [InlineData(4, 4, 128)]
+    [InlineData(3, 3, 24)]
+    [InlineData(2, 4, 64)]
+    public void SmallBatchHasTheBitsOfOneCallPerToken(int nK, int nV, int d)
+    {
+        var rng = new Random(23);
+        var batch = new Layer(nK, nV, d, 4, seed: 14);
+        var single = new Layer(batch);
+        for (var nTok = 2; nTok < PackedGemm.MinTokens; nTok++)
+        {
+            var x = NextInput(rng, batch, nTok);
+            AssertSameBits(RunTokenByToken(single, x, nTok), RunCombined(batch, x, nTok, threads: 2), $"output of {nTok} tokens");
+            AssertSameBits(single.ConvState, batch.ConvState, $"conv state after {nTok} tokens");
+            AssertSameBits(single.SsmState, batch.SsmState, $"DeltaNet state after {nTok} tokens");
+        }
+    }
+
+    [Theory]
+    [InlineData(4, 4, 128)]
+    [InlineData(3, 3, 24)]
+    [InlineData(2, 4, 64)]
+    public void BatchIsAsAccurateAsTokenByTokenEvaluation(int nK, int nV, int d)
+    {
+        // A batch of 8 or more tokens runs the recurrence in blocks of 4 tokens; one-token calls run it token by token.
+        const int nTok = 259;
+        var rng = new Random(17);
+        var batch = new Layer(nK, nV, d, 4, seed: 13);
+        var single = new Layer(batch);
+        var conv = Array.ConvertAll(batch.ConvState, v => (double)v);
+        var state = Array.ConvertAll(batch.SsmState, v => (double)v);
+        var x = NextInput(rng, batch, nTok);
+        var expected = RunDouble(batch, x, nTok, conv, state);
+
+        var batchOut = RunCombined(batch, x, nTok, threads: 2);
+        var singleOut = RunTokenByToken(single, x, nTok);
+
+        AssertSameBits(single.ConvState, batch.ConvState, "conv state");
+        AssertNotLarger(Rms(expected, singleOut), Rms(expected, batchOut), "output");
+        AssertNotLarger(Rms(state, single.SsmState), Rms(state, batch.SsmState), "state");
+
+        static double Rms(double[] exact, float[] actual) => Math.Sqrt(exact.Zip(actual, (a, b) => (a - b) * (a - b)).Average());
+        static void AssertNotLarger(double singleError, double batchError, string what) =>
+            Assert.True(batchError <= 1.25 * singleError && batchError < 1e-6, $"RMS error of the {what}: batch {batchError:E3}, token by token {singleError:E3}");
     }
 
     /// <summary>Direct evaluation of the layer in double precision. Updates <paramref name="conv"/> and <paramref name="state"/>.</summary>

@@ -3191,18 +3191,290 @@ public static unsafe class CpuTensorOps
         }
     }
 
-    /// <summary>dst = src / sqrt(sum(src^2) + eps). The arrays may be the same.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeGdnChunkScalar(
+        float* m, float* kChunk, float* qChunk, float* decayChunk, float* betaChunk,
+        float* vRows, float* outRows, int headDim, int tc, long vStride, float scale)
+    {
+        for (var j = 0; j < headDim; j++)
+        {
+            var row = m + (long)j * headDim;
+            for (var lt = 0; lt < tc; lt++)
+            {
+                var kVec = kChunk + lt * headDim;
+                var qVec = qChunk + lt * headDim;
+                var rawPred = 0f;
+                for (var c = 0; c < headDim; c++) rawPred += row[c] * kVec[c];
+                var decay = decayChunk[lt];
+                var delta = (vRows[lt * vStride + j] - rawPred * decay) * betaChunk[lt];
+                var outJ = 0f;
+                for (var c = 0; c < headDim; c++)
+                {
+                    var rv = row[c] * decay + delta * kVec[c];
+                    row[c] = rv;
+                    outJ += rv * qVec[c];
+                }
+                outRows[lt * headDim + j] = outJ * scale;
+            }
+        }
+    }
+
+    // Blocked recurrence for 4 tokens. With S the state before the block, d the decays, b the write strengths, D(t) = d0..dt and w(t,i) = d(i+1)..dt:
+    //   delta(t) = b(t) v(t) - b(t) D(t) (S k(t)) - sum[i < t] b(t) w(t,i) (k(i).k(t)) delta(i)
+    //   out(t)   = D(t) (S q(t)) + sum[i <= t] w(t,i) (k(i).q(t)) delta(i)
+    //   S'       = D(3) S + sum[i] w(3,i) delta(i) k(i)^T
+    // This equals the token-by-token recurrence except for rounding. It reads and writes each state row once per 4 tokens, and the update of one block and
+    // the 8 dot products of the next block share that pass. Keys and queries of a block are interleaved per vector: [n / 8][k0 k1 k2 k3 q0 q1 q2 q3][8].
+    private const int GdnBlockTokens = 4;
+    private const int GdnPanelRows = 2 * GdnBlockTokens;
+
+    private struct GdnBlockCoefs
+    {
+        public fixed float Beta[4];      // b(t)
+        public fixed float BetaDecay[4]; // b(t) D(t)
+        public fixed float KeyKey[16];   // [t][i]: b(t) w(t,i) (k(i).k(t)), i < t
+        public fixed float OutDecay[4];  // scale D(t)
+        public fixed float KeyQuery[16]; // [t][i]: scale w(t,i) (k(i).q(t)), i <= t
+        public fixed float Update[4];    // w(3,i)
+        public float Decay;              // D(3)
+    }
+
+    /// <summary>Horizontal sums of 8 vectors.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void L2NormTo(float* src, float* dst, int n, float eps)
+    private static Vector256<float> HorizontalSum8x256(
+        Vector256<float> a0, Vector256<float> a1, Vector256<float> a2, Vector256<float> a3,
+        Vector256<float> a4, Vector256<float> a5, Vector256<float> a6, Vector256<float> a7)
+    {
+        a0 = Avx.Add(Avx.Blend(a0, a1, 0b11001100), Avx.Shuffle(a0, a1, 0b01_00_11_10));
+        a2 = Avx.Add(Avx.Blend(a2, a3, 0b11001100), Avx.Shuffle(a2, a3, 0b01_00_11_10));
+        a4 = Avx.Add(Avx.Blend(a4, a5, 0b11001100), Avx.Shuffle(a4, a5, 0b01_00_11_10));
+        a6 = Avx.Add(Avx.Blend(a6, a7, 0b11001100), Avx.Shuffle(a6, a7, 0b01_00_11_10));
+        a0 = Avx.Add(Avx.Shuffle(a0, a2, 0b10_00_10_00), Avx.Shuffle(a0, a2, 0b11_01_11_01));
+        a4 = Avx.Add(Avx.Shuffle(a4, a6, 0b10_00_10_00), Avx.Shuffle(a4, a6, 0b11_01_11_01));
+        return Avx.Add(Avx.Permute2x128(a0, a4, 0x20), Avx.Permute2x128(a0, a4, 0x31));
+    }
+
+    /// <summary>Dot products of <paramref name="rows"/> vectors with the 8 vectors of a panel, to dots[rows][8]. Successive 8-float parts of a vector are xStep floats apart.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void GdnPanelDots(float* x, int xStep, int xStride, int rows, float* panel, int n, float* dots)
+    {
+        for (var r = 0; r < rows; r++, x += xStride, dots += GdnPanelRows)
+        {
+            Vector256<float> a0 = default, a1 = default, a2 = default, a3 = default, a4 = default, a5 = default, a6 = default, a7 = default;
+            float* p = panel, px = x;
+            for (var c = 0; c < n; c += 8, p += 8 * GdnPanelRows, px += xStep)
+            {
+                var s = Avx.LoadVector256(px);
+                a0 = Fma.MultiplyAdd(s, Avx.LoadVector256(p), a0);
+                a1 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 8), a1);
+                a2 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 16), a2);
+                a3 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 24), a3);
+                a4 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 32), a4);
+                a5 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 40), a5);
+                a6 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 48), a6);
+                a7 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 56), a7);
+            }
+            Avx.Store(dots, HorizontalSum8x256(a0, a1, a2, a3, a4, a5, a6, a7));
+        }
+    }
+
+    /// <summary>For 8 state rows: row = row * decay + sum[i] delta[i][row] * k(i) of the previous panel, then the dot products of the new row with this panel.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void GdnUpdateAndDots8(float* row, int n, float* prevPanel, float decay, float* delta, float* panel, float* dots)
+    {
+        var vDecay = Vector256.Create(decay);
+        for (var r = 0; r < 8; r++, row += n, delta++, dots += GdnPanelRows)
+        {
+            var d0 = Avx.BroadcastScalarToVector256(delta);
+            var d1 = Avx.BroadcastScalarToVector256(delta + 8);
+            var d2 = Avx.BroadcastScalarToVector256(delta + 16);
+            var d3 = Avx.BroadcastScalarToVector256(delta + 24);
+            Vector256<float> a0 = default, a1 = default, a2 = default, a3 = default, a4 = default, a5 = default, a6 = default, a7 = default;
+            float* p = panel, pp = prevPanel;
+            for (var c = 0; c < n; c += 8, p += 8 * GdnPanelRows, pp += 8 * GdnPanelRows)
+            {
+                var s = Avx.Multiply(vDecay, Avx.LoadVector256(row + c));
+                s = Fma.MultiplyAdd(d0, Avx.LoadVector256(pp), s);
+                s = Fma.MultiplyAdd(d1, Avx.LoadVector256(pp + 8), s);
+                s = Fma.MultiplyAdd(d2, Avx.LoadVector256(pp + 16), s);
+                s = Fma.MultiplyAdd(d3, Avx.LoadVector256(pp + 24), s);
+                Avx.Store(row + c, s);
+                a0 = Fma.MultiplyAdd(s, Avx.LoadVector256(p), a0);
+                a1 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 8), a1);
+                a2 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 16), a2);
+                a3 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 24), a3);
+                a4 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 32), a4);
+                a5 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 40), a5);
+                a6 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 48), a6);
+                a7 = Fma.MultiplyAdd(s, Avx.LoadVector256(p + 56), a7);
+            }
+            Avx.Store(dots, HorizontalSum8x256(a0, a1, a2, a3, a4, a5, a6, a7));
+        }
+    }
+
+    /// <summary>For 8 state rows: row = row * decay + sum[i] delta[i][row] * k(i).</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void GdnUpdate8(float* row, int n, float* panel, float decay, float* delta)
+    {
+        var vDecay = Vector256.Create(decay);
+        for (var r = 0; r < 8; r++, row += n, delta++)
+        {
+            var d0 = Avx.BroadcastScalarToVector256(delta);
+            var d1 = Avx.BroadcastScalarToVector256(delta + 8);
+            var d2 = Avx.BroadcastScalarToVector256(delta + 16);
+            var d3 = Avx.BroadcastScalarToVector256(delta + 24);
+            var p = panel;
+            for (var c = 0; c < n; c += 8, p += 8 * GdnPanelRows)
+            {
+                var s = Avx.Multiply(vDecay, Avx.LoadVector256(row + c));
+                s = Fma.MultiplyAdd(d0, Avx.LoadVector256(p), s);
+                s = Fma.MultiplyAdd(d1, Avx.LoadVector256(p + 8), s);
+                s = Fma.MultiplyAdd(d2, Avx.LoadVector256(p + 16), s);
+                s = Fma.MultiplyAdd(d3, Avx.LoadVector256(p + 24), s);
+                Avx.Store(row + c, s);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeGdnBlockCoefs(float* panel, int n, float* decay, float* beta, float scale, GdnBlockCoefs* coefs)
+    {
+        // keyDots[i] = k(i) . [k0 k1 k2 k3 q0 q1 q2 q3]
+        float* keyDots = stackalloc float[GdnBlockTokens * GdnPanelRows];
+        GdnPanelDots(panel, 8 * GdnPanelRows, 8, GdnBlockTokens, panel, n, keyDots);
+        var product = 1f;
+        for (var t = 0; t < GdnBlockTokens; t++)
+        {
+            product *= decay[t];
+            coefs->Beta[t] = beta[t];
+            coefs->BetaDecay[t] = beta[t] * product;
+            coefs->OutDecay[t] = scale * product;
+            var w = 1f;
+            for (var i = t; i >= 0; i--)
+            {
+                coefs->KeyKey[t * 4 + i] = beta[t] * w * keyDots[i * GdnPanelRows + t];
+                coefs->KeyQuery[t * 4 + i] = scale * w * keyDots[i * GdnPanelRows + GdnBlockTokens + t];
+                if (t == GdnBlockTokens - 1) coefs->Update[i] = w;
+                w *= decay[i];
+            }
+        }
+        coefs->Decay = product;
+    }
+
+    /// <summary>Solve the deltas of 4 tokens for 8 rows. Writes the outputs and the deltas of the state update.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void GdnSolve8(float* dots, GdnBlockCoefs* f, float* v, long vStride, float* output, int outStride, float* delta)
+    {
+        TransposeRows(dots, out var sk0, out var sk1, out var sk2, out var sk3);
+        var d0 = Fma.MultiplyAddNegated(sk0, Dup(f->BetaDecay), Avx.Multiply(Dup(f->Beta), Avx.LoadVector256(v)));
+        var d1 = Fma.MultiplyAddNegated(sk1, Dup(f->BetaDecay + 1), Avx.Multiply(Dup(f->Beta + 1), Avx.LoadVector256(v + vStride)));
+        d1 = Fma.MultiplyAddNegated(d0, Dup(f->KeyKey + 4), d1);
+        var d2 = Fma.MultiplyAddNegated(sk2, Dup(f->BetaDecay + 2), Avx.Multiply(Dup(f->Beta + 2), Avx.LoadVector256(v + 2 * vStride)));
+        d2 = Fma.MultiplyAddNegated(d0, Dup(f->KeyKey + 8), d2);
+        d2 = Fma.MultiplyAddNegated(d1, Dup(f->KeyKey + 9), d2);
+        var d3 = Fma.MultiplyAddNegated(sk3, Dup(f->BetaDecay + 3), Avx.Multiply(Dup(f->Beta + 3), Avx.LoadVector256(v + 3 * vStride)));
+        d3 = Fma.MultiplyAddNegated(d0, Dup(f->KeyKey + 12), d3);
+        d3 = Fma.MultiplyAddNegated(d1, Dup(f->KeyKey + 13), d3);
+        d3 = Fma.MultiplyAddNegated(d2, Dup(f->KeyKey + 14), d3);
+
+        TransposeRows(dots + GdnBlockTokens, out var sq0, out var sq1, out var sq2, out var sq3);
+        var o0 = Fma.MultiplyAdd(d0, Dup(f->KeyQuery), Avx.Multiply(sq0, Dup(f->OutDecay)));
+        var o1 = Fma.MultiplyAdd(d0, Dup(f->KeyQuery + 4), Avx.Multiply(sq1, Dup(f->OutDecay + 1)));
+        o1 = Fma.MultiplyAdd(d1, Dup(f->KeyQuery + 5), o1);
+        var o2 = Fma.MultiplyAdd(d0, Dup(f->KeyQuery + 8), Avx.Multiply(sq2, Dup(f->OutDecay + 2)));
+        o2 = Fma.MultiplyAdd(d1, Dup(f->KeyQuery + 9), o2);
+        o2 = Fma.MultiplyAdd(d2, Dup(f->KeyQuery + 10), o2);
+        var o3 = Fma.MultiplyAdd(d0, Dup(f->KeyQuery + 12), Avx.Multiply(sq3, Dup(f->OutDecay + 3)));
+        o3 = Fma.MultiplyAdd(d1, Dup(f->KeyQuery + 13), o3);
+        o3 = Fma.MultiplyAdd(d2, Dup(f->KeyQuery + 14), o3);
+        o3 = Fma.MultiplyAdd(d3, Dup(f->KeyQuery + 15), o3);
+        Avx.Store(output, o0);
+        Avx.Store(output + outStride, o1);
+        Avx.Store(output + 2 * outStride, o2);
+        Avx.Store(output + 3 * outStride, o3);
+
+        Avx.Store(delta, Avx.Multiply(d0, Dup(f->Update)));
+        Avx.Store(delta + 8, Avx.Multiply(d1, Dup(f->Update + 1)));
+        Avx.Store(delta + 16, Avx.Multiply(d2, Dup(f->Update + 2)));
+        Avx.Store(delta + 24, d3);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector256<float> Dup(float* p) => Avx.BroadcastScalarToVector256(p);
+
+        // Columns 0-3 of 8 rows of 8 floats.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void TransposeRows(float* p, out Vector256<float> c0, out Vector256<float> c1, out Vector256<float> c2, out Vector256<float> c3)
+        {
+            var r04 = Vector256.Create(Sse.LoadVector128(p), Sse.LoadVector128(p + 32));
+            var r15 = Vector256.Create(Sse.LoadVector128(p + 8), Sse.LoadVector128(p + 40));
+            var r26 = Vector256.Create(Sse.LoadVector128(p + 16), Sse.LoadVector128(p + 48));
+            var r37 = Vector256.Create(Sse.LoadVector128(p + 24), Sse.LoadVector128(p + 56));
+            var lo01 = Avx.UnpackLow(r04, r15);
+            var hi01 = Avx.UnpackHigh(r04, r15);
+            var lo23 = Avx.UnpackLow(r26, r37);
+            var hi23 = Avx.UnpackHigh(r26, r37);
+            c0 = Avx.Shuffle(lo01, lo23, 0b01_00_01_00);
+            c1 = Avx.Shuffle(lo01, lo23, 0b11_10_11_10);
+            c2 = Avx.Shuffle(hi01, hi23, 0b01_00_01_00);
+            c3 = Avx.Shuffle(hi01, hi23, 0b11_10_11_10);
+        }
+    }
+
+    /// <summary>Recurrence of one head for <paramref name="blocks"/> blocks of 4 tokens, n % 8 == 0. The state is complete when this returns.</summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeGdnBlocksAvx2(
+        float* m, float* panels, float* decay, float* beta, float* vRows, long vStride, float* outRows, int n, int blocks, float scale)
+    {
+        // Two groups of 8 rows take turns, so that the deltas of one group are ready before its next sweep needs them.
+        const int GroupRows = 16;
+        var panelFloats = (long)n * GdnPanelRows;
+        var coefs = stackalloc GdnBlockCoefs[blocks];
+        float* scratch = stackalloc float[8 * GdnPanelRows + GroupRows * GdnBlockTokens + 8];
+        var dots = (float*)(((nint)scratch + 31) & ~31);
+        var deltas = dots + 8 * GdnPanelRows;
+        for (var b = 0; b < blocks; b++)
+            ComputeGdnBlockCoefs(panels + b * panelFloats, n, decay + b * GdnBlockTokens, beta + b * GdnBlockTokens, scale, coefs + b);
+
+        for (var j0 = 0; j0 < n; j0 += GroupRows)
+        {
+            var j1 = Math.Min(n, j0 + GroupRows);
+            for (var b = 0; b <= blocks; b++)
+            {
+                var panel = panels + b * panelFloats;
+                var t = (long)b * GdnBlockTokens;
+                for (var j = j0; j < j1; j += 8)
+                {
+                    var rows = m + (long)j * n;
+                    var delta = deltas + (j - j0) * GdnBlockTokens;
+                    if (b == blocks)
+                    {
+                        GdnUpdate8(rows, n, panel - panelFloats, coefs[b - 1].Decay, delta);
+                        continue;
+                    }
+                    if (b == 0) GdnPanelDots(rows, 8, n, 8, panel, n, dots);
+                    else GdnUpdateAndDots8(rows, n, panel - panelFloats, coefs[b - 1].Decay, delta, panel, dots);
+                    GdnSolve8(dots, coefs + b, vRows + t * vStride + j, vStride, outRows + t * n + j, n, delta);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// dst = src / sqrt(sum(src^2) + eps). The arrays may be the same. Successive 8-float parts are <paramref name="dstStep"/> floats apart in dst;
+    /// n % 8 == 0 unless dstStep is 8.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void L2NormTo(float* src, float* dst, int dstStep, int n, float eps)
     {
         var inv = 1f / MathF.Sqrt(GgmlQuant.VecDotF32(src, src, n) + eps);
         var i = 0;
         if (Avx.IsSupported)
         {
             var vInv = Vector256.Create(inv);
-            for (; i <= n - 8; i += 8) Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), vInv));
+            for (; i <= n - 8; i += 8, dst += dstStep) Avx.Store(dst, Avx.Multiply(Avx.LoadVector256(src + i), vInv));
         }
-        for (; i < n; i++) dst[i] = src[i] * inv;
+        for (; i < n; i++, dst++) *dst = src[i] * inv;
     }
 
     /// <summary>dst = RmsNorm(src, weight) * SiLU(z). dst may be src.</summary>
@@ -3342,6 +3614,7 @@ public static unsafe class CpuTensorOps
         var rmsEps = s.RmsEps;
         var scale = s.Scale;
         var fused = s.ConvWeight != null;
+        var hasAvxFma = Avx2.IsSupported && Fma.IsSupported && headDim >= 16;
 
         // First channel of the q, k and v segment of this head.
         var segments = stackalloc long[3];
@@ -3349,16 +3622,17 @@ public static unsafe class CpuTensorOps
         segments[1] = keyDim + segments[0];
         segments[2] = 2 * keyDim + hv * headDim;
 
-        // Up to 32 tokens per chunk (32 KB qChunk+kChunk fits in L2 while 2 rows = 1 KB stay pinned in L1D!)
+        // Up to 32 tokens per chunk (32 KB of q and k fits in L2 while the current state rows stay pinned in L1D!)
         var maxChunk = Math.Min(nTok, Math.Clamp(4096 / headDim, 1, 32));
         var chunkFloats = maxChunk * headDim;
-        var scratchFloats = 3 * chunkFloats + (fused ? chunkFloats + 21 * headDim : 0);
+        var scratchFloats = 3 * chunkFloats + (fused ? chunkFloats + (2 * GdnBlockTokens + 21) * headDim : 0);
         float* scratch = stackalloc float[scratchFloats + 8];
-        var qChunk = (float*)(((nint)scratch + 31) & ~31);
-        var kChunk = qChunk + chunkFloats;
-        var outChunk = kChunk + chunkFloats;
+        var qkChunk = (float*)(((nint)scratch + 31) & ~31); // Panels of the full blocks, then the q rows and the k rows of the remaining tokens.
+        var outChunk = qkChunk + 2 * chunkFloats;
         var vChunk = outChunk + chunkFloats;
-        var weights = vChunk + chunkFloats; // [3 segments][4 taps][headDim]
+        var qConv = vChunk + chunkFloats;
+        var kConv = qConv + GdnBlockTokens * headDim;
+        var weights = kConv + GdnBlockTokens * headDim; // [3 segments][4 taps][headDim]
         float** hist = stackalloc float*[9]; // [3 segments][3 rows]
         float* decayChunk = stackalloc float[maxChunk];
         float* betaChunk = stackalloc float[maxChunk];
@@ -3377,61 +3651,57 @@ public static unsafe class CpuTensorOps
         {
             var tc = Math.Min(maxChunk, nTok - t0);
 
-            // 1. Convolved q, k and v rows: from this worker, or from an earlier step.
-            float* qRows = qChunk, kRows = kChunk, vRows = vChunk;
-            long rowStride = headDim;
-            if (fused)
-            {
-                var x = s.QkvBatch + (long)t0 * convDim;
-                ConvSiluRows(x + segments[0], convDim, hist, weights, qChunk, headDim, tc);
-                ConvSiluRows(x + segments[1], convDim, hist + 3, weights + 4 * headDim, kChunk, headDim, tc);
-                ConvSiluRows(x + segments[2], convDim, hist + 6, weights + 8 * headDim, vChunk, headDim, tc);
-            }
-            else
-            {
-                var x = s.ConvOutBatch + (long)t0 * convDim;
-                qRows = x + segments[0];
-                kRows = x + segments[1];
-                vRows = x + segments[2];
-                rowStride = convDim;
-            }
+            // Batches below the packed GEMM limit run token by token, so that they keep the bits of single-token decode.
+            var blocks = hasAvxFma && headDim % 8 == 0 && nTok >= PackedGemm.MinTokens ? tc / GdnBlockTokens : 0;
+            var blockTokens = blocks * GdnBlockTokens;
+            var restTokens = tc - blockTokens;
+            var qRest = qkChunk + 2 * blockTokens * headDim;
+            var kRest = qRest + restTokens * headDim;
 
-            // 2. Normalize Q and K into contiguous arrays + compute decay/beta.
-            for (var lt = 0; lt < tc; lt++)
-            {
-                L2NormTo(qRows + lt * rowStride, qChunk + lt * headDim, headDim, rmsEps);
-                L2NormTo(kRows + lt * rowStride, kChunk + lt * headDim, headDim, rmsEps);
-                ComputeGdnGates(ref s, hv, t0 + lt, out decayChunk[lt], out betaChunk[lt]);
-            }
+            // 1. Convolved v rows: from this worker, or from an earlier step.
+            var x = (fused ? s.QkvBatch : s.ConvOutBatch) + (long)t0 * convDim;
+            var vRows = fused ? vChunk : x + segments[2];
+            long vStride = fused ? headDim : convDim;
+            if (fused) ConvSiluRows(x + segments[2], convDim, hist + 6, weights + 8 * headDim, vChunk, headDim, tc);
 
-            // 3. Row-outer, token-inner L1-resident 2-row-blocked AVX2+FMA recurrence.
-            if (Avx2.IsSupported && Fma.IsSupported && headDim >= 16)
+            // 2. The same for Q and K, but normalized into panels or contiguous rows + compute decay/beta.
+            for (var lt = 0; lt < tc; lt += GdnBlockTokens, x += (long)GdnBlockTokens * convDim)
             {
-                ComputeGdnChunkAvx2(m, kChunk, qChunk, decayChunk, betaChunk, vRows, outChunk, headDim, tc, rowStride, scale);
-            }
-            else
-            {
-                for (var j = 0; j < headDim; j++)
+                var count = Math.Min(GdnBlockTokens, tc - lt);
+                if (fused)
                 {
-                    var row = m + (long)j * headDim;
-                    for (var lt = 0; lt < tc; lt++)
-                    {
-                        var kVec = kChunk + lt * headDim;
-                        var qVec = qChunk + lt * headDim;
-                        var rawPred = 0f;
-                        for (var c = 0; c < headDim; c++) rawPred += row[c] * kVec[c];
-                        var decay = decayChunk[lt];
-                        var delta = (vRows[lt * rowStride + j] - rawPred * decay) * betaChunk[lt];
-                        var outJ = 0f;
-                        for (var c = 0; c < headDim; c++)
-                        {
-                            var rv = row[c] * decay + delta * kVec[c];
-                            row[c] = rv;
-                            outJ += rv * qVec[c];
-                        }
-                        outChunk[lt * headDim + j] = outJ * scale;
-                    }
+                    ConvSiluRows(x + segments[0], convDim, hist, weights, qConv, headDim, count);
+                    ConvSiluRows(x + segments[1], convDim, hist + 3, weights + 4 * headDim, kConv, headDim, count);
                 }
+                for (var i = 0; i < count; i++)
+                {
+                    var qSrc = fused ? qConv + i * headDim : x + i * (long)convDim + segments[0];
+                    var kSrc = fused ? kConv + i * headDim : x + i * (long)convDim + segments[1];
+                    if (lt < blockTokens)
+                    {
+                        var kPanel = qkChunk + 2 * lt * headDim + i * 8;
+                        L2NormTo(kSrc, kPanel, 8 * GdnPanelRows, headDim, rmsEps);
+                        L2NormTo(qSrc, kPanel + 8 * GdnBlockTokens, 8 * GdnPanelRows, headDim, rmsEps);
+                    }
+                    else
+                    {
+                        var row = (lt - blockTokens + i) * headDim;
+                        L2NormTo(qSrc, qRest + row, 8, headDim, rmsEps);
+                        L2NormTo(kSrc, kRest + row, 8, headDim, rmsEps);
+                    }
+                    ComputeGdnGates(ref s, hv, t0 + lt + i, out decayChunk[lt + i], out betaChunk[lt + i]);
+                }
+            }
+
+            // 3. Row-outer, token-inner L1-resident recurrence: full blocks, then the remaining tokens one by one.
+            if (blocks > 0)
+                ComputeGdnBlocksAvx2(m, qkChunk, decayChunk, betaChunk, vRows, vStride, outChunk, headDim, blocks, scale);
+            if (restTokens > 0)
+            {
+                float* decayRest = decayChunk + blockTokens, betaRest = betaChunk + blockTokens;
+                float* vRest = vRows + blockTokens * vStride, outRest = outChunk + blockTokens * headDim;
+                if (hasAvxFma) ComputeGdnChunkAvx2(m, kRest, qRest, decayRest, betaRest, vRest, outRest, headDim, restTokens, vStride, scale);
+                else ComputeGdnChunkScalar(m, kRest, qRest, decayRest, betaRest, vRest, outRest, headDim, restTokens, vStride, scale);
             }
 
             // 4. Gated RMSNorm: attnOut = RMSNorm(out, ssmNormW) * SiLU(z) inside the SAME barrier!
