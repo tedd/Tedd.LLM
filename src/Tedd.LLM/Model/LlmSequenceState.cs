@@ -17,6 +17,7 @@ public sealed class LlmLayerKvCache : IDisposable
 
     public readonly int KvDim;
     public readonly int MaxTokens;
+    internal readonly KvLayout Layout;
     private float[] _k = [], _v = [];
     private ushort[] _k16 = [], _v16 = [];
     private bool _pooled;
@@ -24,16 +25,16 @@ public sealed class LlmLayerKvCache : IDisposable
     /// <summary>Element type of the stored rows.</summary>
     public KvCacheType Type { get; }
 
-    /// <summary>FP32 key rows. Empty when <see cref="Type"/> is <see cref="KvCacheType.F16"/>.</summary>
+    /// <summary>FP32 key rows, in the order [chunk of 64 positions][KV head][position in the chunk][head size]. Empty when <see cref="Type"/> is <see cref="KvCacheType.F16"/>.</summary>
     public float[] K => _k;
 
-    /// <summary>FP32 value rows. Empty when <see cref="Type"/> is <see cref="KvCacheType.F16"/>.</summary>
+    /// <summary>FP32 value rows, in the order of <see cref="K"/>. Empty when <see cref="Type"/> is <see cref="KvCacheType.F16"/>.</summary>
     public float[] V => _v;
 
-    /// <summary>FP16 key rows (IEEE half bits). Empty when <see cref="Type"/> is <see cref="KvCacheType.F32"/>.</summary>
+    /// <summary>FP16 key rows (IEEE half bits), in the order of <see cref="K"/>. Empty when <see cref="Type"/> is <see cref="KvCacheType.F32"/>.</summary>
     public ushort[] K16 => _k16;
 
-    /// <summary>FP16 value rows (IEEE half bits). Empty when <see cref="Type"/> is <see cref="KvCacheType.F32"/>.</summary>
+    /// <summary>FP16 value rows (IEEE half bits), in the order of <see cref="K"/>. Empty when <see cref="Type"/> is <see cref="KvCacheType.F32"/>.</summary>
     public ushort[] V16 => _v16;
 
     public int CapacityTokens { get; private set; }
@@ -49,9 +50,16 @@ public sealed class LlmLayerKvCache : IDisposable
     {
     }
 
+    /// <summary>A cache for one KV head of size <paramref name="kvDim"/>.</summary>
     public LlmLayerKvCache(int kvDim, int maxTokens, KvCacheType type, int initialCapacity = 256)
+        : this(new KvLayout(1, kvDim, KvLayout.EngineChunkShift), maxTokens, type, initialCapacity)
     {
-        KvDim = kvDim;
+    }
+
+    internal LlmLayerKvCache(KvLayout layout, int maxTokens, KvCacheType type, int initialCapacity)
+    {
+        Layout = layout;
+        KvDim = layout.KvHeads * layout.HeadDim;
         MaxTokens = maxTokens;
         Type = type;
         if (initialCapacity > 0) Grow(Math.Min(maxTokens, Math.Max(64, initialCapacity)));
@@ -69,8 +77,9 @@ public sealed class LlmLayerKvCache : IDisposable
 
     private void Grow(int tokens)
     {
-        var used = CapacityTokens * KvDim;
-        var length = tokens * KvDim;
+        // A larger cache keeps the order of the complete chunks.
+        var used = Layout.Elements(CapacityTokens);
+        var length = Layout.Elements(tokens);
         if (Type == KvCacheType.F16)
         {
             GrowArray(KvPool16, ref _k16, used, length, _pooled);
@@ -104,8 +113,8 @@ public sealed class LlmLayerKvCache : IDisposable
 
     public LlmLayerKvCache Clone(int activeTokens)
     {
-        var copy = new LlmLayerKvCache(KvDim, MaxTokens, Type, Math.Max(64, activeTokens));
-        var elements = activeTokens * KvDim;
+        var copy = new LlmLayerKvCache(Layout, MaxTokens, Type, Math.Max(64, activeTokens));
+        var elements = Layout.Elements(activeTokens);
         if (elements > 0)
         {
             if (Type == KvCacheType.F16)
@@ -181,8 +190,8 @@ public sealed class LlmSequenceState : IDisposable
         {
             if (hparams.HasOwnKv(il))
             {
-                var kvDim = hparams.HeadCountKv(il) * hparams.HeadDim(il);
-                KvLayers[il] = new LlmLayerKvCache(kvDim, maxContextTokens, kvCacheType, initialCapacity);
+                var layout = new KvLayout(hparams.HeadCountKv(il), hparams.HeadDim(il), KvLayout.EngineChunkShift);
+                KvLayers[il] = new LlmLayerKvCache(layout, maxContextTokens, kvCacheType, initialCapacity);
             }
             else if (hparams.IsRecurrentLayer[il])
             {
@@ -258,58 +267,61 @@ public sealed class LlmSequenceState : IDisposable
         public byte* Buffer;
         public byte** KPtrs;
         public byte** VPtrs;
+        public KvLayout* Layouts;
         public int* DataOffsets;
-        public int* Floats;
         public int Count;
+        public int Tokens;
         public bool Serialize;
         public bool KvF16;
     }
 
+    // The snapshot has plain FP16 rows [position][KV head][head size]: all K rows of a layer, then all V rows.
     private static unsafe void CheckpointWorker(int tid, int nThreads, void* state)
     {
         ref var s = ref *(CheckpointTask*)state;
         for (var i = tid; i < s.Count; i += nThreads)
         {
-            var floats = s.Floats[i];
-            var pK = s.Buffer + s.DataOffsets[i];
-            var pV = pK + (long)floats * sizeof(ushort);
-            if (s.KvF16)
+            var layout = s.Layouts[i];
+            var pK = (ushort*)(s.Buffer + s.DataOffsets[i]);
+            var pV = pK + (long)s.Tokens * layout.KvHeads * layout.HeadDim;
+            for (var p = 0; p < s.Tokens; p++)
             {
-                // The snapshot format is FP16, thus an FP16 cache is saved and restored without rounding.
-                var bytes = (long)floats * sizeof(ushort);
-                Buffer.MemoryCopy(s.Serialize ? s.KPtrs[i] : pK, s.Serialize ? pK : s.KPtrs[i], bytes, bytes);
-                Buffer.MemoryCopy(s.Serialize ? s.VPtrs[i] : pV, s.Serialize ? pV : s.VPtrs[i], bytes, bytes);
-                if (!s.Serialize)
+                for (var h = 0; h < layout.KvHeads; h++, pK += layout.HeadDim, pV += layout.HeadDim)
                 {
-                    // A snapshot of an FP32 cache can contain Inf for values beyond the FP16 range.
-                    Kernels.GgmlQuant.SaturateFp16((ushort*)s.KPtrs[i], floats);
-                    Kernels.GgmlQuant.SaturateFp16((ushort*)s.VPtrs[i], floats);
+                    var offset = layout.Offset(p, h);
+                    CopyCheckpointRow(ref s, s.KPtrs[i], offset, pK, layout.HeadDim);
+                    CopyCheckpointRow(ref s, s.VPtrs[i], offset, pV, layout.HeadDim);
                 }
-            }
-            else if (s.Serialize)
-            {
-                Kernels.GgmlQuant.Fp32ToFp16Bulk((float*)s.KPtrs[i], (ushort*)pK, floats);
-                Kernels.GgmlQuant.Fp32ToFp16Bulk((float*)s.VPtrs[i], (ushort*)pV, floats);
-            }
-            else
-            {
-                Kernels.GgmlQuant.Fp16ToFp32Bulk((ushort*)pK, (float*)s.KPtrs[i], floats);
-                Kernels.GgmlQuant.Fp16ToFp32Bulk((ushort*)pV, (float*)s.VPtrs[i], floats);
             }
         }
     }
 
+    private static unsafe void CopyCheckpointRow(ref CheckpointTask s, byte* cache, long offset, ushort* snapshot, int n)
+    {
+        if (s.KvF16)
+        {
+            // An FP16 cache is saved and restored without rounding.
+            var row = (ushort*)cache + offset;
+            var bytes = n * (long)sizeof(ushort);
+            Buffer.MemoryCopy(s.Serialize ? row : snapshot, s.Serialize ? snapshot : row, bytes, bytes);
+            // A snapshot of an FP32 cache can contain Inf for values beyond the FP16 range.
+            if (!s.Serialize) Kernels.GgmlQuant.SaturateFp16(row, n);
+        }
+        else if (s.Serialize) Kernels.GgmlQuant.Fp32ToFp16Bulk((float*)cache + offset, snapshot, n);
+        else Kernels.GgmlQuant.Fp16ToFp32Bulk(snapshot, (float*)cache + offset, n);
+    }
+
     private static unsafe void RunCheckpointPinned(
-        LlmLayerKvCache[] kvLayers, int* layerIndices, int* dataOffsets, int* floatsArr,
+        LlmLayerKvCache[] kvLayers, int* layerIndices, int* dataOffsets, int tokens,
         int baseIdx, int localIdx, int count,
-        byte** kPtrs, byte** vPtrs, byte* bufPtr, bool serialize)
+        byte** kPtrs, byte** vPtrs, KvLayout* layouts, byte* bufPtr, bool serialize)
     {
         if (localIdx == count)
         {
             var task = new CheckpointTask
             {
-                Buffer = bufPtr, KPtrs = kPtrs, VPtrs = vPtrs,
-                DataOffsets = dataOffsets + baseIdx, Floats = floatsArr + baseIdx,
+                Buffer = bufPtr, KPtrs = kPtrs, VPtrs = vPtrs, Layouts = layouts,
+                DataOffsets = dataOffsets + baseIdx, Tokens = tokens,
                 Count = count, Serialize = serialize,
                 KvF16 = kvLayers[layerIndices[baseIdx]].Type == KvCacheType.F16
             };
@@ -326,7 +338,8 @@ public sealed class LlmSequenceState : IDisposable
         {
             kPtrs[localIdx] = pk;
             vPtrs[localIdx] = pv;
-            RunCheckpointPinned(kvLayers, layerIndices, dataOffsets, floatsArr, baseIdx, localIdx + 1, count, kPtrs, vPtrs, bufPtr, serialize);
+            layouts[localIdx] = layer.Layout;
+            RunCheckpointPinned(kvLayers, layerIndices, dataOffsets, tokens, baseIdx, localIdx + 1, count, kPtrs, vPtrs, layouts, bufPtr, serialize);
         }
     }
 
@@ -339,7 +352,6 @@ public sealed class LlmSequenceState : IDisposable
         var nLayers = KvLayers.Length;
         Span<int> activeIndices = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
         Span<int> dataOffsets = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
-        Span<int> floatsArr = nLayers <= 256 ? stackalloc int[nLayers] : new int[nLayers];
         var activeCount = 0;
         var totalBytes = 12L;
         for (var il = 0; il < nLayers; il++)
@@ -351,7 +363,6 @@ public sealed class LlmSequenceState : IDisposable
                 var floats = prefixTokens * KvLayers[il].KvDim;
                 activeIndices[activeCount] = il;
                 dataOffsets[activeCount] = checked((int)(totalBytes + 4));
-                floatsArr[activeCount] = floats;
                 activeCount++;
                 totalBytes += 4 + (long)floats * 2 * sizeof(ushort);
             }
@@ -372,13 +383,14 @@ public sealed class LlmSequenceState : IDisposable
             const int MaxPinChunk = 32;
             byte** kPtrs = stackalloc byte*[MaxPinChunk];
             byte** vPtrs = stackalloc byte*[MaxPinChunk];
+            KvLayout* layouts = stackalloc KvLayout[MaxPinChunk];
             fixed (byte* pBuf = buffer)
-            fixed (int* pIdx = activeIndices, pOff = dataOffsets, pFl = floatsArr)
+            fixed (int* pIdx = activeIndices, pOff = dataOffsets)
             {
                 for (var b0 = 0; b0 < activeCount; b0 += MaxPinChunk)
                 {
                     var cnt = Math.Min(MaxPinChunk, activeCount - b0);
-                    RunCheckpointPinned(KvLayers, pIdx, pOff, pFl, b0, 0, cnt, kPtrs, vPtrs, pBuf, serialize: true);
+                    RunCheckpointPinned(KvLayers, pIdx, pOff, prefixTokens, b0, 0, cnt, kPtrs, vPtrs, layouts, pBuf, serialize: true);
                 }
             }
         }
@@ -406,7 +418,6 @@ public sealed class LlmSequenceState : IDisposable
 
         Span<int> layerIndices = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
         Span<int> dataOffsets = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
-        Span<int> floatsArr = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
         var entryCount = 0;
         var pos = 12;
         while (pos < span.Length)
@@ -417,7 +428,6 @@ public sealed class LlmSequenceState : IDisposable
             var floats = prefixTokens * layer.KvDim;
             layerIndices[entryCount] = il;
             dataOffsets[entryCount] = pos;
-            floatsArr[entryCount] = floats;
             entryCount++;
             pos += floats * 4;
         }
@@ -427,13 +437,14 @@ public sealed class LlmSequenceState : IDisposable
             const int MaxPinChunk = 32;
             byte** kPtrs = stackalloc byte*[MaxPinChunk];
             byte** vPtrs = stackalloc byte*[MaxPinChunk];
+            KvLayout* layouts = stackalloc KvLayout[MaxPinChunk];
             fixed (byte* pSnap = snapshot)
-            fixed (int* pIdx = layerIndices, pOff = dataOffsets, pFl = floatsArr)
+            fixed (int* pIdx = layerIndices, pOff = dataOffsets)
             {
                 for (var b0 = 0; b0 < entryCount; b0 += MaxPinChunk)
                 {
                     var cnt = Math.Min(MaxPinChunk, entryCount - b0);
-                    RunCheckpointPinned(state.KvLayers, pIdx, pOff, pFl, b0, 0, cnt, kPtrs, vPtrs, pSnap, serialize: false);
+                    RunCheckpointPinned(state.KvLayers, pIdx, pOff, prefixTokens, b0, 0, cnt, kPtrs, vPtrs, layouts, pSnap, serialize: false);
                 }
             }
         }

@@ -513,9 +513,9 @@ public sealed unsafe class SmallBatchDecodeTests
         {
             if (expected.KvLayers[il] is { } kv)
             {
-                var used = expected.TokenCount * kv.KvDim;
-                Assert.True(SameBits(kv.K.AsSpan(0, used), actual.KvLayers[il].K.AsSpan(0, used)), $"{label}: K rows of layer {il}");
-                Assert.True(SameBits(kv.V.AsSpan(0, used), actual.KvLayers[il].V.AsSpan(0, used)), $"{label}: V rows of layer {il}");
+                var tokens = expected.TokenCount;
+                Assert.True(SameBits(kv.Layout.PlainRows(kv.K, tokens), kv.Layout.PlainRows(actual.KvLayers[il].K, tokens)), $"{label}: K rows of layer {il}");
+                Assert.True(SameBits(kv.Layout.PlainRows(kv.V, tokens), kv.Layout.PlainRows(actual.KvLayers[il].V, tokens)), $"{label}: V rows of layer {il}");
             }
             if (expected.ConvStates[il] != null) Assert.True(SameBits(expected.ConvStates[il], actual.ConvStates[il]), $"{label}: convolution state of layer {il}");
             if (expected.SsmStates[il] != null) Assert.True(SameBits(expected.SsmStates[il], actual.SsmStates[il]), $"{label}: recurrent state of layer {il}");

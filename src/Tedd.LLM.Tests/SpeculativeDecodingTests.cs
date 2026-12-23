@@ -167,9 +167,9 @@ public sealed class SpeculativeDecoderTests
         for (var il = 0; il < expected.KvLayers.Length; il++)
         {
             if (expected.KvLayers[il] is not { } kv) continue;
-            var used = expected.TokenCount * kv.KvDim;
-            Assert.True(SameBits(kv.K.AsSpan(0, used), actual.KvLayers[il].K.AsSpan(0, used)));
-            Assert.True(SameBits(kv.V.AsSpan(0, used), actual.KvLayers[il].V.AsSpan(0, used)));
+            var tokens = expected.TokenCount;
+            Assert.True(SameBits(kv.Layout.PlainRows(kv.K, tokens), kv.Layout.PlainRows(actual.KvLayers[il].K, tokens)));
+            Assert.True(SameBits(kv.Layout.PlainRows(kv.V, tokens), kv.Layout.PlainRows(actual.KvLayers[il].V, tokens)));
         }
     }
 

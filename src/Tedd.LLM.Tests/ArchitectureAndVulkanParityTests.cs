@@ -137,13 +137,15 @@ public sealed class ArchitectureAndVulkanParityTests
     /// Write a random model. With a <paramref name="matrixType"/> other than F32, the model is wide enough for 256-column blocks, and every matrix with such rows
     /// has random blocks of that type.
     /// </summary>
-    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32)
+    /// <param name="repeats">Repeats the layer pattern. With 1, the only attention layer of qwen35 and lfm2 is the last layer.</param>
+    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1)
     {
         const int vocab = 64;
         var wide = matrixType != GgmlType.F32;
         var embd = wide ? 256 : arch == "qwen35" ? 128 : 64;
         var ff = wide ? 512 : arch == "qwen35" ? 256 : 128;
-        var nLayers = arch is "qwen35" or "gemma4" ? 4 : 2;
+        if (repeats != 1 && arch == "gemma4") throw new ArgumentException("The shared KV layers of gemma4 have a fixed pattern.", nameof(repeats));
+        var nLayers = (arch is "qwen35" or "gemma4" ? 4 : 2) * repeats;
         var heads = arch == "qwen35" && !wide ? 2 : 4;
         var kvHeads = arch == "qwen35" && !wide ? 1 : 2;
         var headDim = arch == "qwen35" || wide ? 64 : 16;
@@ -286,7 +288,7 @@ public sealed class ArchitectureAndVulkanParityTests
         KvU32($"{arch}.feed_forward_length", (uint)ff);
         KvU32($"{arch}.attention.head_count", (uint)heads);
         if (arch == "lfm2")
-            KvU32Arr($"{arch}.attention.head_count_kv", [0u, (uint)kvHeads]);
+            KvU32Arr($"{arch}.attention.head_count_kv", Enumerable.Range(0, nLayers).Select(il => il % 2 == 0 ? 0u : (uint)kvHeads).ToArray());
         else
             KvU32($"{arch}.attention.head_count_kv", (uint)kvHeads);
         KvU32($"{arch}.attention.key_length", (uint)headDim);

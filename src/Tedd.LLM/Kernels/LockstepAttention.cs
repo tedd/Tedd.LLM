@@ -18,6 +18,8 @@ internal unsafe struct LockstepAttentionArgs
     public byte** KCaches, VCaches;
     public KvCacheType* KvTypes;
     public int* Positions;
+    /// <summary>Row order of all caches. The default is plain rows.</summary>
+    public KvLayout Layout;
     public float* QNormW, KNormW, Cos, Sin;
     public RopeMode RopeMode;
     public bool Gated, NormalizeV;
@@ -27,9 +29,6 @@ internal unsafe struct LockstepAttentionArgs
 
 public static unsafe partial class CpuTensorOps
 {
-    // The scores of 12 heads need 96 KB of stack.
-    private const int MaxLockstepGroupHeads = 12;
-
     private struct LockstepAttentionTask
     {
         public LockstepAttentionArgs A;
@@ -45,7 +44,7 @@ public static unsafe partial class CpuTensorOps
         // Use the largest head groups that still give two units per thread.
         var headsPerKv = args.Heads / args.KvHeads;
         var kvHeads = sequences * args.KvHeads;
-        var minGroups = (headsPerKv + MaxLockstepGroupHeads - 1) / MaxLockstepGroupHeads;
+        var minGroups = (headsPerKv + MaxGroupHeads - 1) / MaxGroupHeads;
         var groups = Math.Min(headsPerKv, Math.Max(minGroups, (2 * threads + kvHeads - 1) / kvHeads));
         var stored = stackalloc byte[kvHeads];
         new Span<byte>(stored, kvHeads).Clear();
@@ -53,6 +52,7 @@ public static unsafe partial class CpuTensorOps
         {
             A = args, Stored = stored, HeadsPerKv = headsPerKv, GroupsPerKv = groups, UnitsPerSequence = groups * args.KvHeads, Units = groups * kvHeads
         };
+        task.A.Layout = args.Layout.OrPlainRows(args.KvHeads, args.HeadDim);
         if (threads <= 1 || task.Units <= 2) LockstepAttentionWorker(0, 1, &task);
         else CpuWorkerPool.Shared.Run(Math.Min(threads, task.Units), &LockstepAttentionWorker, &task, workSharing: true);
     }
@@ -64,7 +64,7 @@ public static unsafe partial class CpuTensorOps
         ref var a = ref s.A;
         var headDim = a.HeadDim;
         var half = a.RotDim / 2;
-        var queries = stackalloc float[MaxLockstepGroupHeads * headDim];
+        var queries = stackalloc float[MaxGroupHeads * headDim];
         for (int unit; (unit = Interlocked.Increment(ref s.NextUnit) - 1) < s.Units;)
         {
             var b = unit / s.UnitsPerSequence;
@@ -97,17 +97,13 @@ public static unsafe partial class CpuTensorOps
             for (var h = h0; h < h1; h++) NormalizeOrCopy(source + (long)h * stride, a.QNormW, queries + (h - h0) * headDim, headDim, a.Eps);
             ApplyRoPEWithTables(queries, h1 - h0, headDim, half, a.RopeMode, cos, sin);
 
-            var start = a.Window > 0 ? Math.Max(0, pos - a.Window + 1) : 0;
             var output = a.Out + (long)b * a.Heads * headDim;
-            var sub = new GqaTask
+            var sub = new KvAttentionTask
             {
-                Q = queries - (long)h0 * headDim, AttnOut = output,
-                KCache = a.KCaches[b], VCache = a.VCaches[b], KvType = a.KvTypes[b],
-                NHeads = a.Heads, HeadsPerKv = s.HeadsPerKv, HeadDim = headDim, KvStride = a.KvHeads * headDim,
-                StartPos = start, EndPos = pos + 1, Scale = a.Scale
+                Q = queries - (long)h0 * headDim, Out = output, KCache = a.KCaches[b], VCache = a.VCaches[b], KvType = a.KvTypes[b], Layout = a.Layout,
+                HeadsPerKv = s.HeadsPerKv, StartPos = a.Window > 0 ? Math.Max(0, pos - a.Window + 1) : 0, EndPos = pos + 1, Scale = a.Scale
             };
-            if (CanShareKv(headDim, pos + 1 - start)) ComputeGqaSharedKv(ref sub, h0, h1 - h0);
-            else for (var h = h0; h < h1; h++) ComputeGqaHead(ref sub, h);
+            AttendHeads(ref sub, h0, h1 - h0);
 
             if (a.Gated)
                 for (var h = h0; h < h1; h++) SigmoidMulInPlace(output + (long)h * headDim, source + (long)h * stride + headDim, headDim);
@@ -119,11 +115,11 @@ public static unsafe partial class CpuTensorOps
         var headDim = a.HeadDim;
         var type = a.KvTypes[b];
         var source = ((long)b * a.KvHeads + kvh) * headDim;
-        var target = ((long)a.Positions[b] * a.KvHeads + kvh) * headDim * (type == KvCacheType.F16 ? sizeof(ushort) : sizeof(float));
+        var target = a.Layout.Offset(a.Positions[b], kvh);
         var row = stackalloc float[headDim];
         NormalizeOrCopy(a.K + source, a.KNormW, row, headDim, a.Eps);
         ApplyRoPEWithTables(row, 1, headDim, a.RotDim / 2, a.RopeMode, cos, sin);
-        StoreKvRow(row, a.KCaches[b] + target, type, 0, headDim);
+        StoreKvRow(row, a.KCaches[b], type, target, headDim);
 
         var v = a.V + source;
         if (a.NormalizeV)
@@ -131,7 +127,7 @@ public static unsafe partial class CpuTensorOps
             RmsNorm(v, null, row, headDim, a.Eps);
             v = row;
         }
-        StoreKvRow(v, a.VCaches[b] + target, type, 0, headDim);
+        StoreKvRow(v, a.VCaches[b], type, target, headDim);
     }
 
     private static void NormalizeOrCopy(float* src, float* normW, float* dst, int n, float eps)

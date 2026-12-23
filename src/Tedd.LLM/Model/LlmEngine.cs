@@ -611,7 +611,8 @@ public sealed unsafe class LlmEngine : IDisposable
                 {
                     PrefillAttention.Run(new PrefillAttentionArgs
                     {
-                        Q = isQwen35 ? qgPtr : qPtr, GatedQ = isQwen35, K = hasOwnKv ? kPtr : null, V = vPtr, Out = attnOutPtr, KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type,
+                        Q = isQwen35 ? qgPtr : qPtr, GatedQ = isQwen35, K = hasOwnKv ? kPtr : null, V = vPtr, Out = attnOutPtr,
+                        KCache = kCachePtr, VCache = vCachePtr, KvType = kvLayer.Type, Layout = kvLayer.Layout,
                         QNormW = qNormW, KNormW = kNormW, NormalizeV = isGemma4, Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode,
                         Tokens = nTok, StartPos = startPos, Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim,
                         Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
@@ -624,7 +625,7 @@ public sealed unsafe class LlmEngine : IDisposable
                         qNormW, kNormW, isGemma4,
                         nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
                         _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
-                        cosPtr, sinPtr);
+                        cosPtr, sinPtr, kvLayer.Layout);
                 }
                 else
                 {
@@ -660,21 +661,9 @@ public sealed unsafe class LlmEngine : IDisposable
             fixed (byte* kCachePtr = &kvLayer.KData)
             fixed (byte* vCachePtr = &kvLayer.VData)
             {
-                var kvLen = startPos + nTok;
-                if (nTok < PackedGemm.MinTokens)
-                {
-                    // A small batch has the bits of single-token decode, thus it uses the attention of single-token decode.
-                    for (var t = 0; t < nTok; t++)
-                        CpuTensorOps.GqaAttentionSingle(
-                            qPtr + (long)t * qDim, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr + (long)t * qDim,
-                            nHeads, nKvHeads, headDim, startPos + t, kvLen, swaWindow, scale, threads);
-                }
-                else
-                {
-                    CpuTensorOps.GqaAttentionBatch(
-                        qPtr, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr,
-                        nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
-                }
+                CpuTensorOps.GqaAttentionBatch(
+                    qPtr, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr,
+                    nHeads, nKvHeads, headDim, startPos, nTok, startPos + nTok, swaWindow, scale, threads, kvLayer.Layout);
             }
         }
 
@@ -751,7 +740,7 @@ public sealed unsafe class LlmEngine : IDisposable
                 RunLockstepAttentionPinned(seqs, _hp.EffectiveKvLayer(il), b0, 0, Math.Min(MaxPinChunk, bCount - b0), new LockstepAttentionArgs
                 {
                     Q = qOut + (long)b0 * (isQwen35 ? 2 * qDim : qDim), K = kRows, V = layer.AttnV == null ? kRows : vPtr + (long)b0 * kvDim,
-                    Out = attnOutPtr + (long)b0 * qDim, KCaches = kCaches, VCaches = vCaches, KvTypes = kvTypes, Positions = posPtr + b0,
+                    Out = attnOutPtr + (long)b0 * qDim, KCaches = kCaches, VCaches = vCaches, KvTypes = kvTypes, Positions = posPtr + b0, Layout = seqs[0].KvLayers[_hp.EffectiveKvLayer(il)].Layout,
                     QNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null,
                     KNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null,
                     Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode, Gated = isQwen35, NormalizeV = isGemma4,

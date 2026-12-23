@@ -275,18 +275,20 @@ public sealed unsafe class PrefillAttentionTests
     }
 
     [Theory]
-    [InlineData("llama")]
-    [InlineData("qwen2")]
-    [InlineData("qwen3")]
-    [InlineData("qwen35")]
-    [InlineData("lfm2")]
-    [InlineData("gemma4")]
-    public void EnginePrefillInChunksMatchesTokenByTokenEvaluation(string arch)
+    [InlineData("llama", 1)]
+    [InlineData("qwen2", 1)]
+    [InlineData("qwen3", 1)]
+    [InlineData("qwen35", 1)]
+    [InlineData("qwen35", 2)] // Only an attention layer before the last layer uses the packed path.
+    [InlineData("lfm2", 1)]
+    [InlineData("lfm2", 2)]
+    [InlineData("gemma4", 1)]
+    public void EnginePrefillInChunksMatchesTokenByTokenEvaluation(string arch, int repeats)
     {
         var path = Path.Combine(AppContext.BaseDirectory, $"synth-attn-{arch}-{Guid.NewGuid():N}.gguf");
         try
         {
-            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch);
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, repeats: repeats);
             using var weights = LlmWeights.Load(path);
             var vocab = weights.Params.VocabSize;
             var prompt = new int[45];

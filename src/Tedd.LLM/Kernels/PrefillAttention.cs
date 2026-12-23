@@ -30,6 +30,9 @@ internal unsafe struct PrefillAttentionArgs
     public byte* KCache, VCache;
     public KvCacheType KvType;
 
+    /// <summary>Row order of the KV cache. The default is plain rows.</summary>
+    public KvLayout Layout;
+
     /// <summary>Optional RMSNorm weights of the queries and keys.</summary>
     public float* QNormW, KNormW;
 
@@ -91,6 +94,7 @@ internal static unsafe class PrefillAttention
     {
         Job job = default;
         job.A = args;
+        job.A.Layout = args.Layout.OrPlainRows(args.KvHeads, args.HeadDim);
         job.HeadsPerKv = args.Heads / args.KvHeads;
         job.Tiles = (args.Tokens + Lanes - 1) / Lanes;
         job.LowPos = FirstPosition(args, args.StartPos);
@@ -194,18 +198,17 @@ internal static unsafe class PrefillAttention
     {
         var headDim = a.HeadDim;
         var pos = a.StartPos + t;
-        var elementSize = a.KvType == KvCacheType.F16 ? sizeof(ushort) : sizeof(float);
         var source = ((long)t * a.KvHeads + g) * headDim;
-        var target = ((long)pos * a.KvHeads + g) * headDim * elementSize;
+        var target = a.Layout.Offset(pos, g);
         NormalizeAndRotate(ref a, a.K + source, a.KNormW, row, pos);
-        CpuTensorOps.StoreKvRow(row, a.KCache + target, a.KvType, 0, headDim);
+        CpuTensorOps.StoreKvRow(row, a.KCache, a.KvType, target, headDim);
         var v = a.V + source;
         if (a.NormalizeV)
         {
             CpuTensorOps.RmsNorm(v, null, row, headDim, a.Eps);
             v = row;
         }
-        CpuTensorOps.StoreKvRow(v, a.VCache + target, a.KvType, 0, headDim);
+        CpuTensorOps.StoreKvRow(v, a.VCache, a.KvType, target, headDim);
     }
 
     /// <summary>row = RoPE(RmsNorm(src)) at position <paramref name="pos"/>.</summary>
@@ -224,7 +227,7 @@ internal static unsafe class PrefillAttention
     {
         ref var a = ref j.A;
         var headDim = a.HeadDim;
-        var offset = ((long)(j.LowPos + p) * a.KvHeads + g) * headDim;
+        var offset = a.Layout.Offset(j.LowPos + p, g);
         var k = j.KP + ((long)g * j.Positions + p) * headDim;
         float* v;
         if (a.KvType == KvCacheType.F16)

@@ -77,7 +77,7 @@ public sealed unsafe class KvCacheTypeTests
         var cache = new ushort[3 * kvDim];
         fixed (float* r = row)
         fixed (ushort* c = cache)
-            CpuTensorOps.StoreKvRow(r, (byte*)c, KvCacheType.F16, 1, kvDim);
+            CpuTensorOps.StoreKvRow(r, (byte*)c, KvCacheType.F16, offset: kvDim, kvDim);
 
         for (var i = 0; i < kvDim; i++)
         {
@@ -122,7 +122,7 @@ public sealed unsafe class KvCacheTypeTests
                 Assert.True(expected.AsSpan().SequenceEqual(actual), "batch " + label);
 
                 Array.Fill(actual, float.NaN);
-                CpuTensorOps.GqaAttentionSingle(qp + (nTok - 1) * qDim, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - 1, len, window, scale, threads);
+                CpuTensorOps.GqaAttentionBatch(qp + (nTok - 1) * qDim, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - 1, 1, len, window, scale, threads);
                 Assert.True(expected.AsSpan((nTok - 1) * qDim).SequenceEqual(actual.AsSpan(0, qDim)), "single " + label);
             }
 
@@ -165,7 +165,7 @@ public sealed unsafe class KvCacheTypeTests
             CpuTensorOps.GqaAttentionBatch(qp, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - 2, 2, len, 0, 0.2f, 2);
             for (var i = 0; i < expected.Length; i++)
                 Assert.True(MathF.Abs(expected[i] - actual[i]) < 2e-5f, $"batch at {i}: {expected[i]} vs {actual[i]}");
-            CpuTensorOps.GqaAttentionSingle(qp + qDim, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - 1, len, 0, 0.2f, 2);
+            CpuTensorOps.GqaAttentionBatch(qp + qDim, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - 1, 1, len, 0, 0.2f, 2);
             for (var i = 0; i < qDim; i++)
                 Assert.True(MathF.Abs(expected[qDim + i] - actual[i]) < 2e-5f, $"single at {i}: {expected[qDim + i]} vs {actual[i]}");
         }
@@ -185,7 +185,7 @@ public sealed unsafe class KvCacheTypeTests
         fixed (ushort* kp = k, vp = v)
         {
             v[4 * headDim + 3] = 0x7E00;
-            CpuTensorOps.GqaAttentionSingle(qp, (byte*)kp, (byte*)vp, KvCacheType.F16, op, 1, 1, headDim, len - 1, len, 0, 1f, 1);
+            CpuTensorOps.GqaAttentionBatch(qp, (byte*)kp, (byte*)vp, KvCacheType.F16, op, 1, 1, headDim, len - 1, 1, len, 0, 1f, 1);
             Assert.True(float.IsNaN(o[3]));
             Assert.Equal(0f, o[2]);
         }
@@ -310,7 +310,7 @@ public sealed unsafe class KvCacheTypeTests
             var row16 = s16.KvLayers[first];
             Assert.Empty(row16.K);
             Assert.Empty(row16.V);
-            for (var i = 0; i < prompt.Length * row16.KvDim; i++)
+            foreach (var i in row16.Layout.PlainIndices(prompt.Length))
             {
                 AssertRounded(row32.K[i], row16.K16[i]);
                 AssertRounded(row32.V[i], row16.V16[i]);
@@ -331,9 +331,9 @@ public sealed unsafe class KvCacheTypeTests
             for (var il = 0; il < s16.KvLayers.Length; il++)
             {
                 if (s16.KvLayers[il] == null) continue;
-                var n = prompt.Length * s16.KvLayers[il].KvDim;
-                Assert.True(s16.KvLayers[il].K16.AsSpan(0, n).SequenceEqual(restored.KvLayers[il].K16.AsSpan(0, n)));
-                Assert.True(s16.KvLayers[il].V16.AsSpan(0, n).SequenceEqual(restored.KvLayers[il].V16.AsSpan(0, n)));
+                var layout = s16.KvLayers[il].Layout;
+                Assert.Equal(layout.PlainRows(s16.KvLayers[il].K16, prompt.Length), layout.PlainRows(restored.KvLayers[il].K16, prompt.Length));
+                Assert.Equal(layout.PlainRows(s16.KvLayers[il].V16, prompt.Length), layout.PlainRows(restored.KvLayers[il].V16, prompt.Length));
             }
             Assert.Equal(snapshot, f16.SerializeCheckpoint(restored, prompt.Length));
             using var restored32 = f32.DeserializeCheckpoint(snapshot, prompt.Length);
