@@ -1,6 +1,6 @@
 // Purpose: prove that a request cannot lose its model, get the model of another request, or stop the process, also when other requests or the shutdown release the model at the same time.
-// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, the default model of the server, token ids from clients, and the memory of
-// idle KV caches.
+// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, the default model of the server, clients that do not read, token ids
+// from clients, and the memory of idle KV caches.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net;
@@ -442,6 +442,50 @@ public sealed class ModelLifetimeTests
         await pass.WaitAsync(Limit);
         Assert.All(model.Slots.All, s => Assert.Null(s.Sequence));
     });
+
+    // ---- Clients that do not read ----
+
+    [Fact]
+    public async Task ARequestEndsWhenItsClientDoesNotRead()
+    {
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new MiniHttpServer("127.0.0.1", 0, async (_, response, ct) =>
+        {
+            try
+            {
+                await response.BeginStreamAsync(200, "text/plain", ct);
+                while (true) await response.WriteChunkAsync(new byte[1000], ct);
+            }
+            finally { ended.SetResult(); }
+        }) { WriteTimeout = TimeSpan.FromMilliseconds(200) };
+        server.Start();
+        using var client = new TcpClient();
+        await SendAsync(client, server);
+        await ended.Task.WaitAsync(Limit);
+    }
+
+    private sealed class Connection : MemoryStream
+    {
+        public int LargestWrite { get; private set; }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        {
+            LargestWrite = Math.Max(LargestWrite, buffer.Length);
+            return base.WriteAsync(buffer, ct);
+        }
+    }
+
+    [Fact]
+    public async Task ALargeResponseHasManyWrites()
+    {
+        // Each write has its own time limit. With one write, a slow client could not get this response.
+        var body = new byte[1_000_000];
+        new Random(1).NextBytes(body);
+        var connection = new Connection();
+        await new MiniHttpResponse(connection, isHead: false, corsOrigin: null, writeTimeout: Limit).SendBytesAsync(200, body, "application/octet-stream", CancellationToken.None);
+        Assert.InRange(connection.LargestWrite, 1, 64 * 1024);
+        Assert.True(connection.ToArray().AsSpan().EndsWith(body));
+    }
 
     // ---- Token ids from clients ----
 

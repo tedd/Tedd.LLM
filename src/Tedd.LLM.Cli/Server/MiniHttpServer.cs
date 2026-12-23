@@ -1,6 +1,6 @@
 // Purpose: zero-dependency async HTTP/1.1 server supporting Content-Length, Transfer-Encoding: chunked (request & response), NDJSON, SSE, CORS, and Expect: 100-continue.
-// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, dispatch HTTP requests cleanly to ApiServer, and end the running requests before the owner
-// releases the models.
+// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, dispatch HTTP requests cleanly to ApiServer, end the requests of clients that do not read their
+// response, and end the running requests before the owner releases the models.
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -23,18 +23,23 @@ public sealed class MiniHttpRequest
 
 public sealed class MiniHttpResponse
 {
+    /// <summary>The time limit applies to each part of this size, thus a slow client also gets a large response.</summary>
+    private const int MaxWriteBytes = 64 * 1024;
+
     private readonly Stream _stream;
     private readonly bool _isHead;
     private readonly string _corsOrigin;
+    private readonly TimeSpan _writeTimeout;
     private bool _headersSent;
     private bool _chunked;
     private bool _ended;
 
-    internal MiniHttpResponse(Stream stream, bool isHead, string corsOrigin)
+    internal MiniHttpResponse(Stream stream, bool isHead, string corsOrigin, TimeSpan writeTimeout)
     {
         _stream = stream;
         _isHead = isHead;
         _corsOrigin = corsOrigin;
+        _writeTimeout = writeTimeout;
     }
 
     public bool HeadersSent => _headersSent;
@@ -77,9 +82,9 @@ public sealed class MiniHttpResponse
         sb.Append("\r\n");
 
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await _stream.WriteAsync(headerBytes, ct);
+        await WriteAsync(headerBytes, ct);
         if (!_isHead && body.Length > 0)
-            await _stream.WriteAsync(body, ct);
+            await WriteAsync(body, ct);
         await _stream.FlushAsync(ct);
     }
 
@@ -99,7 +104,7 @@ public sealed class MiniHttpResponse
         sb.Append("\r\n");
 
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await _stream.WriteAsync(headerBytes, ct);
+        await WriteAsync(headerBytes, ct);
         await _stream.FlushAsync(ct);
     }
 
@@ -110,9 +115,9 @@ public sealed class MiniHttpResponse
     {
         if (!_chunked || _ended || _isHead || data.IsEmpty) return;
         var prefix = Encoding.ASCII.GetBytes(data.Length.ToString("x", CultureInfo.InvariantCulture) + "\r\n");
-        await _stream.WriteAsync(prefix, ct);
-        await _stream.WriteAsync(data, ct);
-        await _stream.WriteAsync(CrLf, ct);
+        await WriteAsync(prefix, ct);
+        await WriteAsync(data, ct);
+        await WriteAsync(CrLf, ct);
         await _stream.FlushAsync(ct);
     }
 
@@ -122,8 +127,19 @@ public sealed class MiniHttpResponse
         _ended = true;
         if (!_isHead)
         {
-            await _stream.WriteAsync(FinalChunk, ct);
+            await WriteAsync(FinalChunk, ct);
             await _stream.FlushAsync(ct);
+        }
+    }
+
+    /// <summary>Write all bytes, or cancel the request if the client does not read for the time limit.</summary>
+    private async Task WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        for (var start = 0; start < data.Length; start += MaxWriteBytes)
+        {
+            limit.CancelAfter(_writeTimeout);
+            await _stream.WriteAsync(data.Slice(start, Math.Min(MaxWriteBytes, data.Length - start)), limit.Token);
         }
     }
 
@@ -172,6 +188,9 @@ public sealed class MiniHttpServer : IAsyncDisposable
 
     /// <summary>Time that <see cref="StopAsync"/> waits for the running requests. They cannot stop during a forward pass or while a model is loaded.</summary>
     internal TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>Time that a write waits for a client that does not read. The request of this client uses a model, and without a limit no other model could take its place.</summary>
+    internal TimeSpan WriteTimeout { get; init; } = TimeSpan.FromSeconds(60);
 
     public IPEndPoint BoundEndPoint => (IPEndPoint)_listener.LocalEndpoint;
     public string BaseUrl
@@ -258,7 +277,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
                 if (req == null) return;
 
                 var corsOrigin = ResolveCorsOrigin(req.Headers.TryGetValue("Origin", out var orig) ? orig : null);
-                var resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin);
+                var resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin, WriteTimeout);
 
                 if (string.Equals(req.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                 {
@@ -279,7 +298,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
             {
                 try
                 {
-                    var errResp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*");
+                    var errResp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*", WriteTimeout);
                     await errResp.SendJsonAsync(500, new { error = ex.Message }, DefaultJsonOptions, CancellationToken.None);
                 }
                 catch { }
