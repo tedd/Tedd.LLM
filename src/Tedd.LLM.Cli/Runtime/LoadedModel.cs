@@ -32,6 +32,7 @@ public sealed class LoadedModel : IDisposable
 
     private readonly object _useGate = new();
     private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource _unused; // Exists while a request waits for the end of the uses.
     private int _users;
     private bool _trimming;
     private bool _closing; // The last use releases the model.
@@ -152,32 +153,45 @@ public sealed class LoadedModel : IDisposable
     }
 
     /// <summary>Keep the model loaded until the result is disposed.</summary>
-    internal IDisposable Use()
+    internal ModelUse Use(bool freshlyLoaded = false)
     {
         lock (_useGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _users++;
         }
-        return new ModelUse(this);
+        return new ModelUse(this, freshlyLoaded);
     }
 
     /// <summary>Only the first call of <see cref="Dispose"/> counts: a request that unloads the model must end its use before the end of its scope.</summary>
-    private sealed class ModelUse(LoadedModel model) : IDisposable
+    public sealed record ModelUse(LoadedModel Model, bool FreshlyLoaded) : IDisposable
     {
-        private LoadedModel _model = model;
+        private int _ended;
 
-        public void Dispose() => Interlocked.Exchange(ref _model, null)?.EndUse();
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) == 0) Model.EndUse();
+        }
     }
 
     private void EndUse()
     {
-        lock (_useGate) _users--;
+        TaskCompletionSource unused = null;
+        lock (_useGate)
+            if (--_users == 0) (unused, _unused) = (_unused, null);
+        unused?.SetResult();
         ReleaseIfUnused();
     }
 
     /// <summary>True while at least one request uses the model, or while old KV caches are removed.</summary>
     public bool IsBusy { get { lock (_useGate) return _users > 0; } }
+
+    /// <summary>Ends when the model is not busy. A new use can start immediately after it, thus the caller must test <see cref="IsBusy"/> again.</summary>
+    internal Task WhenUnused()
+    {
+        lock (_useGate)
+            return _users == 0 ? Task.CompletedTask : (_unused ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+    }
 
     /// <summary>Reduce the idle KV caches in the background when they need too much memory.</summary>
     internal async void TrimIdleCaches()

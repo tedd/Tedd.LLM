@@ -1,6 +1,7 @@
-// Purpose: prove that a request cannot lose its model, get the model of another request, or stop the process, also when other requests or the shutdown release the model at the same time.
-// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, the default model of the server, clients that do not read, token ids
-// from clients, and the memory of idle KV caches.
+// Purpose: prove that a request cannot lose its model, get the model of another request, delay the requests that can use a loaded model, or stop the process, also when other requests or the
+// shutdown release the model at the same time.
+// Responsibilities: uses during unload, eviction, expiry and shutdown, requests that wait for the end of other uses, simultaneous loads, files with equal names, the default model of the server,
+// clients that do not read, token ids from clients, and the memory of idle KV caches.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net;
@@ -25,10 +26,10 @@ public sealed class ModelLifetimeTests
 
     private sealed record Lease(IDisposable Use, LoadedModel Model, bool FreshlyLoaded);
 
-    private static Lease Get(ModelManager manager, string path, int? context = null, TimeSpan? keepAlive = null)
+    private static Lease Get(ModelManager manager, string path, int? context = null, TimeSpan? keepAlive = null, CancellationToken ct = default)
     {
-        var use = manager.GetOrLoad(path, out var model, out var freshlyLoaded, context, keepAlive: keepAlive);
-        return new(use, model, freshlyLoaded);
+        var use = manager.GetOrLoadAsync(path, context, keepAlive: keepAlive, ct: ct).GetAwaiter().GetResult();
+        return new(use, use.Model, use.FreshlyLoaded);
     }
 
     private static Task<GenerationResult> GenerateAsync(LoadedModel model, string prompt, int tokens = 4, bool cache = true, Func<string, Task> onChunk = null, CancellationToken ct = default) =>
@@ -40,22 +41,22 @@ public sealed class ModelLifetimeTests
             Sampling = new SamplingParams { Temperature = 0, RepeatPenalty = 1, MaxTokens = tokens }
         }, onChunk, freshlyLoaded: false, ct);
 
-    /// <summary>Run a test with the model files a.gguf, b.gguf and other/a.gguf. The manager keeps one model.</summary>
-    private static async Task WithManagerAsync(Func<ModelManager, string, Task> test)
+    /// <summary>Run a test with the model files a.gguf, b.gguf, c.gguf and other/a.gguf.</summary>
+    private static async Task WithManagerAsync(Func<ModelManager, string, Task> test, int maxLoaded = 1)
     {
         var dir = TeddLlmCliTests.CreateTempDir();
-        var maxLoaded = Environment.GetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS");
+        var oldMaxLoaded = Environment.GetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS");
         try
         {
-            Environment.SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", "1");
+            Environment.SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", maxLoaded.ToString());
             Directory.CreateDirectory(Path.Combine(dir, "other"));
-            foreach (var name in new[] { "a.gguf", "b.gguf", "other/a.gguf" }) TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(Path.Combine(dir, name));
+            foreach (var name in new[] { "a.gguf", "b.gguf", "c.gguf", "other/a.gguf" }) TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(Path.Combine(dir, name));
             using var manager = new ModelManager(new ModelStore(Path.Combine(dir, "store"), discoverOllamaStore: false), Context, 0, 2, 2);
             await test(manager, dir);
         }
         finally
         {
-            Environment.SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", maxLoaded);
+            Environment.SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", oldMaxLoaded);
             TeddLlmCliTests.CleanupTempDir(dir);
         }
     }
@@ -201,6 +202,116 @@ public sealed class ModelLifetimeTests
         Assert.True(SpinWait.SpinUntil(() => manager.GetRunningModels().Count == 0, Limit));
     });
 
+    // ---- Requests that wait for the end of other uses ----
+
+    [Theory]
+    [InlineData("other model")]
+    [InlineData("larger context")]
+    public Task AModelInUseStaysAvailableWhileRequestsWaitForItsEnd(string reason) => WithManagerAsync(async (manager, dir) =>
+    {
+        var path = Path.Combine(dir, "a.gguf");
+        Task<Lease> ReplaceAsync(CancellationToken ct) => Task.Run(() => reason == "other model" ? Get(manager, Path.Combine(dir, "b.gguf"), ct: ct) : Get(manager, path, 2 * Context, ct: ct));
+        using var cancel = new CancellationTokenSource();
+        var first = Get(manager, path);
+        var cancelled = ReplaceAsync(cancel.Token);
+        var waiting = ReplaceAsync(default);
+        await Task.Delay(200);
+
+        var second = await Task.Run(() => Get(manager, path)).WaitAsync(Limit);
+        Assert.Same(first.Model, second.Model);
+        first.Use.Dispose();
+        Assert.NotEmpty((await GenerateAsync(second.Model, "abc")).GeneratedTokens);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Limit));
+        Assert.False(waiting.IsCompleted);
+
+        second.Use.Dispose();
+        var last = await waiting.WaitAsync(Limit);
+        Assert.Equal(reason == "other model" ? ("b.gguf", Context) : ("a.gguf", 2 * Context), (last.Model.Entry.Name, last.Model.ContextLength));
+        Assert.Same(last.Model, Assert.Single(manager.GetRunningModels()));
+        last.Use.Dispose();
+    });
+
+    [Fact]
+    public Task AnUnusedModelIsUnloadedBeforeAModelInUse() => WithManagerAsync(async (manager, dir) =>
+    {
+        var a = Get(manager, Path.Combine(dir, "a.gguf"), keepAlive: TimeSpan.Zero); // Its keep-alive time ends first.
+        Get(manager, Path.Combine(dir, "b.gguf")).Use.Dispose();
+        var c = await Task.Run(() => Get(manager, Path.Combine(dir, "c.gguf"))).WaitAsync(Limit);
+        Assert.Equal([a.Model, c.Model], manager.GetRunningModels().OrderBy(m => m.Entry.Name));
+        a.Use.Dispose();
+        c.Use.Dispose();
+    }, maxLoaded: 2);
+
+    [Theory]
+    [InlineData("/api/generate", "\"model\":\"a.gguf\",\"prompt\":\"\"")] // The command "stop" sends this, with a name and not a path. The last "model" of a request counts.
+    [InlineData("/api/generate", "\"prompt\":\"abc\"")]
+    [InlineData("/api/chat", "\"model\":\"a.gguf\",\"messages\":[]")]
+    [InlineData("/api/chat", "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]")]
+    public Task AnUnloadRequestDoesNotWaitForOthersAndDoesNotDelayThem(string url, string body) => WithServerAsync(async (manager, post) =>
+    {
+        async Task PostAsync(string to, string content) => Assert.Equal(200, (await post(to, content)).Status);
+        const string Normal = "\"prompt\":\"abc\"";
+        await PostAsync("/api/generate", Normal);
+        var model = Assert.Single(manager.GetRunningModels());
+
+        // The use is another client with a long reply. The normal request starts later than the unload request, thus its keep-alive time counts.
+        using (model.Use())
+        {
+            await PostAsync(url, body + ",\"keep_alive\":0");
+            await PostAsync("/api/generate", Normal);
+        }
+        await PostAsync("/api/generate", Normal);
+        Assert.Same(model, Assert.Single(manager.GetRunningModels()));
+
+        using (model.Use())
+        {
+            await PostAsync(url, body + ",\"keep_alive\":0");
+            Assert.Same(model, Assert.Single(manager.GetRunningModels()));
+        }
+        // The timer unloads the model after 15 s at the latest, thus the test must wait for less. It counts steps and not the time, because the computer can stall.
+        for (var i = 0; i < 500 && manager.GetRunningModels().Count > 0; i++) await Task.Delay(10);
+        Assert.Empty(manager.GetRunningModels());
+    });
+
+    [Fact]
+    public Task TheLastStartedRequestSetsTheKeepAliveTime() => WithManagerAsync((manager, dir) =>
+    {
+        var path = Path.Combine(dir, "a.gguf");
+        var first = Get(manager, path, keepAlive: TimeSpan.Zero);
+        Get(manager, path, keepAlive: TimeSpan.FromMinutes(5)).Use.Dispose();
+        first.Use.Dispose();
+        manager.EvictWhenUnused(first.Model);
+        Assert.Same(first.Model, Assert.Single(manager.GetRunningModels()));
+
+        Get(manager, path, keepAlive: TimeSpan.Zero).Use.Dispose();
+        manager.EvictWhenUnused(first.Model);
+        Assert.Empty(manager.GetRunningModels());
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task AStoppedServerEndsTheRequestsThatWaitForAModel() => WithManagerAsync(async (manager, dir) =>
+    {
+        using var use = Get(manager, Path.Combine(dir, "a.gguf")).Use;
+        var server = new ApiServer(manager, "127.0.0.1", 0);
+        server.Start();
+        var body = $"{{\"model\":{JsonSerializer.Serialize(Path.Combine(dir, "b.gguf"))},\"prompt\":\"abc\",\"messages\":[{{\"role\":\"user\",\"content\":\"abc\"}}]}}";
+        string[] urls = ["/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/completion", "/infill", "/tokenize", "/detokenize"];
+        var responses = Array.ConvertAll(urls, async url =>
+        {
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, server.Port);
+            await client.GetStream().WriteAsync(Encoding.UTF8.GetBytes($"POST {url} HTTP/1.1\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\n\r\n{body}"));
+            try { return await client.GetStream().ReadAsync(new byte[1]); }
+            catch (IOException) { return 0; } // On a slow computer, the server can stop before it accepts the connection.
+        });
+        await Task.Delay(300);
+        Assert.All(responses, r => Assert.False(r.IsCompleted));
+        await server.DisposeAsync().AsTask().WaitAsync(Limit);
+        Assert.All(await Task.WhenAll(responses).WaitAsync(Limit), length => Assert.Equal(0, length));
+    });
+
     // ---- Loads ----
 
     [Fact]
@@ -293,6 +404,55 @@ public sealed class ModelLifetimeTests
         }
         return Task.CompletedTask;
     });
+
+    [Fact]
+    public Task FilesWithTheSameNameCanBeLoadedAtTheSameTime() => WithManagerAsync(async (manager, dir) =>
+    {
+        string first = Path.Combine(dir, "a.gguf"), second = Path.Combine(dir, "other", "a.gguf");
+        using var gate = new ManualResetEventSlim();
+        using var started = new ManualResetEventSlim();
+        manager.Loading = entry =>
+        {
+            if (entry.ModelPath != second) return;
+            started.Set();
+            gate.Wait(Limit);
+        };
+        var load = Task.Run(() => Get(manager, second));
+        Assert.True(started.Wait(Limit));
+        (await Task.Run(() => Get(manager, first)).WaitAsync(Limit)).Use.Dispose();
+        gate.Set();
+        (await load.WaitAsync(Limit)).Use.Dispose();
+        foreach (var path in new[] { first, second, first })
+        {
+            var lease = Get(manager, path);
+            Assert.False(lease.FreshlyLoaded);
+            Assert.Equal(path, lease.Model.Entry.ModelPath);
+            lease.Use.Dispose();
+        }
+
+        // A path means one file, and a name means each file with this name.
+        manager.Expire(Path.Combine(dir, "other", "..", "a.gguf"));
+        Assert.Equal(second, Assert.Single(manager.GetRunningModels()).Entry.ModelPath);
+        Get(manager, first).Use.Dispose();
+        manager.Expire("a.gguf");
+        Assert.Empty(manager.GetRunningModels());
+        foreach (var name in new[] { "a\0b", new string('a', 40_000) }) manager.Expire(name); // Names that cannot be a path are no error.
+    }, maxLoaded: 2);
+
+    [Fact]
+    public Task ANewVersionOfAModelInTheStoreReplacesTheOldOne() => WithManagerAsync((manager, dir) =>
+    {
+        foreach (var name in new[] { "a.gguf", "b.gguf" })
+        {
+            var path = Path.Combine(dir, name);
+            manager.Store.CreateFromModelfile("test", new ParsedModelfile { From = path });
+            Get(manager, "test").Use.Dispose();
+            Assert.Equal(path, Assert.Single(manager.GetRunningModels()).Entry.ModelPath);
+        }
+        manager.Expire("Test");
+        Assert.Empty(manager.GetRunningModels());
+        return Task.CompletedTask;
+    }, maxLoaded: 2);
 
     [Fact]
     public Task AServerFindsItsModelOutsideOfTheWorkingDirectory() => WithManagerAsync(async (_, dir) =>

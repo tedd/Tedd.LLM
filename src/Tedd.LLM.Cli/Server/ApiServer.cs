@@ -305,7 +305,7 @@ public sealed class ApiServer : IAsyncDisposable
         // Explicit unload request: empty prompt + keep_alive == 0.
         if (string.IsNullOrEmpty(prompt) && keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
         {
-            _manager.Unload(modelName);
+            _manager.Expire(modelName);
             await resp.SendJsonAsync(200, new
             {
                 model = modelName,
@@ -318,7 +318,8 @@ public sealed class ApiServer : IAsyncDisposable
         }
 
         var (_, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
+        using var use = await _manager.GetOrLoadAsync(modelName, numCtx, numGpu, numThread, keepAlive, ct);
+        var (loaded, freshlyLoaded) = use;
         var contextIds = root.TryGetProperty("context", out var ctxEl) && ctxEl.ValueKind == JsonValueKind.Array ? ParseTokenIds(ctxEl, loaded) : null;
 
         var effectiveSampling = ParseOllamaOptions(root, CreateDefaultSampling(loaded)).Sampling;
@@ -422,8 +423,8 @@ public sealed class ApiServer : IAsyncDisposable
 
         if (keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
         {
-            use.Dispose(); // The unload waits for the end of all uses.
-            _manager.Unload(loaded.Entry.Name);
+            use.Dispose(); // The model is unused now if there is no other request.
+            _manager.EvictWhenUnused(loaded);
         }
     }
 
@@ -442,7 +443,7 @@ public sealed class ApiServer : IAsyncDisposable
         var messages = ParseMessages(root);
         if (messages.Count == 0 && keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
         {
-            _manager.Unload(modelName);
+            _manager.Expire(modelName);
             await resp.SendJsonAsync(200, new
             {
                 model = modelName,
@@ -455,7 +456,8 @@ public sealed class ApiServer : IAsyncDisposable
         }
 
         var (_, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
+        using var use = await _manager.GetOrLoadAsync(modelName, numCtx, numGpu, numThread, keepAlive, ct);
+        var (loaded, freshlyLoaded) = use;
 
         if (messages.Count == 0)
         {
@@ -561,8 +563,8 @@ public sealed class ApiServer : IAsyncDisposable
 
         if (keepAlive.HasValue && keepAlive.Value == TimeSpan.Zero)
         {
-            use.Dispose(); // The unload waits for the end of all uses.
-            _manager.Unload(loaded.Entry.Name);
+            use.Dispose(); // The model is unused now if there is no other request.
+            _manager.EvictWhenUnused(loaded);
         }
     }
 
@@ -761,7 +763,8 @@ public sealed class ApiServer : IAsyncDisposable
         var includeUsage = root.TryGetProperty("stream_options", out var so) && GetBool(so, "include_usage", false);
         var messages = ParseMessages(root);
 
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded);
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var (loaded, freshlyLoaded) = use;
         var sampling = CreateDefaultSampling(loaded);
         ApplyOpenAiResponseFormat(root, sampling); // before the grammar of the request, which has priority
         ParseOpenAiSampling(root, sampling);
@@ -876,7 +879,8 @@ public sealed class ApiServer : IAsyncDisposable
         var stream = GetBool(root, "stream", false);
         var echo = GetBool(root, "echo", false);
 
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded);
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var (loaded, freshlyLoaded) = use;
         var sampling = ParseOpenAiSampling(root, CreateDefaultSampling(loaded));
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
@@ -997,7 +1001,8 @@ public sealed class ApiServer : IAsyncDisposable
         var stream = GetBool(root, "stream", false);
         var cachePrompt = GetBool(root, "cache_prompt", true);
 
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded);
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var (loaded, freshlyLoaded) = use;
         var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
         var genReq = new GenerationRequest
@@ -1066,7 +1071,8 @@ public sealed class ApiServer : IAsyncDisposable
         var prefix = GetString(root, "input_prefix") ?? string.Empty;
         var suffix = GetString(root, "input_suffix") ?? string.Empty;
         var modelName = GetString(root, "model");
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out var freshlyLoaded);
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var (loaded, freshlyLoaded) = use;
         var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
         var prompt = $"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>";
@@ -1090,7 +1096,8 @@ public sealed class ApiServer : IAsyncDisposable
         var parseSpecial = GetBool(root, "parse_special", true);
         var modelName = GetString(root, "model");
 
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out _);
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var loaded = use.Model;
         var tokens = loaded.Weights.Tokenizer.Tokenize(content, addBos: addSpecial, parseSpecial: parseSpecial);
         await resp.SendJsonAsync(200, new { tokens }, JsonOpts, ct);
     }
@@ -1100,7 +1107,8 @@ public sealed class ApiServer : IAsyncDisposable
         using var doc = JsonDocument.Parse(req.Body);
         var root = doc.RootElement;
         var modelName = GetString(root, "model");
-        using var use = _manager.GetOrLoad(modelName, out var loaded, out _);
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var loaded = use.Model;
 
         using var ms = new MemoryStream();
         if (root.TryGetProperty("tokens", out var toksEl) && toksEl.ValueKind == JsonValueKind.Array)

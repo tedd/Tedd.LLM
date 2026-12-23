@@ -176,8 +176,8 @@ public sealed class KvCacheSettingsTests
                 Assert.Equal(KvCacheType.F16, loaded.Engine.KvCacheType);
 
             using var manager = new ModelManager(store, 64, 0, 2, 2, KvCacheSettings.Resolve(Args("--compat", "ollama"), null));
-            using (manager.GetOrLoad(path, out var loaded, out _))
-                Assert.Equal(KvCacheType.F16, loaded.Engine.KvCacheType);
+            using (var use = manager.GetOrLoadAsync(path).GetAwaiter().GetResult())
+                Assert.Equal(KvCacheType.F16, use.Model.Engine.KvCacheType);
         });
     }
 
