@@ -3040,6 +3040,7 @@ public static unsafe class CpuTensorOps
     private struct GdnBatchTask
     {
         public float* ConvOutBatch, ZBatch, AlphaBatch, BetaBatch, SsmA, DtBias, SsmNormW, SsmState, AttnOutBatch;
+        public float* QkvBatch, ConvState, ConvWeight; // Input of the fused convolution. ConvWeight is null when ConvOutBatch holds the convolved rows.
         public int NKHeads, NVHeads, HeadDim, NTok;
         public float RmsEps, Scale;
         private fixed long _pad[8];
@@ -3074,7 +3075,7 @@ public static unsafe class CpuTensorOps
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static void ComputeGdnChunkAvx2(
         float* m, float* kChunk, float* qChunk, float* decayChunk, float* betaChunk,
-        float* vBase0, float* outBase0, int headDim, int tc, int convDim, int valDim, float scale)
+        float* vRows, float* outRows, int headDim, int tc, long vStride, float scale)
     {
         var j = 0;
         for (; j <= headDim - 2; j += 2)
@@ -3115,9 +3116,9 @@ public static unsafe class CpuTensorOps
 
                 var decay = decayChunk[lt];
                 var beta = betaChunk[lt];
-                var vOff = (long)lt * convDim + j;
-                var delta0 = (vBase0[vOff] - rawPred0 * decay) * beta;
-                var delta1 = (vBase0[vOff + 1] - rawPred1 * decay) * beta;
+                var vOff = lt * vStride + j;
+                var delta0 = (vRows[vOff] - rawPred0 * decay) * beta;
+                var delta1 = (vRows[vOff + 1] - rawPred1 * decay) * beta;
                 var vDecay = Vector256.Create(decay);
                 var vD0 = Vector256.Create(delta0);
                 var vD1 = Vector256.Create(delta1);
@@ -3168,9 +3169,9 @@ public static unsafe class CpuTensorOps
                     var r0 = row0[c] * decay + delta0 * kVec[c]; row0[c] = r0; out0 += r0 * qVec[c];
                     var s0 = row1[c] * decay + delta1 * kVec[c]; row1[c] = s0; out1 += s0 * qVec[c];
                 }
-                var outOff = (long)lt * valDim + j;
-                outBase0[outOff] = out0 * scale;
-                outBase0[outOff + 1] = out1 * scale;
+                var outOff = (long)lt * headDim + j;
+                outRows[outOff] = out0 * scale;
+                outRows[outOff + 1] = out1 * scale;
             }
         }
         for (; j < headDim; j++)
@@ -3182,84 +3183,231 @@ public static unsafe class CpuTensorOps
                 var qVec = qChunk + lt * headDim;
                 var rawPred = GgmlQuant.VecDotF32(row, kVec, headDim);
                 var decay = decayChunk[lt];
-                var delta = (vBase0[(long)lt * convDim + j] - rawPred * decay) * betaChunk[lt];
+                var delta = (vRows[lt * vStride + j] - rawPred * decay) * betaChunk[lt];
                 var outJ = 0f;
                 for (var c = 0; c < headDim; c++) { var rv = row[c] * decay + delta * kVec[c]; row[c] = rv; outJ += rv * qVec[c]; }
-                outBase0[(long)lt * valDim + j] = outJ * scale;
+                outRows[(long)lt * headDim + j] = outJ * scale;
             }
         }
     }
 
+    /// <summary>dst = src / sqrt(sum(src^2) + eps). The arrays may be the same.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void L2NormTo(float* src, float* dst, int n, float eps)
+    {
+        var inv = 1f / MathF.Sqrt(GgmlQuant.VecDotF32(src, src, n) + eps);
+        var i = 0;
+        if (Avx.IsSupported)
+        {
+            var vInv = Vector256.Create(inv);
+            for (; i <= n - 8; i += 8) Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), vInv));
+        }
+        for (; i < n; i++) dst[i] = src[i] * inv;
+    }
+
+    /// <summary>dst = RmsNorm(src, weight) * SiLU(z). dst may be src.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void GatedRmsNorm(float* src, float* weight, float* z, float* dst, int n, float eps)
+    {
+        var inv = 1f / MathF.Sqrt(GgmlQuant.VecDotF32(src, src, n) / n + eps);
+        var i = 0;
+        if (Avx2.IsSupported && Fma.IsSupported)
+        {
+            var vInv = Vector256.Create(inv);
+            var vOne = Vector256.Create(1f);
+            var vNegZero = Vector256.Create(-0.0f);
+            for (; i <= n - 8; i += 8)
+            {
+                var ov = Avx.Multiply(Avx.Multiply(Avx.LoadVector256(src + i), vInv), Avx.LoadVector256(weight + i));
+                var zv = Avx.LoadVector256(z + i);
+                var siluZ = Avx.Divide(zv, Avx.Add(vOne, GgmlQuant.FastExp256(Avx.Xor(zv, vNegZero))));
+                Avx.Store(dst + i, Avx.Multiply(ov, siluZ));
+            }
+        }
+        for (; i < n; i++) dst[i] = src[i] * inv * weight[i] * (z[i] / (1f + MathF.Exp(-z[i])));
+    }
+
+    /// <summary>State decay exp(ssmA * softplus(alpha + dtBias)) and write strength sigmoid(beta) of one head and token.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ComputeGdnGates(ref GdnBatchTask s, int hv, int t, out float decay, out float beta)
+    {
+        var off = (long)t * s.NVHeads + hv;
+        decay = MathF.Exp(s.SsmA[hv] * Softplus(s.AlphaBatch[off] + s.DtBias[hv]));
+        beta = Sigmoid(s.BetaBatch[off]);
+    }
+
+    /// <summary>
+    /// Causal Conv1D (kernel 4) + SiLU of <paramref name="n"/> contiguous channels, n % 8 == 0. <paramref name="hist"/> holds pointers to the 3 rows before
+    /// <paramref name="x"/>, oldest first, and advances to the last 3 rows. The token loop is outside: with the channel loop outside, the loads of all tokens
+    /// hit one L1 set when the row stride of x is a multiple of 4 KB (Qwen3.5: 24 KB).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void ConvSiluRows(float* x, long xStride, float** hist, float* w, float* dst, int n, int tokens)
+    {
+        var vOne = Vector256.Create(1f);
+        var vNegZero = Vector256.Create(-0.0f);
+        float* w0 = w, w1 = w + n, w2 = w1 + n, w3 = w2 + n;
+        float* s0 = hist[0], s1 = hist[1], s2 = hist[2];
+        for (var t = 0; t < tokens; t++, x += xStride, dst += n)
+        {
+            for (var c = 0; c < n; c += 8)
+            {
+                var acc = Fma.MultiplyAdd(Avx.LoadVector256(s0 + c), Avx.LoadVector256(w0 + c),
+                    Fma.MultiplyAdd(Avx.LoadVector256(s1 + c), Avx.LoadVector256(w1 + c),
+                        Fma.MultiplyAdd(Avx.LoadVector256(s2 + c), Avx.LoadVector256(w2 + c),
+                            Avx.Multiply(Avx.LoadVector256(x + c), Avx.LoadVector256(w3 + c)))));
+                Avx.Store(dst + c, Avx.Divide(acc, Avx.Add(vOne, GgmlQuant.FastExp256(Avx.Xor(acc, vNegZero)))));
+            }
+            s0 = s1; s1 = s2; s2 = x;
+        }
+        hist[0] = s0; hist[1] = s1; hist[2] = s2;
+    }
+
+    /// <summary>Copy 4 values per channel from src [n][4] to dst [4][n], n % 8 == 0.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Deinterleave4(float* src, float* dst, int n)
+    {
+        for (var c = 0; c < n; c += 8, src += 32)
+        {
+            var c04 = Vector256.Create(Sse.LoadVector128(src), Sse.LoadVector128(src + 16));
+            var c15 = Vector256.Create(Sse.LoadVector128(src + 4), Sse.LoadVector128(src + 20));
+            var c26 = Vector256.Create(Sse.LoadVector128(src + 8), Sse.LoadVector128(src + 24));
+            var c37 = Vector256.Create(Sse.LoadVector128(src + 12), Sse.LoadVector128(src + 28));
+            var lo01 = Avx.UnpackLow(c04, c15);
+            var hi01 = Avx.UnpackHigh(c04, c15);
+            var lo23 = Avx.UnpackLow(c26, c37);
+            var hi23 = Avx.UnpackHigh(c26, c37);
+            Avx.Store(dst + c, Avx.Shuffle(lo01, lo23, 0b01_00_01_00));
+            Avx.Store(dst + n + c, Avx.Shuffle(lo01, lo23, 0b11_10_11_10));
+            Avx.Store(dst + 2 * n + c, Avx.Shuffle(hi01, hi23, 0b01_00_01_00));
+            Avx.Store(dst + 3 * n + c, Avx.Shuffle(hi01, hi23, 0b11_10_11_10));
+        }
+    }
+
+    /// <summary>Copy 3 values per channel from src [n][3] to dst [3][n], n % 8 == 0.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Deinterleave3(float* src, float* dst, int n)
+    {
+        for (var c = 0; c < n; c += 8, src += 24)
+        {
+            var x0 = Vector256.Create(Sse.LoadVector128(src), Sse.LoadVector128(src + 12)); // a0 b0 c0 a1
+            var x1 = Vector256.Create(Sse.LoadVector128(src + 4), Sse.LoadVector128(src + 16)); // b1 c1 a2 b2
+            var x2 = Vector256.Create(Sse.LoadVector128(src + 8), Sse.LoadVector128(src + 20)); // c2 a3 b3 c3
+            var bc01 = Avx.Shuffle(x0, x1, 0b01_00_10_01);
+            var ab23 = Avx.Shuffle(x1, x2, 0b10_01_11_10);
+            Avx.Store(dst + c, Avx.Shuffle(x0, ab23, 0b10_00_11_00));
+            Avx.Store(dst + n + c, Avx.Shuffle(bc01, ab23, 0b11_01_10_00));
+            Avx.Store(dst + 2 * n + c, Avx.Shuffle(bc01, x2, 0b11_00_11_01));
+        }
+    }
+
+    /// <summary>Inverse of <see cref="Deinterleave3"/> for 3 separate rows.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Interleave3(float** rows, float* dst, int n)
+    {
+        for (var i = 0; i < n; i += 8, dst += 24)
+        {
+            var a = Avx.LoadVector256(rows[0] + i);
+            var b = Avx.LoadVector256(rows[1] + i);
+            var c = Avx.LoadVector256(rows[2] + i);
+            var ab = Avx.Shuffle(a, b, 0b10_00_10_00); // a0 a2 b0 b2
+            var bc = Avx.Shuffle(b, c, 0b11_01_11_01); // b1 b3 c1 c3
+            var ca = Avx.Shuffle(c, a, 0b11_01_10_00); // c0 c2 a1 a3
+            var x0 = Avx.Shuffle(ab, ca, 0b10_00_10_00);
+            var x1 = Avx.Shuffle(bc, ab, 0b11_01_10_00);
+            var x2 = Avx.Shuffle(ca, bc, 0b11_01_11_01);
+            Sse.Store(dst, x0.GetLower());
+            Sse.Store(dst + 4, x1.GetLower());
+            Sse.Store(dst + 8, x2.GetLower());
+            Avx.ExtractVector128(x0, 1).Store(dst + 12);
+            Avx.ExtractVector128(x1, 1).Store(dst + 16);
+            Avx.ExtractVector128(x2, 1).Store(dst + 20);
+        }
+    }
+
+    /// <summary>
+    /// One V head for all tokens: L2Norm of q and k, recurrence, and gated RMSNorm, in chunks that stay in the private caches of the worker. With ConvWeight
+    /// set, the causal Conv1D of the q, k and v channels of the head runs here too, so its output does not move to another core.
+    /// </summary>
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ComputeGdnAndNormHeadBatch(ref GdnBatchTask s, int hv)
     {
         var headDim = s.HeadDim;
-        var nKHeads = s.NKHeads;
-        var nVHeads = s.NVHeads;
         var nTok = s.NTok;
-        var hk = hv % nKHeads;
-        var keyDim = nKHeads * headDim;
-        var valDim = nVHeads * headDim;
+        var keyDim = s.NKHeads * headDim;
+        var valDim = s.NVHeads * headDim;
         var convDim = keyDim * 2 + valDim;
         var m = s.SsmState + (long)hv * headDim * headDim;
-        var ssmAVal = s.SsmA[hv];
-        var dtBiasVal = s.DtBias[hv];
-        var ssmNormW = s.SsmNormW;
         var rmsEps = s.RmsEps;
         var scale = s.Scale;
+        var fused = s.ConvWeight != null;
 
-        // Chunk up to 32 tokens (32 KB qChunk+kChunk fits in L2 while 2 rows = 1 KB stay pinned in L1D!)
-        var maxChunk = Math.Max(1, Math.Min(32, 4096 / Math.Max(1, headDim)));
-        float* qChunk = stackalloc float[maxChunk * headDim];
-        float* kChunk = stackalloc float[maxChunk * headDim];
+        // First channel of the q, k and v segment of this head.
+        var segments = stackalloc long[3];
+        segments[0] = hv % s.NKHeads * headDim;
+        segments[1] = keyDim + segments[0];
+        segments[2] = 2 * keyDim + hv * headDim;
+
+        // Up to 32 tokens per chunk (32 KB qChunk+kChunk fits in L2 while 2 rows = 1 KB stay pinned in L1D!)
+        var maxChunk = Math.Min(nTok, Math.Clamp(4096 / headDim, 1, 32));
+        var chunkFloats = maxChunk * headDim;
+        var scratchFloats = 3 * chunkFloats + (fused ? chunkFloats + 21 * headDim : 0);
+        float* scratch = stackalloc float[scratchFloats + 8];
+        var qChunk = (float*)(((nint)scratch + 31) & ~31);
+        var kChunk = qChunk + chunkFloats;
+        var outChunk = kChunk + chunkFloats;
+        var vChunk = outChunk + chunkFloats;
+        var weights = vChunk + chunkFloats; // [3 segments][4 taps][headDim]
+        float** hist = stackalloc float*[9]; // [3 segments][3 rows]
         float* decayChunk = stackalloc float[maxChunk];
         float* betaChunk = stackalloc float[maxChunk];
 
-        var hasAvxFma = Avx2.IsSupported && Fma.IsSupported;
-        var vOne = Vector256.Create(1f);
-        var vNegZero = Vector256.Create(-0.0f);
+        if (fused)
+        {
+            for (var i = 0; i < 9; i++) hist[i] = weights + (12 + i) * headDim;
+            for (var i = 0; i < 3; i++)
+            {
+                Deinterleave4(s.ConvWeight + segments[i] * 4, weights + i * 4 * headDim, headDim);
+                Deinterleave3(s.ConvState + segments[i] * 3, hist[i * 3], headDim);
+            }
+        }
 
         for (var t0 = 0; t0 < nTok; t0 += maxChunk)
         {
             var tc = Math.Min(maxChunk, nTok - t0);
 
-            // 1. Pre-normalize Q and K for this chunk into contiguous arrays + compute decay/beta.
-            for (var lt = 0; lt < tc; lt++)
+            // 1. Convolved q, k and v rows: from this worker, or from an earlier step.
+            float* qRows = qChunk, kRows = kChunk, vRows = vChunk;
+            long rowStride = headDim;
+            if (fused)
             {
-                var t = t0 + lt;
-                var cBase = s.ConvOutBatch + (long)t * convDim;
-                var qSrc = cBase + hk * headDim;
-                var kSrc = cBase + keyDim + hk * headDim;
-                var qDst = qChunk + lt * headDim;
-                var kDst = kChunk + lt * headDim;
-
-                var qInv = 1f / MathF.Sqrt(GgmlQuant.VecDotF32(qSrc, qSrc, headDim) + rmsEps);
-                var kInv = 1f / MathF.Sqrt(GgmlQuant.VecDotF32(kSrc, kSrc, headDim) + rmsEps);
-                var d = 0;
-                if (hasAvxFma && headDim >= 8)
-                {
-                    var vq = Vector256.Create(qInv);
-                    var vk = Vector256.Create(kInv);
-                    for (; d <= headDim - 8; d += 8)
-                    {
-                        Avx.Store(qDst + d, Avx.Multiply(Avx.LoadVector256(qSrc + d), vq));
-                        Avx.Store(kDst + d, Avx.Multiply(Avx.LoadVector256(kSrc + d), vk));
-                    }
-                }
-                for (; d < headDim; d++) { qDst[d] = qSrc[d] * qInv; kDst[d] = kSrc[d] * kInv; }
-
-                var gVal = ssmAVal * Softplus(s.AlphaBatch[(long)t * nVHeads + hv] + dtBiasVal);
-                decayChunk[lt] = MathF.Exp(gVal);
-                betaChunk[lt] = Sigmoid(s.BetaBatch[(long)t * nVHeads + hv]);
+                var x = s.QkvBatch + (long)t0 * convDim;
+                ConvSiluRows(x + segments[0], convDim, hist, weights, qChunk, headDim, tc);
+                ConvSiluRows(x + segments[1], convDim, hist + 3, weights + 4 * headDim, kChunk, headDim, tc);
+                ConvSiluRows(x + segments[2], convDim, hist + 6, weights + 8 * headDim, vChunk, headDim, tc);
+            }
+            else
+            {
+                var x = s.ConvOutBatch + (long)t0 * convDim;
+                qRows = x + segments[0];
+                kRows = x + segments[1];
+                vRows = x + segments[2];
+                rowStride = convDim;
             }
 
-            // 2. Row-outer, token-inner L1-resident 2-row-blocked AVX2+FMA recurrence.
-            var vBase0 = s.ConvOutBatch + (long)t0 * convDim + 2 * keyDim + hv * headDim;
-            var outBase0 = s.AttnOutBatch + (long)t0 * valDim + hv * headDim;
-
-            if (hasAvxFma && headDim >= 16)
+            // 2. Normalize Q and K into contiguous arrays + compute decay/beta.
+            for (var lt = 0; lt < tc; lt++)
             {
-                ComputeGdnChunkAvx2(m, kChunk, qChunk, decayChunk, betaChunk, vBase0, outBase0, headDim, tc, convDim, valDim, scale);
+                L2NormTo(qRows + lt * rowStride, qChunk + lt * headDim, headDim, rmsEps);
+                L2NormTo(kRows + lt * rowStride, kChunk + lt * headDim, headDim, rmsEps);
+                ComputeGdnGates(ref s, hv, t0 + lt, out decayChunk[lt], out betaChunk[lt]);
+            }
+
+            // 3. Row-outer, token-inner L1-resident 2-row-blocked AVX2+FMA recurrence.
+            if (Avx2.IsSupported && Fma.IsSupported && headDim >= 16)
+            {
+                ComputeGdnChunkAvx2(m, kChunk, qChunk, decayChunk, betaChunk, vRows, outChunk, headDim, tc, rowStride, scale);
             }
             else
             {
@@ -3273,7 +3421,7 @@ public static unsafe class CpuTensorOps
                         var rawPred = 0f;
                         for (var c = 0; c < headDim; c++) rawPred += row[c] * kVec[c];
                         var decay = decayChunk[lt];
-                        var delta = (vBase0[(long)lt * convDim + j] - rawPred * decay) * betaChunk[lt];
+                        var delta = (vRows[lt * rowStride + j] - rawPred * decay) * betaChunk[lt];
                         var outJ = 0f;
                         for (var c = 0; c < headDim; c++)
                         {
@@ -3281,39 +3429,21 @@ public static unsafe class CpuTensorOps
                             row[c] = rv;
                             outJ += rv * qVec[c];
                         }
-                        outBase0[(long)lt * valDim + j] = outJ * scale;
+                        outChunk[lt * headDim + j] = outJ * scale;
                     }
                 }
             }
 
-            // 3. Fused AVX2 Gated RMSNorm: out = RMSNorm(out, ssmNormW) * SiLU(z) inside the SAME barrier!
+            // 4. Gated RMSNorm: attnOut = RMSNorm(out, ssmNormW) * SiLU(z) inside the SAME barrier!
             for (var lt = 0; lt < tc; lt++)
             {
-                var t = t0 + lt;
-                var oh = outBase0 + (long)lt * valDim;
-                var zh = s.ZBatch + (long)t * valDim + hv * headDim;
-                var ss = GgmlQuant.VecDotF32(oh, oh, headDim);
-                var inv = 1f / MathF.Sqrt(ss / headDim + rmsEps);
-
-                var i = 0;
-                if (hasAvxFma && headDim >= 8)
-                {
-                    var vInv = Vector256.Create(inv);
-                    for (; i <= headDim - 8; i += 8)
-                    {
-                        var ov = Avx.Multiply(Avx.Multiply(Avx.LoadVector256(oh + i), vInv), Avx.LoadVector256(ssmNormW + i));
-                        var zv = Avx.LoadVector256(zh + i);
-                        var siluZ = Avx.Divide(zv, Avx.Add(vOne, GgmlQuant.FastExp256(Avx.Xor(zv, vNegZero))));
-                        Avx.Store(oh + i, Avx.Multiply(ov, siluZ));
-                    }
-                }
-                for (; i < headDim; i++)
-                {
-                    var zv = zh[i];
-                    oh[i] = oh[i] * inv * ssmNormW[i] * (zv / (1f + MathF.Exp(-zv)));
-                }
+                var off = (long)(t0 + lt) * valDim + hv * headDim;
+                GatedRmsNorm(outChunk + lt * headDim, s.SsmNormW, s.ZBatch + off, s.AttnOutBatch + off, headDim, rmsEps);
             }
         }
+
+        if (fused)
+            for (var i = 0; i < 3; i++) Interleave3(hist + i * 3, s.ConvState + segments[i] * 3, headDim);
     }
 
     private static void GdnBatchWorker(int tid, int nThreads, void* state)
@@ -3329,8 +3459,38 @@ public static unsafe class CpuTensorOps
             ComputeGdnAndNormHeadBatch(ref s, hv);
     }
 
+    /// <summary>
+    /// True when <see cref="ConvGatedDeltaNetAndNormBatch"/> runs the convolution inside the head workers and does not use its convOutBatch. This needs one K head
+    /// per V head, so that each worker owns its q, k and v channels, and the shape of the vector kernel.
+    /// </summary>
+    internal static bool FusesDeltaNetConv(int nKHeads, int nVHeads, int headDim, int kernelSize) =>
+        Avx2.IsSupported && Fma.IsSupported && nKHeads == nVHeads && kernelSize == 4 && headDim % 8 == 0 && headDim is >= 16 and <= 512;
+
+    /// <summary>Causal Conv1D + SiLU of q, k and v, L2Norm, Gated DeltaNet, and gated RMSNorm for successive tokens of one sequence.</summary>
+    internal static void ConvGatedDeltaNetAndNormBatch(
+        float* qkvBatch, float* convState, float* convWeight, float* convOutBatch, int kernelSize,
+        float* zBatch, float* alphaBatch, float* betaBatch,
+        float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
+        int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads)
+    {
+        if (!FusesDeltaNetConv(nKHeads, nVHeads, headDim, kernelSize))
+        {
+            CausalConv1DBatch(qkvBatch, convState, convWeight, convOutBatch, (2 * nKHeads + nVHeads) * headDim, kernelSize, nTok, applySilu: true, threads);
+            GatedDeltaNetAndNormBatch(convOutBatch, zBatch, alphaBatch, betaBatch, ssmA, dtBias, ssmNormW, ssmState, attnOutBatch,
+                nKHeads, nVHeads, headDim, nTok, rmsEps, threads);
+            return;
+        }
+        var task = new GdnBatchTask
+        {
+            QkvBatch = qkvBatch, ConvState = convState, ConvWeight = convWeight, ZBatch = zBatch, AlphaBatch = alphaBatch, BetaBatch = betaBatch,
+            SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch,
+            NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok,
+            RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim)
+        };
+        RunGdnBatch(&task, threads);
+    }
+
     /// <summary>Single-barrier head-parallel L2Norm + L1-resident Gated DeltaNet + AVX2 Gated RMSNorm across all tokens.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void GatedDeltaNetAndNormBatch(
         float* convOutBatch, float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
@@ -3343,13 +3503,20 @@ public static unsafe class CpuTensorOps
             NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok,
             RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim)
         };
+        RunGdnBatch(&task, threads);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void RunGdnBatch(GdnBatchTask* task, int threads)
+    {
+        var nVHeads = task->NVHeads;
         if (threads <= 1 || nVHeads <= 1)
         {
-            for (var hv = 0; hv < nVHeads; hv++) ComputeGdnAndNormHeadBatch(ref task, hv);
+            for (var hv = 0; hv < nVHeads; hv++) ComputeGdnAndNormHeadBatch(ref *task, hv);
         }
         else
         {
-            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, &task, workSharing: nVHeads <= 64);
+            CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, task, workSharing: nVHeads <= 64);
         }
     }
 

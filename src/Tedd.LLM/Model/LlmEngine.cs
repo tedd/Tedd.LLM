@@ -799,11 +799,8 @@ public sealed unsafe class LlmEngine : IDisposable
                 fixed (float* convStatePtr = seqs[b].ConvStates[il])
                 fixed (float* ssmStatePtr = seqs[b].SsmStates[il])
                 {
-                    CpuTensorOps.CausalConv1DBatch(
-                        qkvPtr + (long)b * convDim, convStatePtr, convWeight,
-                        convOutPtr + (long)b * convDim, convDim, kernel, 1, applySilu: true, threads);
-                    CpuTensorOps.GatedDeltaNetAndNormBatch(
-                        convOutPtr + (long)b * convDim, zPtr + (long)b * valDim,
+                    CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
+                        qkvPtr + (long)b * convDim, convStatePtr, convWeight, convOutPtr, kernel, zPtr + (long)b * valDim,
                         alphaPtr + (long)b * nVHeads, betaPtr + (long)b * nVHeads,
                         ssmA, ssmDtBias, ssmNormW, ssmStatePtr, attnOutPtr + (long)b * valDim,
                         nKHeads, nVHeads, headDim, 1, _hp.RmsNormEps, threads);
@@ -902,12 +899,9 @@ public sealed unsafe class LlmEngine : IDisposable
                 layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
                 normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, nTok, threads, prologue);
 
-            // Parallel AVX2+FMA multi-token causal Conv1D with register-cached history state + FastExp256 SiLU
-            CpuTensorOps.CausalConv1DBatch(qkvPtr, convStatePtr, convWeight, convOutPtr, convDim, kernel, nTok, applySilu: true, threads);
-
-            // Single-barrier head-parallel L2Norm + L1-resident row-outer Gated DeltaNet + AVX2 Gated RMSNorm!
-            CpuTensorOps.GatedDeltaNetAndNormBatch(
-                convOutPtr, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW,
+            // Single-barrier head-parallel causal Conv1D + SiLU, L2Norm, L1-resident row-outer Gated DeltaNet, and AVX2 Gated RMSNorm!
+            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
+                qkvPtr, convStatePtr, convWeight, convOutPtr, kernel, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW,
                 ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads);
 
             if (firstOut < nTok)
@@ -1041,7 +1035,8 @@ public sealed unsafe class LlmEngine : IDisposable
             var convDim = keyDim * 2 + valDim;
             attnDim = Math.Max(attnDim, valDim);
             EnsureSize(ref _ssmQkv, nTok * Math.Max(convDim, 2 * maxQDim));
-            EnsureSize(ref _ssmConvOut, nTok * convDim);
+            if (!CpuTensorOps.FusesDeltaNetConv(_hp.SsmGroupCount, _hp.SsmTimeStepRank, _hp.SsmStateSize, _hp.SsmConvKernel))
+                EnsureSize(ref _ssmConvOut, nTok * convDim);
             EnsureSize(ref _ssmZ, nTok * valDim);
             EnsureSize(ref _ssmAlpha, nTok * _hp.SsmTimeStepRank);
             EnsureSize(ref _ssmBeta, nTok * _hp.SsmTimeStepRank);

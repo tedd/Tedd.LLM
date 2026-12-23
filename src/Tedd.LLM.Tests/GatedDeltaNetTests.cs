@@ -1,0 +1,203 @@
+// Purpose: verify the fused causal Conv1D + Gated DeltaNet head workers.
+// Responsibilities: compare the fused path bit by bit with the separate Conv1D and DeltaNet steps, and both with a double-precision reference.
+// Design intent: covers head layouts of both paths, token counts around the chunk and history sizes, and state carry-over between calls.
+using Tedd.LLM.Kernels;
+using Xunit;
+
+namespace Tedd.LLM.Tests;
+
+public sealed unsafe class GatedDeltaNetTests
+{
+    private const float Eps = 1e-6f;
+
+    /// <summary>Weights and recurrent state of one layer, plus the inputs and the output of one call.</summary>
+    private sealed class Layer
+    {
+        public readonly int NK, NV, D, Kernel, Channels;
+        public readonly float[] ConvWeight, SsmA, DtBias, NormW, ConvState, SsmState;
+
+        public Layer(int nK, int nV, int d, int kernel, int seed)
+        {
+            (NK, NV, D, Kernel, Channels) = (nK, nV, d, kernel, (2 * nK + nV) * d);
+            var rng = new Random(seed);
+            ConvWeight = Random(rng, Channels * kernel, 0.8);
+            SsmA = Random(rng, nV, 0.5, -0.6);
+            DtBias = Random(rng, nV, 1.0, -2.0);
+            NormW = Random(rng, d, 0.5, 1.0);
+            ConvState = Random(rng, Channels * (kernel - 1), 1.0);
+            SsmState = Random(rng, nV * d * d, 0.3);
+        }
+
+        public Layer(Layer other)
+        {
+            (NK, NV, D, Kernel, Channels) = (other.NK, other.NV, other.D, other.Kernel, other.Channels);
+            (ConvWeight, SsmA, DtBias, NormW) = (other.ConvWeight, other.SsmA, other.DtBias, other.NormW);
+            ConvState = (float[])other.ConvState.Clone();
+            SsmState = (float[])other.SsmState.Clone();
+        }
+    }
+
+    private sealed record Input(float[] Qkv, float[] Z, float[] Alpha, float[] Beta);
+
+    private static float[] Random(Random rng, int n, double amplitude, double center = 0)
+    {
+        var a = new float[n];
+        for (var i = 0; i < n; i++) a[i] = (float)(center + (rng.NextDouble() * 2 - 1) * amplitude);
+        return a;
+    }
+
+    private static Input NextInput(Random rng, Layer l, int nTok) =>
+        new(Random(rng, nTok * l.Channels, 3), Random(rng, nTok * l.NV * l.D, 3), Random(rng, nTok * l.NV, 2), Random(rng, nTok * l.NV, 2));
+
+    /// <summary>The steps one after another: Conv1D into a full matrix, then DeltaNet.</summary>
+    private static float[] RunSeparate(Layer l, Input x, int nTok)
+    {
+        var conv = new float[nTok * l.Channels];
+        var output = new float[nTok * l.NV * l.D];
+        fixed (float* qkv = x.Qkv, z = x.Z, alpha = x.Alpha, beta = x.Beta, cw = l.ConvWeight, a = l.SsmA, dt = l.DtBias, nw = l.NormW, cs = l.ConvState, ss = l.SsmState, c = conv, o = output)
+        {
+            CpuTensorOps.CausalConv1DBatch(qkv, cs, cw, c, l.Channels, l.Kernel, nTok, applySilu: true, threads: 1);
+            CpuTensorOps.GatedDeltaNetAndNormBatch(c, z, alpha, beta, a, dt, nw, ss, o, l.NK, l.NV, l.D, nTok, Eps, threads: 1);
+        }
+        return output;
+    }
+
+    private static float[] RunCombined(Layer l, Input x, int nTok, int threads)
+    {
+        // The fused path must not need the convolution matrix.
+        var conv = CpuTensorOps.FusesDeltaNetConv(l.NK, l.NV, l.D, l.Kernel) ? null : new float[nTok * l.Channels];
+        var output = new float[nTok * l.NV * l.D];
+        fixed (float* qkv = x.Qkv, z = x.Z, alpha = x.Alpha, beta = x.Beta, cw = l.ConvWeight, a = l.SsmA, dt = l.DtBias, nw = l.NormW, cs = l.ConvState, ss = l.SsmState, c = conv, o = output)
+            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(qkv, cs, cw, c, l.Kernel, z, alpha, beta, a, dt, nw, ss, o, l.NK, l.NV, l.D, nTok, Eps, threads);
+        return output;
+    }
+
+    private static void AssertSameBits(float[] expected, float[] actual, string what)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (var i = 0; i < expected.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(expected[i]) == BitConverter.SingleToInt32Bits(actual[i]), $"{what} differs at {i}: {expected[i]:R} vs {actual[i]:R}");
+    }
+
+    [Theory]
+    [InlineData(16, 16, 128, 4, 1)]
+    [InlineData(16, 16, 128, 4, 5)]
+    [InlineData(3, 3, 24, 4, 1)]
+    [InlineData(3, 3, 24, 4, 4)]
+    [InlineData(2, 2, 16, 4, 2)]
+    [InlineData(2, 4, 64, 4, 3)] // V heads share K heads: separate steps.
+    [InlineData(2, 2, 20, 4, 3)] // Not a multiple of the vector width: separate steps.
+    [InlineData(2, 2, 8, 4, 2)]
+    [InlineData(2, 2, 32, 3, 2)] // Other kernel size: separate steps.
+    public void ConvolutionInsideHeadWorkersIsBitIdenticalToSeparateSteps(int nK, int nV, int d, int kernel, int threads)
+    {
+        var rng = new Random(nK * 1000 + d);
+        var separate = new Layer(nK, nV, d, kernel, seed: 11);
+        var combined = new Layer(separate);
+
+        // The recurrent state carries over: short calls follow long calls and each other.
+        foreach (var nTok in new[] { 1, 2, 3, 33, 1, 1, 2, 4, 31, 32, 65 })
+        {
+            var x = NextInput(rng, separate, nTok);
+            var expected = RunSeparate(separate, x, nTok);
+            var actual = RunCombined(combined, x, nTok, threads);
+            AssertSameBits(expected, actual, $"output of {nTok} tokens");
+            AssertSameBits(separate.ConvState, combined.ConvState, $"conv state after {nTok} tokens");
+            AssertSameBits(separate.SsmState, combined.SsmState, $"DeltaNet state after {nTok} tokens");
+        }
+    }
+
+    [Theory]
+    [InlineData(16, 16, 128, 4, true)]
+    [InlineData(4, 4, 64, 4, true)]
+    [InlineData(2, 4, 64, 4, false)]
+    [InlineData(16, 16, 128, 3, false)]
+    [InlineData(16, 16, 100, 4, false)]
+    [InlineData(1, 1, 1024, 4, false)]
+    public void ConvolutionFusesOnlyForOneKHeadPerVHead(int nK, int nV, int d, int kernel, bool expected)
+    {
+        if (!System.Runtime.Intrinsics.X86.Avx2.IsSupported || !System.Runtime.Intrinsics.X86.Fma.IsSupported) expected = false;
+        Assert.Equal(expected, CpuTensorOps.FusesDeltaNetConv(nK, nV, d, kernel));
+    }
+
+    [Theory]
+    [InlineData(4, 4, 128)]
+    [InlineData(3, 3, 24)]
+    [InlineData(2, 4, 64)]
+    public void OutputAndStateMatchDoublePrecisionReference(int nK, int nV, int d)
+    {
+        var rng = new Random(91);
+        var layer = new Layer(nK, nV, d, 4, seed: 12);
+        var conv = Array.ConvertAll(layer.ConvState, v => (double)v);
+        var state = Array.ConvertAll(layer.SsmState, v => (double)v);
+        foreach (var nTok in new[] { 37, 1, 64, 3 })
+        {
+            var x = NextInput(rng, layer, nTok);
+            var expected = RunDouble(layer, x, nTok, conv, state);
+            var actual = RunCombined(layer, x, nTok, threads: 3);
+            for (var i = 0; i < expected.Length; i++)
+                Assert.True(Math.Abs(expected[i] - actual[i]) < 1e-4, $"output of {nTok} tokens at {i}: {expected[i]} vs {actual[i]}");
+            for (var i = 0; i < state.Length; i++)
+                Assert.True(Math.Abs(state[i] - layer.SsmState[i]) < 1e-4, $"state after {nTok} tokens at {i}: {state[i]} vs {layer.SsmState[i]}");
+        }
+    }
+
+    /// <summary>Direct evaluation of the layer in double precision. Updates <paramref name="conv"/> and <paramref name="state"/>.</summary>
+    private static double[] RunDouble(Layer l, Input x, int nTok, double[] conv, double[] state)
+    {
+        var (d, h) = (l.D, l.Kernel - 1);
+        var output = new double[nTok * l.NV * d];
+        var row = new double[l.Channels];
+        for (var t = 0; t < nTok; t++)
+        {
+            for (var c = 0; c < l.Channels; c++)
+            {
+                var cur = (double)x.Qkv[t * l.Channels + c];
+                var acc = cur * l.ConvWeight[c * l.Kernel + h];
+                for (var i = 0; i < h; i++) acc += conv[c * h + i] * l.ConvWeight[c * l.Kernel + i];
+                for (var i = 0; i < h - 1; i++) conv[c * h + i] = conv[c * h + i + 1];
+                conv[c * h + h - 1] = cur;
+                row[c] = acc / (1 + Math.Exp(-acc));
+            }
+            for (var hv = 0; hv < l.NV; hv++)
+            {
+                var q = Normalized(row.AsSpan(hv % l.NK * d, d));
+                var k = Normalized(row.AsSpan((l.NK + hv % l.NK) * d, d));
+                var v = row.AsSpan((2 * l.NK + hv) * d, d);
+                var decay = Math.Exp(l.SsmA[hv] * Math.Log(1 + Math.Exp(x.Alpha[t * l.NV + hv] + l.DtBias[hv])));
+                var beta = 1 / (1 + Math.Exp(-x.Beta[t * l.NV + hv]));
+                var o = output.AsSpan((t * l.NV + hv) * d, d);
+                var ss = 0.0;
+                for (var j = 0; j < d; j++)
+                {
+                    var s = state.AsSpan((hv * d + j) * d, d);
+                    var pred = 0.0;
+                    for (var c = 0; c < d; c++) pred += s[c] * decay * k[c];
+                    var delta = (v[j] - pred) * beta;
+                    for (var c = 0; c < d; c++)
+                    {
+                        s[c] = s[c] * decay + delta * k[c];
+                        o[j] += s[c] * q[c];
+                    }
+                    o[j] /= Math.Sqrt(d);
+                    ss += o[j] * o[j];
+                }
+                for (var j = 0; j < d; j++)
+                {
+                    double z = x.Z[(t * l.NV + hv) * d + j];
+                    o[j] = o[j] / Math.Sqrt(ss / d + Eps) * l.NormW[j] * (z / (1 + Math.Exp(-z)));
+                }
+            }
+        }
+        return output;
+
+        static double[] Normalized(ReadOnlySpan<double> src)
+        {
+            var ss = (double)Eps;
+            foreach (var e in src) ss += e * e;
+            var r = src.ToArray();
+            for (var i = 0; i < r.Length; i++) r[i] /= Math.Sqrt(ss);
+            return r;
+        }
+    }
+}
