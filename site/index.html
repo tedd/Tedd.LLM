@@ -330,7 +330,7 @@ tedd-llm -m model.gguf -cnv -sys "Be concise." --top-p 0.9 --min-p 0.05
 # JSON Schema / GBNF grammar-constrained generation
 tedd-llm -m model.gguf -p "Return status JSON" --format json --temp 0
 
-# CPU: repeated text is decoded several tokens at a time, with identical output (on by default)
+# CPU: turn off n-gram lookup (on by default: decodes repeated text several tokens at a time, identical output)
 tedd-llm -m model.gguf -f edit-this-code.txt --no-lookup
 
 # Start llama-server (/completion, /tokenize, /v1/chat/completions, /health)
