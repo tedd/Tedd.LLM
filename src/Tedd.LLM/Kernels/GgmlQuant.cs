@@ -136,6 +136,9 @@ public static unsafe class GgmlQuant
     // 64-byte aligned native FP16->FP32 LUT eliminates managed array header offset and repeated static field reloads inside tight SIMD loops.
     private static readonly float* Fp16Ptr = BuildFp16NativeTable();
 
+    /// <summary>FP32 value of each FP16 bit pattern.</summary>
+    internal static float* Fp16Table => Fp16Ptr;
+
     private static float* BuildFp16NativeTable()
     {
         var p = (float*)NativeMemory.AlignedAlloc(65536 * sizeof(float), 64);

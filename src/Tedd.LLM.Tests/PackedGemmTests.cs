@@ -110,6 +110,52 @@ public sealed unsafe class PackedGemmTests
         }
     }
 
+    /// <summary>Weights and activations at their limits give the largest int16 sums. The result must be exact, so a wrapped or saturated sum fails.</summary>
+    [Theory]
+    [InlineData(GgmlType.Q4_K)]
+    [InlineData(GgmlType.Q5_K)]
+    [InlineData(GgmlType.Q6_K)]
+    [InlineData(GgmlType.Q4_0)]
+    [InlineData(GgmlType.Q5_0)]
+    [InlineData(GgmlType.Q8_0)]
+    public void ExtremeValuesDoNotOverflow(GgmlType type)
+    {
+        if (!Avx2.IsSupported || !Fma.IsSupported) return;
+        const int k = 512, tokens = 11;
+        byte[] fills = type == GgmlType.Q8_0 ? [0x00, 0x7F, 0x81, 0xFF] : [0x00, 0xFF, 0x0F, 0xF0];
+        var rows = fills.Length * 4;
+        var rowBytes = (int)GgmlTypeInfo.RowBytes(type, k);
+        var raw = RandomRows(type, rows, k, 1);
+        var ts = GgmlTypeInfo.TypeSize(type);
+        var header = type switch { GgmlType.Q4_K or GgmlType.Q5_K => 4, GgmlType.Q6_K => 0, _ => 2 };
+        for (var r = 0; r < rows; r++)
+        for (var o = r * rowBytes; o < (r + 1) * rowBytes; o += ts)
+            raw.AsSpan(o + header, (type == GgmlType.Q6_K ? 208 : ts) - header).Fill(fills[r % fills.Length]);
+        // Activations of +1 and -1 quantize to +127 and -127 without a rounding error.
+        var x = new float[tokens * k];
+        for (var t = 0; t < tokens; t++)
+        for (var i = 0; i < k; i++)
+            x[t * k + i] = (t % 4) switch { 0 => 1f, 1 => -1f, 2 => (i & 1) == 0 ? 1f : -1f, _ => (i & 2) == 0 ? 1f : -1f };
+        var got = new float[tokens * rows];
+        var dense = new float[k];
+        fixed (byte* pw = raw)
+        fixed (float* px = x, pg = got, pd = dense)
+        {
+            Assert.True(PackedGemm.TryRun([new(type, pw, rowBytes, rows, pg)], px, k, tokens, 1));
+            for (var r = 0; r < rows; r++)
+            {
+                GgmlQuant.DequantizeRow(type, pw + (long)r * rowBytes, pd, k);
+                var magnitude = dense.Sum(v => Math.Abs((double)v));
+                for (var t = 0; t < tokens; t++)
+                {
+                    var expected = 0.0;
+                    for (var i = 0; i < k; i++) expected += (double)dense[i] * x[t * k + i];
+                    Assert.True(Math.Abs(expected - got[t * rows + r]) <= magnitude * 2e-6 + 1e-4, $"{type} row {r} token {t}: expected {expected}, got {got[t * rows + r]}");
+                }
+            }
+        }
+    }
+
     [Fact]
     public void MixedProjectionsShareOneActivationPass()
     {
