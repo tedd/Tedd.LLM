@@ -238,8 +238,8 @@ internal static unsafe class PackedGemm
 
             if (gated)
             {
-                RunGroup(ref j, projections, g * Rows, tmp0, Rows, scratch, warm, projections + 1, g * Rows);
-                RunGroup(ref j, projections + 1, g * Rows, tmp1, Rows, scratch, true, nextP, nextRow);
+                RunGroup(ref j, projections, g * Rows, tmp0, Rows, scratch, warm, projections + 1, g * Rows, null, 0);
+                RunGroup(ref j, projections + 1, g * Rows, tmp1, Rows, scratch, true, nextP, nextRow, projections->Out + g * Rows, projections->M);
                 warm = nextP != null;
                 ApplyActivation(tmp0, tmp1, projections->Out + g * Rows, projections->M, j.Tokens, Math.Min(Rows, projections->M - g * Rows), j.Act == GemmActivation.GeGlu);
                 continue;
@@ -247,7 +247,7 @@ internal static unsafe class PackedGemm
 
             Locate(projections, g, false, out var p, out var r0);
             var rows = Math.Min(Rows, p->M - r0);
-            RunGroup(ref j, p, r0, tmp0, Rows, scratch, warm, nextP, nextRow);
+            RunGroup(ref j, p, r0, tmp0, Rows, scratch, warm, nextP, nextRow, p->Out + r0, p->M);
             warm = nextP != null;
             CopyGroup(tmp0, p->Out + r0, p->M, p->Bias == null ? null : p->Bias + r0, rows, j.Tokens);
         }
@@ -300,7 +300,7 @@ internal static unsafe class PackedGemm
     }
 
     /// <summary>acc[t, 0..15] = X[t] * W[r0..r0+15] for all tokens. Rows past the end of the matrix are computed as zero.</summary>
-    private static void RunGroup(ref Job j, GemmProjection* p, int r0, float* acc, long accStride, byte* panel, bool warm, GemmProjection* nextP, int nextRow)
+    private static void RunGroup(ref Job j, GemmProjection* p, int r0, float* acc, long accStride, byte* panel, bool warm, GemmProjection* nextP, int nextRow, float* output, long outputStride)
     {
         // The 16 rows of a panel are 16 short streams, which the hardware prefetcher does not follow. Without software prefetch, packing waits for
         // DRAM for most of its time. Between kernel calls, fetch the weights of the next block into L2, a few lines at a time.
@@ -329,6 +329,15 @@ internal static unsafe class PackedGemm
             for (; t <= j.Tokens - 4; t += 4)
             {
                 next.Advance(linesPerCall);
+                if (output != null && c + BlockCols >= j.K)
+                {
+                    // The caller writes these lines after the last block. Each token has its own line, so the stores would miss one after the other.
+                    for (var i = 0; i < 4; i++)
+                    {
+                        Sse.Prefetch0(output + (t + i) * outputStride);
+                        Sse.Prefetch0(output + (t + i) * outputStride + Rows - 1);
+                    }
+                }
                 Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * accStride, accStride);
             }
             next.Advance(int.MaxValue);
