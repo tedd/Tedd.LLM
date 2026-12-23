@@ -33,7 +33,7 @@ public sealed unsafe class KvCacheTypeTests
     }
 
     [Fact]
-    public void FastRowDecodeIsBitExactForEveryFiniteHalf()
+    public void FastRowDecodeIsBitExactForEveryFiniteHalfAndKeepsNaN()
     {
         if (!System.Runtime.Intrinsics.X86.Avx2.IsSupported) return;
         var source = new ushort[65536];
@@ -45,7 +45,11 @@ public sealed unsafe class KvCacheTypeTests
         for (var i = 0; i < source.Length; i++)
         {
             var expected = BitConverter.UInt16BitsToHalf((ushort)i);
-            if (!Half.IsFinite(expected)) continue;
+            if (!Half.IsFinite(expected))
+            {
+                Assert.True(float.IsNaN(decoded[i])); // Inf does not occur in a cache
+                continue;
+            }
             Assert.Equal(BitConverter.SingleToUInt32Bits((float)expected), BitConverter.SingleToUInt32Bits(decoded[i]));
         }
     }
@@ -66,8 +70,9 @@ public sealed unsafe class KvCacheTypeTests
         row[5] = 1f + 3f / 2048f;     // tie, rounds up to even
         row[6] = 3e-8f;               // rounds to the smallest subnormal
         row[kvDim - 1] = -1e9f;       // scalar tail for kvDim = 37
+        row[7] = row[kvDim - 2] = float.NaN;
         var expected = new Half[kvDim];
-        for (var i = 0; i < kvDim; i++) expected[i] = (Half)Math.Clamp(row[i], -65504f, 65504f);
+        for (var i = 0; i < kvDim; i++) expected[i] = (Half)Math.Clamp(row[i], -65504f, 65504f); // Clamp keeps NaN
 
         var cache = new ushort[3 * kvDim];
         fixed (float* r = row)
@@ -77,7 +82,8 @@ public sealed unsafe class KvCacheTypeTests
         for (var i = 0; i < kvDim; i++)
         {
             Assert.Equal(0, cache[i]);
-            Assert.Equal(BitConverter.HalfToUInt16Bits(expected[i]), cache[kvDim + i]);
+            if (Half.IsNaN(expected[i])) Assert.True(Half.IsNaN(BitConverter.UInt16BitsToHalf(cache[kvDim + i])));
+            else Assert.Equal(BitConverter.HalfToUInt16Bits(expected[i]), cache[kvDim + i]);
             Assert.Equal(0, cache[2 * kvDim + i]);
         }
     }
@@ -156,6 +162,51 @@ public sealed unsafe class KvCacheTypeTests
             CpuTensorOps.GqaAttentionSingle(qp + qDim, (byte*)kh, (byte*)vh, KvCacheType.F16, ap, nHeads, nKvHeads, headDim, len - 1, len, 0, 0.2f, 2);
             for (var i = 0; i < qDim; i++)
                 Assert.True(MathF.Abs(expected[qDim + i] - actual[i]) < 2e-5f, $"single at {i}: {expected[qDim + i]} vs {actual[i]}");
+        }
+    }
+
+    [Theory]
+    [InlineData(32)] // shared-KV path
+    [InlineData(48)] // streaming path
+    public void F16AttentionPropagatesNaN(int headDim)
+    {
+        const int len = 10;
+        var q = RandomFloats(new Random(3), headDim);
+        var k = new ushort[len * headDim];
+        var v = new ushort[len * headDim];
+        var o = new float[headDim];
+        fixed (float* qp = q, op = o)
+        fixed (ushort* kp = k, vp = v)
+        {
+            v[4 * headDim + 3] = 0x7E00;
+            CpuTensorOps.GqaAttentionSingle(qp, (byte*)kp, (byte*)vp, KvCacheType.F16, op, 1, 1, headDim, len - 1, len, 0, 1f, 1);
+            Assert.True(float.IsNaN(o[3]));
+            Assert.Equal(0f, o[2]);
+        }
+    }
+
+    [Fact]
+    public void RestoredF16CacheSaturatesInfinityFromAnF32Snapshot()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-f16-inf-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, "llama");
+            using var weights = LlmWeights.Load(path);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 1, BatchThreads = 1 });
+            using var sequence = engine.CreateSequence();
+            engine.ForwardTokens(sequence, [1, 4, 5], new float[weights.Params.VocabSize], computeLogits: true);
+            sequence.KvLayers[0].K[1] = 1e6f;
+            sequence.KvLayers[0].V[2] = -70000f;
+            sequence.KvLayers[0].V[3] = float.NaN;
+            using var restored = LlmSequenceState.DeserializeCheckpoint(weights.Params, 64, sequence.SerializeCheckpoint(3), KvCacheType.F16);
+            Assert.Equal(0x7BFF, restored.KvLayers[0].K16[1]);
+            Assert.Equal(0xFBFF, restored.KvLayers[0].V16[2]);
+            Assert.True(Half.IsNaN(BitConverter.UInt16BitsToHalf(restored.KvLayers[0].V16[3])));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
         }
     }
 

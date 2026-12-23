@@ -2279,24 +2279,16 @@ public static unsafe partial class CpuTensorOps
 
     /// <summary>
     /// Store one K or V row at position <paramref name="pos"/>. An F16 cache rounds to nearest even, as llama.cpp does.
-    /// Values beyond the FP16 range saturate at 65504, so the cache never holds Inf. <paramref name="row"/> can be modified.
+    /// Values beyond the FP16 range saturate at 65504, so the cache never holds Inf. NaN stays NaN, as in an F32 cache.
     /// </summary>
     internal static void StoreKvRow(float* row, byte* cache, KvCacheType type, int pos, int kvDim)
     {
         var offset = (long)pos * kvDim;
         if (type == KvCacheType.F16)
         {
-            const float Max = 65504f;
-            var i = 0;
-            if (Avx.IsSupported)
-            {
-                var hi = Vector256.Create(Max);
-                var lo = Vector256.Create(-Max);
-                for (; i <= kvDim - 8; i += 8)
-                    Avx.Store(row + i, Avx.Min(Avx.Max(Avx.LoadVector256(row + i), lo), hi));
-            }
-            for (; i < kvDim; i++) row[i] = row[i] > Max ? Max : row[i] >= -Max ? row[i] : -Max;
-            GgmlQuant.Fp32ToFp16Bulk(row, (ushort*)cache + offset, kvDim);
+            var dst = (ushort*)cache + offset;
+            GgmlQuant.Fp32ToFp16Bulk(row, dst, kvDim);
+            GgmlQuant.SaturateFp16(dst, kvDim);
             return;
         }
         var bytes = kvDim * 4L;

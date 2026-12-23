@@ -75,11 +75,11 @@ public sealed class KvCacheSettings
         _quiet = quiet;
     }
 
-    /// <summary>Resolve with the environment of this process and print the warning, if any, to stderr. Call once per command.</summary>
+    /// <summary>Resolve with the environment of this process and, unless <paramref name="quiet"/> is set, print the warning to stderr. Call once per command.</summary>
     public static KvCacheSettings ResolveFromEnvironment(KvCacheArguments args, bool quiet = false)
     {
         var settings = Resolve(args, Environment.GetEnvironmentVariable(EnvironmentVariable), quiet);
-        if (settings.Warning != null)
+        if (!quiet && settings.Warning != null)
             Console.Error.WriteLine(settings.Warning);
         return settings;
     }
@@ -99,7 +99,7 @@ public sealed class KvCacheSettings
             else
             {
                 type = KvCacheType.F16;
-                warning = $"Warning: {EnvironmentVariable}='{envName}' is not supported (supported: f32, f16). Using f16.";
+                warning = $"Warning: {EnvironmentVariable}='{envName}' is not supported (supported: f32, f16). Using f16 for CPU inference.";
             }
         }
         return new KvCacheSettings(args.Compatibility, type, warning, quiet);

@@ -274,6 +274,12 @@ public sealed class LlmSequenceState : IDisposable
                 var bytes = (long)floats * sizeof(ushort);
                 Buffer.MemoryCopy(s.Serialize ? s.KPtrs[i] : pK, s.Serialize ? pK : s.KPtrs[i], bytes, bytes);
                 Buffer.MemoryCopy(s.Serialize ? s.VPtrs[i] : pV, s.Serialize ? pV : s.VPtrs[i], bytes, bytes);
+                if (!s.Serialize)
+                {
+                    // A snapshot of an FP32 cache can contain Inf for values beyond the FP16 range.
+                    Kernels.GgmlQuant.SaturateFp16((ushort*)s.KPtrs[i], floats);
+                    Kernels.GgmlQuant.SaturateFp16((ushort*)s.VPtrs[i], floats);
+                }
             }
             else if (s.Serialize)
             {

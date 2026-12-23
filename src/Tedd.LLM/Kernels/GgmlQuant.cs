@@ -215,20 +215,43 @@ public static unsafe class GgmlQuant
     /// <summary>
     /// Fast FP16 -> FP32 decode of one KV row; <paramref name="n"/> must be a multiple of 16 and AVX2 must be available.
     /// .NET has no F16C intrinsic: the half bits move to the FP32 position (exponent too small by 112), and a multiply by 2^112 corrects the exponent.
-    /// Exact for zero, subnormal and normal values. The caller must not pass Inf or NaN (a KV cache saturates on store).
+    /// Exact for zero, subnormal and normal values; NaN gives NaN. The row must not contain Inf (see <see cref="SaturateFp16"/>), which would also give NaN.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void DecodeFp16Row(ushort* src, float* dst, int n)
     {
         var mask = Vector256.Create(0x8FFFE000u).AsInt32();
         var rebias = Vector256.Create(0x77800000u).AsSingle(); // 2^112
+        var maxExponent = Vector256.Create(0x7C00);
         for (var i = 0; i < n; i += 16)
         {
             var a = Avx2.ConvertToVector256Int32((short*)(src + i));
             var b = Avx2.ConvertToVector256Int32((short*)(src + i + 8));
-            Avx.Store(dst + i, Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(a, 13), mask).AsSingle(), rebias));
-            Avx.Store(dst + i + 8, Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(b, 13), mask).AsSingle(), rebias));
+            var va = Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(a, 13), mask).AsSingle(), rebias);
+            var vb = Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(b, 13), mask).AsSingle(), rebias);
+            // All bits set is a NaN.
+            Avx.Store(dst + i, Avx.Or(va, Avx2.CompareEqual(Avx2.And(a, maxExponent), maxExponent).AsSingle()));
+            Avx.Store(dst + i + 8, Avx.Or(vb, Avx2.CompareEqual(Avx2.And(b, maxExponent), maxExponent).AsSingle()));
         }
+    }
+
+    /// <summary>Replace +Inf and -Inf in FP16 data with the largest finite value of the same sign. All other values, including NaN, stay unchanged.</summary>
+    internal static void SaturateFp16(ushort* data, long n)
+    {
+        long i = 0;
+        if (Avx2.IsSupported)
+        {
+            var magnitude = Vector256.Create((ushort)0x7FFF);
+            var infinity = Vector256.Create((ushort)0x7C00);
+            for (; i <= n - 16; i += 16)
+            {
+                var v = Avx.LoadVector256(data + i);
+                var isInf = Avx2.CompareEqual(Avx2.And(v, magnitude), infinity); // 0xFFFF = -1
+                Avx.Store(data + i, Avx2.Add(v, isInf));
+            }
+        }
+        for (; i < n; i++)
+            if ((data[i] & 0x7FFF) == 0x7C00) data[i]--;
     }
 
     /// <summary>Bit-exact AVX2 bulk FP16 -> FP32 conversion (fast-paths normal/zero floats at 8 lanes/iter with zero LUT traffic, falls back to LUT on subnormal/Inf/NaN).</summary>
