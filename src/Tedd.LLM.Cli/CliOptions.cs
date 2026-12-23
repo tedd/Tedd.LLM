@@ -70,6 +70,14 @@ public sealed class LlamaCliOptions
                 return args[++i];
             }
 
+            // llama.cpp options of the form [on|off|auto]. Older versions had no value.
+            void SkipSwitchValue()
+            {
+                if (inlineVal == null && i + 1 < args.Length &&
+                    args[i + 1] is "on" or "enabled" or "true" or "1" or "off" or "disabled" or "false" or "0" or "auto" or "-1")
+                    i++;
+            }
+
             switch (arg)
             {
                 case "-h": case "--help": opt.ShowHelp = true; break;
@@ -102,7 +110,8 @@ public sealed class LlamaCliOptions
                     if (v is "none" or "cpu") opt.GpuLayers = 0;
                     break;
                 }
-                case "--no-mmap": case "--mlock": case "--flash-attn": case "-fa": break;
+                case "--no-mmap": case "--mlock": break;
+                case "--flash-attn": case "-fa": SkipSwitchValue(); break; // no effect: there is one attention kernel
 
                 // Prompt / chat / interactive
                 case "-p": case "--prompt": opt.Prompt = Next(); break;
@@ -122,7 +131,8 @@ public sealed class LlamaCliOptions
                 case "--no-display-prompt": opt.NoDisplayPrompt = true; break;
                 case "-e": case "--escape": opt.Escape = true; break;
                 case "--no-escape": opt.Escape = false; break;
-                case "--simple-io": case "--color": case "-co": case "--no-color": case "--multiline-input": break;
+                case "--color": case "-co": SkipSwitchValue(); break;
+                case "--simple-io": case "--no-color": case "--multiline-input": break;
                 case "--verbose": opt.Verbose = true; break;
                 case "--log-disable": case "--quiet": case "-q": opt.Quiet = true; break;
                 case "--no-perf": opt.NoPerf = true; break;

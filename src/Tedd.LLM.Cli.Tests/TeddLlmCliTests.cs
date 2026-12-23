@@ -189,6 +189,19 @@ public sealed class TeddLlmCliTests
         }
     }
 
+    [Theory]
+    [InlineData("-fa", "off")]
+    [InlineData("--flash-attn", "auto")]
+    [InlineData("-co", "on")]
+    [InlineData("--color", "off")]
+    public void ValueOfALlamaCppSwitchIsNotThePrompt(string option, string value)
+    {
+        Assert.True(string.IsNullOrEmpty(LlamaCliOptions.Parse([option, value]).Prompt));
+        Assert.Equal("Hello", LlamaCliOptions.Parse([option, value, "Hello"]).Prompt);
+        Assert.Equal("Hello", LlamaCliOptions.Parse([$"{option}={value}", "Hello"]).Prompt);
+        Assert.Equal("Hello", LlamaCliOptions.Parse([option, "Hello"]).Prompt); // older llama.cpp versions: no value
+    }
+
     [Fact]
     public void CliOptionsParseLlamaFlagsAndOllamaHosts()
     {
