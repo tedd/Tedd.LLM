@@ -1,6 +1,6 @@
 // Purpose: prove that a request cannot lose its model, get the model of another request, or stop the process, also when other requests or the shutdown release the model at the same time.
 // Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, the default model of the server, token ids from clients, and the memory of
-// idle KV caches without a reusable content.
+// idle KV caches.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net;
@@ -509,5 +509,49 @@ public sealed class ModelLifetimeTests
         Assert.True(SpinWait.SpinUntil(() => !model.IsBusy, Limit));
         Assert.InRange(model.Slots.All.Sum(s => s.Sequence?.TokenCount ?? 0), 1, model.ContextLength);
         Assert.InRange((await GenerateAsync(model, conversation + "b")).CachedPrefixCount, 700, 710);
+    }, parallel: 4, context: 1200);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task AShortPromptDoesNotKeepTheMemoryOfALongOne(bool reusable) => LookupDecodingTests.WithModelsAsync(1, async models =>
+    {
+        var model = models[0];
+        (Task<GenerationResult> Result, Task Started) Start(string prompt, TaskCompletionSource end, bool cache)
+        {
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return (Task.Run(() => GenerateAsync(model, prompt, cache: cache, onChunk: _ => { started.TrySetResult(); return end.Task; })), started.Task);
+        }
+
+        // Four generations with long prompts run at the same time. Then a short prompt takes each of the first three caches. The fourth one belongs to a conversation, which is then the oldest.
+        var ends = Enumerable.Range(0, 5).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var longs = Enumerable.Range(0, 4).Select(i => Start(new string((char)('a' + i), 1000), ends[i], cache: true)).ToArray();
+        await Task.WhenAll(longs.Select(g => g.Started)).WaitAsync(Limit);
+        string[] prompts = ["xyze", "xyzf", "xyzg"];
+        var shorts = new List<Task>();
+        for (var i = 0; i < 4; i++)
+        {
+            ends[i].SetResult();
+            await longs[i].Result.WaitAsync(Limit);
+            if (i == 3) break;
+            var (result, started) = Start(prompts[i], ends[4], reusable);
+            await started.WaitAsync(Limit);
+            shorts.Add(result);
+        }
+        ends[4].SetResult();
+        await Task.WhenAll(shorts).WaitAsync(Limit);
+        Assert.True(SpinWait.SpinUntil(() => !model.IsBusy, Limit));
+
+        Assert.InRange(model.Slots.All.Sum(s => s.Sequence?.KvLayers.Max(l => l?.CapacityTokens ?? 0) ?? 0), 1, 2 * model.ContextLength);
+        Assert.Equal(reusable ? 4 : 1, model.Slots.All.Count(s => s.Cached.Count > 0));
+        Assert.InRange((await GenerateAsync(model, new string('d', 1000) + "x")).CachedPrefixCount, 1000, 1010);
+        if (!reusable) return;
+        var cached = new List<GenerationResult>();
+        foreach (var prompt in prompts) cached.Add(await GenerateAsync(model, prompt + "abc"));
+        for (var i = 0; i < prompts.Length; i++)
+        {
+            Assert.InRange(cached[i].CachedPrefixCount, prompts[i].Length, prompts[i].Length + 1);
+            Assert.Equal((await GenerateAsync(model, prompts[i] + "abc", cache: false)).GeneratedTokens, cached[i].GeneratedTokens);
+        }
     }, parallel: 4, context: 1200);
 }

@@ -194,20 +194,38 @@ internal sealed class SequenceSlots : IDisposable
     private static bool IsBetterVictim(SequenceSlot a, SequenceSlot b) => (a.Cached.Count == 0) != (b.Cached.Count == 0) ? a.Cached.Count == 0 : a.LastUse < b.LastUse;
 
     /// <summary>
-    /// True if the idle caches need more memory than one complete context, or too much memory for saved states. A sequence needs the memory also if its content cannot be
-    /// reused, thus <see cref="SequenceSlot.Cached"/> does not give the size.
+    /// True if the idle caches contain more tokens than one complete context, if they have memory for more than two, or if they need too much memory for saved states. Tokens that cannot be reused
+    /// count too, thus <see cref="SequenceSlot.Cached"/> does not give the size. A cache starts with memory for 256 tokens and grows to at most twice its content, but it keeps its memory when a
+    /// short prompt replaces a long one.
     /// </summary>
-    public bool NeedsTrim => _slots.Sum(s => s.InUse ? 0 : s.Sequence?.TokenCount ?? 0) > _maxIdleTokens ||
+    public bool NeedsTrim => SumOfIdle(s => s.TokenCount) > _maxIdleTokens || SumOfIdle(Capacity) > 2 * _maxIdleTokens ||
         (_recurrent && _slots.Where(s => !s.InUse).SelectMany(s => s.States).Distinct().Sum(s => s.SizeInBytes) > 2 * MaxStateBytes);
 
-    /// <summary>Remove idle caches: first those that cannot be reused, then the oldest ones. The caller owns the engine.</summary>
+    private int SumOfIdle(Func<LlmSequenceState, int> size) => _slots.Sum(s => !s.InUse && s.Sequence is { } sequence ? size(sequence) : 0);
+
+    /// <summary>Tokens for which a sequence has memory. The GPU backend has the memory of its sequences, thus this is 0 for them.</summary>
+    private static int Capacity(LlmSequenceState sequence) => sequence.KvLayers.Max(l => l?.CapacityTokens ?? 0);
+
+    /// <summary>True if a copy of the content needs less than half of the memory. A copy has a capacity of at least 64 tokens.</summary>
+    private static bool IsTooLarge(LlmSequenceState sequence) => Capacity(sequence) > 2 * Math.Max(sequence.TokenCount, 64);
+
+    /// <summary>
+    /// Reduce the memory of the idle caches: first remove those that cannot be reused, then copy a short content out of a cache that is too large for it, then remove the oldest ones. Without the
+    /// copies, nearly empty caches would displace a long conversation. The caller owns the engine.
+    /// </summary>
     public void Trim()
     {
         while (NeedsTrim)
         {
-            var victim = _slots.Where(s => !s.InUse && s.Sequence != null).OrderBy(s => s.Cached.Count > 0).ThenBy(s => s.LastUse).FirstOrDefault();
+            var victim = _slots.Where(s => !s.InUse && s.Sequence != null).OrderBy(s => s.Cached.Count > 0).ThenBy(s => !IsTooLarge(s.Sequence)).ThenBy(s => s.LastUse).FirstOrDefault();
             if (victim == null) return;
-            Clear(victim);
+            if (victim.Cached.Count > 0 && IsTooLarge(victim.Sequence))
+            {
+                var large = victim.Sequence;
+                victim.Sequence = _engine.ForkSequence(large);
+                large.Dispose();
+            }
+            else Clear(victim);
         }
     }
 

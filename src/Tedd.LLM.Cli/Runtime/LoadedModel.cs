@@ -179,7 +179,7 @@ public sealed class LoadedModel : IDisposable
     /// <summary>True while at least one request uses the model, or while old KV caches are removed.</summary>
     public bool IsBusy { get { lock (_useGate) return _users > 0; } }
 
-    /// <summary>Remove old idle KV caches in the background when they need more memory than one complete context.</summary>
+    /// <summary>Reduce the idle KV caches in the background when they need too much memory.</summary>
     internal async void TrimIdleCaches()
     {
         if (!Slots.NeedsTrim) return;
