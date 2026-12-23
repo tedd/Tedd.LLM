@@ -193,18 +193,21 @@ internal sealed class SequenceSlots : IDisposable
 
     private static bool IsBetterVictim(SequenceSlot a, SequenceSlot b) => (a.Cached.Count == 0) != (b.Cached.Count == 0) ? a.Cached.Count == 0 : a.LastUse < b.LastUse;
 
-    /// <summary>True if the idle caches need more memory than one complete context, or too much memory for saved states.</summary>
-    public bool NeedsTrim => _slots.Sum(s => s.InUse ? 0 : s.Cached.Count) > _maxIdleTokens ||
+    /// <summary>
+    /// True if the idle caches need more memory than one complete context, or too much memory for saved states. A sequence needs the memory also if its content cannot be
+    /// reused, thus <see cref="SequenceSlot.Cached"/> does not give the size.
+    /// </summary>
+    public bool NeedsTrim => _slots.Sum(s => s.InUse ? 0 : s.Sequence?.TokenCount ?? 0) > _maxIdleTokens ||
         (_recurrent && _slots.Where(s => !s.InUse).SelectMany(s => s.States).Distinct().Sum(s => s.SizeInBytes) > 2 * MaxStateBytes);
 
-    /// <summary>Remove the oldest idle caches. The caller owns the engine.</summary>
+    /// <summary>Remove idle caches: first those that cannot be reused, then the oldest ones. The caller owns the engine.</summary>
     public void Trim()
     {
         while (NeedsTrim)
         {
-            var oldest = _slots.Where(s => !s.InUse && s.Cached.Count > 0).MinBy(s => s.LastUse);
-            if (oldest == null) return;
-            Clear(oldest);
+            var victim = _slots.Where(s => !s.InUse && s.Sequence != null).OrderBy(s => s.Cached.Count > 0).ThenBy(s => s.LastUse).FirstOrDefault();
+            if (victim == null) return;
+            Clear(victim);
         }
     }
 

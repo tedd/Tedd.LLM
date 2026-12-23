@@ -63,7 +63,7 @@ public sealed class ParallelGenerationTests
         }
         Assert.True(model.Scheduler.SharedBatches > 0);
         Assert.Equal(0, model.Scheduler.DecoderCount);
-        Assert.False(model.IsBusy);
+        Assert.True(SpinWait.SpinUntil(() => !model.IsBusy, Limit)); // The idle caches are removed in the background.
         Assert.All(model.Slots.All, s => Assert.False(s.InUse));
     }, parallel: 7);
 

@@ -189,13 +189,25 @@ public sealed class LoadedModel : IDisposable
             _trimming = true;
             _users++;
         }
-        try { await Scheduler.RunAsync(Slots.Trim); }
-        catch (Exception e) { Console.Error.WriteLine("Cannot remove idle KV caches: " + e.Message); }
-        finally
+        try
+        {
+            while (true)
+            {
+                await Scheduler.RunAsync(Slots.Trim);
+                lock (_useGate)
+                {
+                    // A generation that ended after the trim has seen _trimming and started no other one.
+                    _trimming = Slots.NeedsTrim;
+                    if (!_trimming) return;
+                }
+            }
+        }
+        catch (Exception e)
         {
             lock (_useGate) _trimming = false;
-            EndUse();
+            Console.Error.WriteLine("Cannot remove idle KV caches: " + e.Message);
         }
+        finally { EndUse(); }
     }
 
     /// <summary>Wait until nothing uses the model, then release it. The caller must have ended its own use.</summary>

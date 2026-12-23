@@ -1,5 +1,6 @@
 // Purpose: prove that a request cannot lose its model, get the model of another request, or stop the process, also when other requests or the shutdown release the model at the same time.
-// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, and token ids from clients.
+// Responsibilities: uses during unload, eviction, expiry and shutdown, simultaneous loads, files with equal names, token ids from clients, and the memory of idle KV caches without a reusable
+// content.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net.Http;
@@ -433,4 +434,36 @@ public sealed class ModelLifetimeTests
         }
         Assert.Equal((200, "{\"content\":\"ab\"}"), await post("/detokenize", "\"tokens\":[4,5]"));
     });
+
+    // ---- Idle KV caches ----
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task IdleCachesNeedNotMoreThanOneContext(bool reusable) => LookupDecodingTests.WithModelsAsync(1, async models =>
+    {
+        // Four generations with 1000 tokens each run at the same time, thus each one needs its own cache.
+        var model = models[0];
+        var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived = 0;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(i => Task.Run(() => GenerateAsync(model, new string((char)('a' + i), 1000), cache: reusable, onChunk: _ =>
+        {
+            if (Interlocked.Increment(ref arrived) == 4) all.SetResult();
+            return all.Task;
+        })))).WaitAsync(Limit);
+        Assert.True(SpinWait.SpinUntil(() => !model.IsBusy, Limit));
+        Assert.InRange(model.Slots.All.Sum(s => s.Sequence?.TokenCount ?? 0), 1, model.ContextLength);
+    }, parallel: 4, context: 1200);
+
+    [Fact]
+    public Task ARequestWithoutCacheDoesNotRemoveTheCacheOfAConversation() => LookupDecodingTests.WithModelsAsync(1, async models =>
+    {
+        var model = models[0];
+        var conversation = new string('a', 700);
+        await GenerateAsync(model, conversation);
+        await GenerateAsync(model, new string('b', 700), cache: false);
+        Assert.True(SpinWait.SpinUntil(() => !model.IsBusy, Limit));
+        Assert.InRange(model.Slots.All.Sum(s => s.Sequence?.TokenCount ?? 0), 1, model.ContextLength);
+        Assert.InRange((await GenerateAsync(model, conversation + "b")).CachedPrefixCount, 700, 710);
+    }, parallel: 4, context: 1200);
 }
