@@ -2567,7 +2567,14 @@ public static unsafe partial class CpuTensorOps
         if (s.KvType == KvCacheType.F16)
             AccumulateValuesF16((ushort*)s.VCache + first, stride, attendLen, scores, out0, headDim, heads);
         else
-            AccumulateValues((float*)s.VCache + first, stride, ValueBlock * stride, attendLen, scores, attendLen, out0, headDim, heads);
+        {
+            // All heads consume a block of rows while it is in L1.
+            var values = (float*)s.VCache + first;
+            for (var i0 = 0; i0 < attendLen; i0 += ValueBlock)
+                for (var j = 0; j < heads; j += 3)
+                    AccumulateValues(values + i0 * stride, stride, j == 0 ? ValueBlock * stride : 0, Math.Min(ValueBlock, attendLen - i0),
+                        scores + (long)j * attendLen + i0, attendLen, out0 + (long)j * headDim, headDim, Math.Min(3, heads - j));
+        }
     }
 
     // Positions per V block. 8 rows of one KV head stay in L1 while all their columns are read.
@@ -2929,66 +2936,6 @@ public static unsafe partial class CpuTensorOps
             task.ItemsPerTok = task.UnitsPerKv * nKvHeads;
         }
         CpuWorkerPool.Shared.Run(Math.Min(Math.Max(1, threads), nTok * task.ItemsPerTok), &GqaPrefillWorker, &task);
-    }
-
-    private struct GqaMultiSeqTask
-    {
-        public float* QBatch, AttnOutBatch;
-        public byte** KCaches, VCaches;
-        public KvCacheType* KvTypes;
-        public int* Positions;
-        public int BCount, NHeads, HeadsPerKv, HeadDim, KvStride, SwaWindow;
-        public float Scale;
-    }
-
-    private static void GqaMultiSeqWorker(int tid, int nThreads, void* state)
-    {
-        ref var s = ref *(GqaMultiSeqTask*)state;
-        var total = s.BCount * s.NHeads;
-        var qDim = s.NHeads * s.HeadDim;
-        for (var idx = tid; idx < total; idx += nThreads)
-        {
-            var b = idx / s.NHeads;
-            var h = idx - b * s.NHeads;
-            var pos = s.Positions[b];
-            var sp = s.SwaWindow > 0 ? Math.Max(0, pos - s.SwaWindow + 1) : 0;
-            var sub = new GqaTask
-            {
-                Q = s.QBatch + (long)b * qDim,
-                KCache = s.KCaches[b],
-                VCache = s.VCaches[b],
-                KvType = s.KvTypes[b],
-                AttnOut = s.AttnOutBatch + (long)b * qDim,
-                NHeads = s.NHeads,
-                HeadsPerKv = s.HeadsPerKv,
-                HeadDim = s.HeadDim,
-                KvStride = s.KvStride,
-                StartPos = sp,
-                EndPos = pos + 1,
-                Scale = s.Scale
-            };
-            ComputeGqaHead(ref sub, h);
-        }
-    }
-
-    /// <summary>Single-barrier parallel GQA causal attention across B independent sequences in lockstep batch decode.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static void GqaAttentionMultiSeq(
-        float* qBatch, byte** kCaches, byte** vCaches, KvCacheType* kvTypes, int* positions, float* attnOutBatch,
-        int bCount, int nHeads, int nKvHeads, int headDim, int swaWindow, float scale, int threads)
-    {
-        var task = new GqaMultiSeqTask
-        {
-            QBatch = qBatch, AttnOutBatch = attnOutBatch,
-            KCaches = kCaches, VCaches = vCaches, KvTypes = kvTypes, Positions = positions,
-            BCount = bCount, NHeads = nHeads, HeadsPerKv = nHeads / nKvHeads,
-            HeadDim = headDim, KvStride = nKvHeads * headDim, SwaWindow = swaWindow, Scale = scale
-        };
-        var total = bCount * nHeads;
-        if (threads <= 1 || total <= 2)
-            GqaMultiSeqWorker(0, 1, &task);
-        else
-            CpuWorkerPool.Shared.Run(Math.Min(threads, total), &GqaMultiSeqWorker, &task);
     }
 
     private struct SoftcapTask

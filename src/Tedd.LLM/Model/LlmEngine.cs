@@ -438,7 +438,6 @@ public sealed unsafe class LlmEngine : IDisposable
         fixed (float* qPtr = _q)
         fixed (float* kPtr = _k)
         fixed (float* vPtr = _v)
-        fixed (float* gatePtr = _gate)
         fixed (float* attnOutPtr = _attnOut)
         fixed (float* projPtr = _proj)
         fixed (float* ffnGatePtr = _ffnGate)
@@ -478,7 +477,7 @@ public sealed unsafe class LlmEngine : IDisposable
                 }
                 else
                 {
-                    RunAttentionBatchCpu(seqs, positions, layer, normPtr, qPtr, kPtr, vPtr, gatePtr, attnOutPtr, projPtr, bCount, threads, attnPrologue);
+                    RunAttentionBatchCpu(seqs, positions, layer, normPtr, qPtr, kPtr, vPtr, attnOutPtr, projPtr, bCount, threads, attnPrologue);
                 }
 
                 if (isGemma4 && layer.AttnPostNorm != null)
@@ -695,7 +694,6 @@ public sealed unsafe class LlmEngine : IDisposable
         float* qPtr,
         float* kPtr,
         float* vPtr,
-        float* gatePtr,
         float* attnOutPtr,
         float* projPtr,
         int bCount,
@@ -722,128 +720,65 @@ public sealed unsafe class LlmEngine : IDisposable
             if (positions[b] > maxPos) maxPos = positions[b];
         EnsureRopeTables(isSwa, maxPos + 1, out var cosArr, out var sinArr);
 
-        var qNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null;
         var qBias = layer.AttnQBias != null ? (float*)layer.AttnQBias.DataPointer : null;
         var kBias = layer.AttnKBias != null ? (float*)layer.AttnKBias.DataPointer : null;
         var vBias = layer.AttnVBias != null ? (float*)layer.AttnVBias.DataPointer : null;
 
-        if (hasOwnKv)
+        fixed (float* cosPtr = cosArr)
+        fixed (float* sinPtr = sinArr)
+        fixed (int* posPtr = positions)
+        fixed (float* qgPtr = _ssmQkv)
         {
-            if (isQwen35)
+            // Qwen3.5 projects [q | output gate] per head.
+            var qOut = isQwen35 ? qgPtr : qPtr;
+            if (hasOwnKv)
             {
-                fixed (float* qgPtr = _ssmQkv)
-                {
-                    CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue);
-                    var headBytes = headDim * 4L;
-                    for (var b = 0; b < bCount; b++)
-                    {
-                        var srcB = qgPtr + (long)b * (2 * qDim);
-                        var qB = qPtr + (long)b * qDim;
-                        var gB = gatePtr + (long)b * qDim;
-                        for (var h = 0; h < nHeads; h++)
-                        {
-                            Buffer.MemoryCopy(srcB + (2 * h) * headDim, qB + h * headDim, headBytes, headBytes);
-                            Buffer.MemoryCopy(srcB + (2 * h + 1) * headDim, gB + h * headDim, headBytes, headBytes);
-                        }
-                    }
-                }
+                CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qOut, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue);
             }
             else
             {
-                CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qPtr, kPtr, vPtr, bCount, threads, qBias, kBias, vBias, prologue);
+                prologue.RunAll(normPtr, _hp.EmbeddingLength, bCount, threads);
+                CpuTensorOps.MatMul(layer.AttnQ, normPtr, qOut, bCount, threads, qBias);
             }
-            if (layer.AttnV == null)
-                Buffer.MemoryCopy(kPtr, vPtr, (long)bCount * kvDim * 4, (long)bCount * kvDim * 4);
-        }
-        else
-        {
-            prologue.RunAll(normPtr, _hp.EmbeddingLength, bCount, threads);
-            CpuTensorOps.MatMul(layer.AttnQ, normPtr, qPtr, bCount, threads, qBias);
-        }
 
-        var kNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null;
-        fixed (float* cosPtr = cosArr)
-        fixed (float* sinPtr = sinArr)
-        {
-            for (var b = 0; b < bCount; b++)
-            {
-                var ropeOff = (long)positions[b] * half;
-                var cP = cosPtr + ropeOff;
-                var sP = sinPtr + ropeOff;
-
-                var qB = qPtr + (long)b * qDim;
-                if (qNormW != null)
-                    for (var h = 0; h < nHeads; h++)
-                        CpuTensorOps.RmsNorm(qB + h * headDim, qNormW, qB + h * headDim, headDim, _hp.RmsNormEps);
-                CpuTensorOps.ApplyRoPEWithTables(qB, nHeads, headDim, half, _hp.RopeMode, cP, sP);
-
-                if (hasOwnKv)
-                {
-                    var kB = kPtr + (long)b * kvDim;
-                    var vB = vPtr + (long)b * kvDim;
-                    if (kNormW != null)
-                        for (var h = 0; h < nKvHeads; h++)
-                            CpuTensorOps.RmsNorm(kB + h * headDim, kNormW, kB + h * headDim, headDim, _hp.RmsNormEps);
-                    if (isGemma4)
-                        for (var h = 0; h < nKvHeads; h++)
-                            CpuTensorOps.RmsNorm(vB + h * headDim, null, vB + h * headDim, headDim, _hp.RmsNormEps);
-                    CpuTensorOps.ApplyRoPEWithTables(kB, nKvHeads, headDim, half, _hp.RopeMode, cP, sP);
-
-                    var kvLayer = seqs[b].KvLayers[il];
-                    fixed (byte* kc = &kvLayer.KData)
-                    fixed (byte* vc = &kvLayer.VData)
-                    {
-                        CpuTensorOps.StoreKvRow(kB, kc, kvLayer.Type, positions[b], kvDim);
-                        CpuTensorOps.StoreKvRow(vB, vc, kvLayer.Type, positions[b], kvDim);
-                    }
-                }
-            }
-        }
-
-        // Single-barrier parallel GQA attention across all B sequences x NHeads!
-        var effLayer = _hp.EffectiveKvLayer(il);
-        fixed (int* posPtr = positions)
-        {
             const int MaxPinChunk = 32;
-            byte** kPtrs = stackalloc byte*[MaxPinChunk];
-            byte** vPtrs = stackalloc byte*[MaxPinChunk];
-            KvCacheType* kvTypes = stackalloc KvCacheType[MaxPinChunk];
+            var kCaches = stackalloc byte*[MaxPinChunk];
+            var vCaches = stackalloc byte*[MaxPinChunk];
+            var kvTypes = stackalloc KvCacheType[MaxPinChunk];
             for (var b0 = 0; b0 < bCount; b0 += MaxPinChunk)
             {
-                var cnt = Math.Min(MaxPinChunk, bCount - b0);
-                RunGqaMultiSeqPinned(seqs, effLayer, b0, 0, cnt, kPtrs, vPtrs, kvTypes, posPtr + b0,
-                    qPtr + (long)b0 * qDim, attnOutPtr + (long)b0 * qDim,
-                    nHeads, nKvHeads, headDim, swaWindow, scale, threads);
+                var kRows = hasOwnKv ? kPtr + (long)b0 * kvDim : null;
+                RunLockstepAttentionPinned(seqs, _hp.EffectiveKvLayer(il), b0, 0, Math.Min(MaxPinChunk, bCount - b0), new LockstepAttentionArgs
+                {
+                    Q = qOut + (long)b0 * (isQwen35 ? 2 * qDim : qDim), K = kRows, V = layer.AttnV == null ? kRows : vPtr + (long)b0 * kvDim,
+                    Out = attnOutPtr + (long)b0 * qDim, KCaches = kCaches, VCaches = vCaches, KvTypes = kvTypes, Positions = posPtr + b0,
+                    QNormW = layer.AttnQNorm != null ? (float*)layer.AttnQNorm.DataPointer : null,
+                    KNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null,
+                    Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode, Gated = isQwen35, NormalizeV = isGemma4,
+                    Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim, Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
+                }, threads);
             }
         }
-
-        if (isQwen35)
-            CpuTensorOps.SigmoidMulInPlace(attnOutPtr, gatePtr, bCount * qDim);
 
         CpuTensorOps.MatMul(layer.AttnO, attnOutPtr, projPtr, bCount, threads);
     }
 
-    private static void RunGqaMultiSeqPinned(
-        IReadOnlyList<LlmSequenceState> seqs, int effLayer, int seqOffset, int localIdx, int count,
-        byte** kPtrs, byte** vPtrs, KvCacheType* kvTypes, int* posPtr,
-        float* qPtr, float* attnOutPtr,
-        int nHeads, int nKvHeads, int headDim, int swaWindow, float scale, int threads)
+    // Pins the KV rows of all sequences, then runs their attention in one dispatch.
+    private static void RunLockstepAttentionPinned(IReadOnlyList<LlmSequenceState> seqs, int kvLayer, int seqOffset, int localIdx, int count, in LockstepAttentionArgs args, int threads)
     {
         if (localIdx == count)
         {
-            CpuTensorOps.GqaAttentionMultiSeq(qPtr, kPtrs, vPtrs, kvTypes, posPtr, attnOutPtr,
-                count, nHeads, nKvHeads, headDim, swaWindow, scale, threads);
+            CpuTensorOps.LockstepAttention(args, count, threads);
             return;
         }
-        var kv = seqs[seqOffset + localIdx].KvLayers[effLayer];
-        fixed (byte* kc = &kv.KData)
-        fixed (byte* vc = &kv.VData)
+        var kv = seqs[seqOffset + localIdx].KvLayers[kvLayer];
+        fixed (byte* k = &kv.KData)
+        fixed (byte* v = &kv.VData)
         {
-            kPtrs[localIdx] = kc;
-            vPtrs[localIdx] = vc;
-            kvTypes[localIdx] = kv.Type;
-            RunGqaMultiSeqPinned(seqs, effLayer, seqOffset, localIdx + 1, count, kPtrs, vPtrs, kvTypes, posPtr,
-                qPtr, attnOutPtr, nHeads, nKvHeads, headDim, swaWindow, scale, threads);
+            args.KCaches[localIdx] = k;
+            args.VCaches[localIdx] = v;
+            args.KvTypes[localIdx] = kv.Type;
+            RunLockstepAttentionPinned(seqs, kvLayer, seqOffset, localIdx + 1, count, args, threads);
         }
     }
 

@@ -568,7 +568,7 @@ public sealed unsafe class QuantAndKernelTests
         for (var i = 0; i < sigN; i++)
             Assert.True(MathF.Abs(sigDst[i] - sigRef[i]) < 1e-5f, $"SigmoidMul mismatch at {i}: {sigDst[i]} vs {sigRef[i]}");
 
-        // 3. GqaAttentionMultiSeq vs per-sequence GqaAttentionSingle
+        // 3. LockstepAttention vs per-sequence GqaAttentionSingle
         const int bCount = 4, nKvHeads = 2, maxLen = 20;
         int[] positions = [3, 9, 14, 19];
         var qBatch = new float[bCount * nHeads * headDim];
@@ -598,7 +598,11 @@ public sealed unsafe class QuantAndKernelTests
             var types = stackalloc KvCacheType[4]; // all F32
             kp[0] = (byte*)k0; kp[1] = (byte*)k1; kp[2] = (byte*)k2; kp[3] = (byte*)k3;
             vp[0] = (byte*)v0; vp[1] = (byte*)v1; vp[2] = (byte*)v2; vp[3] = (byte*)v3;
-            CpuTensorOps.GqaAttentionMultiSeq(pQ, kp, vp, types, pPos, pOM, bCount, nHeads, nKvHeads, headDim, swaWindow: 8, scale, threads: 4);
+            CpuTensorOps.LockstepAttention(new LockstepAttentionArgs
+            {
+                Q = pQ, Out = pOM, KCaches = kp, VCaches = vp, KvTypes = types, Positions = pPos,
+                Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, Window = 8, Scale = scale
+            }, bCount, threads: 4);
             for (var b = 0; b < bCount; b++)
                 CpuTensorOps.GqaAttentionSingle(pQ + b * nHeads * headDim, (float*)kp[b], (float*)vp[b], pOR + b * nHeads * headDim, nHeads, nKvHeads, headDim, positions[b], positions[b] + 1, swaWindow: 8, scale, threads: 1);
         }

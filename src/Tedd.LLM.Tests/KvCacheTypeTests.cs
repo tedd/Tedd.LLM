@@ -132,7 +132,12 @@ public sealed unsafe class KvCacheTypeTests
             var vc = stackalloc byte*[seqs] { (byte*)vh, (byte*)vp, (byte*)vh, (byte*)vp };
             var types = stackalloc KvCacheType[seqs] { KvCacheType.F16, KvCacheType.F32, KvCacheType.F16, KvCacheType.F32 };
             var positions = stackalloc int[seqs] { 3, 40, 299, 0 };
-            CpuTensorOps.GqaAttentionMultiSeq(qp, kc, vc, types, positions, ap, seqs, nHeads, nKvHeads, headDim, 0, scale, 4);
+            // Without new rows and without rotation, only the attention remains.
+            CpuTensorOps.LockstepAttention(new LockstepAttentionArgs
+            {
+                Q = qp, Out = ap, KCaches = kc, VCaches = vc, KvTypes = types, Positions = positions,
+                Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, Scale = scale
+            }, seqs, threads: 4);
             for (var b = 0; b < seqs; b++)
                 CpuTensorOps.GqaAttentionSingle(qp + b * qDim, kp, vp, ep + b * qDim, nHeads, nKvHeads, headDim, positions[b], positions[b] + 1, 0, scale, 1);
             Assert.True(expected.AsSpan(0, seqs * qDim).SequenceEqual(actual.AsSpan(0, seqs * qDim)), "multi-sequence");
