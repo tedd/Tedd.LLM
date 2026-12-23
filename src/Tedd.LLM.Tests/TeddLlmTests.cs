@@ -168,6 +168,20 @@ public sealed unsafe class TeddLlmTests
     }
 
     [Fact]
+    public void SimdTopKKeepsTheLowestIdsOfEqualLogits()
+    {
+        var rng = new Random(9);
+        for (var round = 0; round < 200; round++)
+        {
+            var logits = Enumerable.Range(0, rng.Next(1, 400)).Select(_ => rng.Next(-6, 6) * 0.5f).ToArray();
+            var topBuf = new TokenCandidate[rng.Next(1, 70)];
+            var count = GreedyGrammarSampler.SimdTopK(logits, topBuf);
+            var expected = Enumerable.Range(0, logits.Length).OrderByDescending(i => logits[i]).ThenBy(i => i).Take(topBuf.Length);
+            Assert.Equal(expected, topBuf.Take(count).Select(c => c.Id));
+        }
+    }
+
+    [Fact]
     public void SimdArgMaxBreaksTiesByLowestIdAndIgnoresNaN()
     {
         var logits = new float[128];

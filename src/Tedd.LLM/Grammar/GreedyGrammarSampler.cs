@@ -479,6 +479,10 @@ public sealed class GreedyGrammarSampler
 
     // Why: [SIMD-03][JIT-02][JIT-17][MEM-02] Thresholded AVX2 scan skips 32 logits per branch once top-K is seeded,
     // using Unsafe.Add over nuint indices (0 bounds checks) and struct IComparer sort (0 allocations).
+    /// <summary>
+    /// The best tokens by descending logit and then by ascending id. Of equal logits at the end of the list, the tokens with the smallest ids are in it, thus the result
+    /// does not depend on the logits of worse tokens. Returns their number.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int SimdTopK(ReadOnlySpan<float> logits, Span<TokenCandidate> destination)
     {
@@ -495,7 +499,7 @@ public sealed class GreedyGrammarSampler
         {
             var v = Unsafe.Add(ref src, idx);
             Unsafe.Add(ref dst, idx) = new TokenCandidate((int)idx, v);
-            if (v < minVal) { minVal = v; minPos = idx; }
+            if (v <= minVal) { minVal = v; minPos = idx; }
         }
 
         nuint i = k;
@@ -545,6 +549,7 @@ public sealed class GreedyGrammarSampler
         return (int)k;
     }
 
+    // The worst candidate: the smallest logit, and the largest id of equal logits.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void FindMinimum(ref TokenCandidate dst, nuint k, out float minVal, out nuint minPos)
     {
@@ -553,7 +558,7 @@ public sealed class GreedyGrammarSampler
         for (nuint j = 1; j < k; j++)
         {
             var lv = Unsafe.Add(ref dst, j).Logit;
-            if (lv < mv) { mv = lv; mp = j; }
+            if (lv < mv || (lv == mv && Unsafe.Add(ref dst, j).Id > Unsafe.Add(ref dst, mp).Id)) { mv = lv; mp = j; }
         }
         minVal = mv;
         minPos = mp;
