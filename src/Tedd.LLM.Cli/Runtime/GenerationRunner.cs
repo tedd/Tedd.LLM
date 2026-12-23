@@ -158,7 +158,7 @@ public static class GenerationRunner
             var end = offset + chunkLen;
             var isLast = end == promptTokens.Length;
             var states = engine.ForwardTokensAndSave(seq, promptTokens.AsSpan(offset, chunkLen), isLast ? logits : [], isLast,
-                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? sampler.AcceptedTokens() : default);
+                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? sampler.Selection() : default);
             offset = end;
             if (!request.CachePrompt) return;
             slot.Cached = new(promptTokens, offset);
@@ -254,12 +254,12 @@ public static class GenerationRunner
                 if (isAlone)
                 {
                     var remaining = maxGen - step - 1;
-                    await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, sampler.AcceptedTokens()));
+                    await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, sampler.Selection()));
                     continue;
                 }
                 if (decoder.AdvanceWithoutPass(nextTok)) continue;
             }
-            await scheduler.DecodeAsync(participant, nextTok, logits, sampler.AcceptedTokens()); // With a grammar, often only a few tokens are possible.
+            await scheduler.DecodeAsync(participant, nextTok, logits, sampler.Selection());
         }
         participant.Dispose();
         decoder?.Finish();

@@ -7,7 +7,7 @@ namespace Tedd.LLM.Model;
 
 /// <summary>
 /// Speculative decoding by n-gram lookup for one sequence. Use it like <see cref="LlmEngine.ForwardTokens"/> with one token per call. The logits have the same bits,
-/// because <see cref="LlmEngine.ForwardTokensAllLogits"/> has the bits of single-token decode.
+/// because <see cref="LlmEngine.ForwardTokensAllLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float})"/> has the bits of single-token decode.
 /// </summary>
 public sealed class SpeculativeDecoder
 {
@@ -45,7 +45,7 @@ public sealed class SpeculativeDecoder
     /// <summary>False with GPU layers, where one more token is not cheap, and for recurrent layers, which cannot go back to an earlier position.</summary>
     public static bool IsSupported(LlmEngine engine) => !engine.IsGpuActive && !engine.Weights.Params.HasAnyRecurrentLayer;
 
-    /// <summary>Logits after the last token of <see cref="Advance"/>.</summary>
+    /// <summary>Logits after the last token of <see cref="Advance(int, int, LogitSelection)"/>.</summary>
     public ReadOnlySpan<float> Logits => _logits.AsSpan(_position * _vocab, _vocab);
 
     /// <summary>Use this cost of a drafted token instead of the measured one, so that the drafts of a test do not depend on time.</summary>
@@ -62,9 +62,16 @@ public sealed class SpeculativeDecoder
     /// including this one, thus the sequence never becomes longer than without speculation. If a grammar permits only a few tokens after this one, give them in
     /// <paramref name="accepted"/>: the other logits are then not computed, or not useful. An empty list permits all tokens.
     /// </summary>
-    public void Advance(int token, int remaining, ReadOnlySpan<int> accepted = default)
+    public void Advance(int token, int remaining, ReadOnlySpan<int> accepted = default) => Advance(token, remaining, LogitSelection.Only(accepted.ToArray()));
+
+    /// <summary>
+    /// The same with the logits that the caller will read at the position after <paramref name="token"/>. For best tokens, the list in <paramref name="selection"/> has
+    /// the tokens of the text whose logits the caller changes. Tokens that a draft adds to the text are added to it.
+    /// </summary>
+    public void Advance(int token, int remaining, LogitSelection selection)
     {
         if (AdvanceWithoutPass(token)) return;
+        var accepted = selection.TopCount == 0 ? selection.Tokens.Span : default;
         var drafted = _drafter.Draft(_batch.AsSpan(1, Math.Clamp(remaining - 1, 0, _batch.Length - 1)), FixedCost ?? Math.Max(_cost, MinCost));
         // The caller cannot choose a draft that the grammar rejects.
         if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
@@ -77,20 +84,22 @@ public sealed class SpeculativeDecoder
         var start = Stopwatch.GetTimestamp();
         if (drafted == 0)
         {
-            _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, accepted);
+            _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, selection);
             if (!accepted.IsEmpty) return; // Shorter than a complete pass, thus not a measure for the cost of a draft.
         }
         else
         {
             if (_batchLogits.Length == 0) _batchLogits = GC.AllocateUninitializedArray<float>(_batch.Length * _vocab);
             _logits = _batchLogits;
-            _engine.ForwardTokensAllLogits(_seq, _batch.AsSpan(0, _batchLength), _logits);
+            var batch = _batch.AsSpan(0, _batchLength);
+            // The list of a grammar is valid for the first position only.
+            _engine.ForwardTokensAllLogits(_seq, batch, _logits, selection.TopCount == 0 ? default : LogitSelection.Top(selection.TopCount, (int[])[.. selection.Tokens.Span, .. batch]));
         }
         UpdateCost(Stopwatch.GetTimestamp() - start);
     }
 
     /// <summary>
-    /// As <see cref="Advance"/>, but never run a pass. Returns true if <see cref="Logits"/> are known already from an accepted draft. Otherwise the caller must append the
+    /// As <see cref="Advance(int, int, LogitSelection)"/>, but never run a pass. Returns true if <see cref="Logits"/> are known already from an accepted draft. Otherwise the caller must append the
     /// token to the sequence itself and write the logits into the buffer that it gave to the constructor. This lets a caller decode several sequences in one batch.
     /// </summary>
     public bool AdvanceWithoutPass(int token)

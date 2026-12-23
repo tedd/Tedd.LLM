@@ -63,9 +63,9 @@ public sealed partial class ArchitectureAndVulkanParityTests
     /// has random blocks of that type.
     /// </summary>
     /// <param name="repeats">Repeats the layer pattern. With 1, the only attention layer of qwen35 and lfm2 is the last layer.</param>
-    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1)
+    /// <param name="vocab">Number of tokens. The names of the tokens from 30 are "t" and their number.</param>
+    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1, int vocab = 64)
     {
-        const int vocab = 64;
         var wide = matrixType != GgmlType.F32;
         var embd = wide ? 256 : arch == "qwen35" ? 128 : 64;
         var ff = wide ? 512 : arch == "qwen35" ? 256 : 128;

@@ -26,7 +26,7 @@ public static unsafe partial class CpuTensorOps
     public static bool UseExactFloat32Dot;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool NeedsQ8K(GgmlType type, int k) =>
+    internal static bool NeedsQ8K(GgmlType type, int k) =>
         !UseExactFloat32Dot && type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K && (k % 256 == 0);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -645,7 +645,7 @@ public static unsafe partial class CpuTensorOps
         }
     }
 
-    private static bool HasInterleaved(GgufTensorInfo w) => w.Interleaved != null && !UseExactFloat32Dot;
+    internal static bool HasInterleaved(GgufTensorInfo w) => w.Interleaved != null && !UseExactFloat32Dot;
 
     private static WeightRows RowsFor(GgufTensorInfo w, int tokenCount) => new(w, tokenCount < PackedGemm.MinTokens && HasInterleaved(w));
 
@@ -711,7 +711,7 @@ public static unsafe partial class CpuTensorOps
     }
 
     /// <summary>Quantize the activations of a small batch on the calling thread. A null destination is skipped.</summary>
-    private static void QuantizeSmallBatch(float* xBatch, BlockQ8_K* q8k, BlockQ8_1* q81, int tokenCount, int k)
+    internal static void QuantizeSmallBatch(float* xBatch, BlockQ8_K* q8k, BlockQ8_1* q81, int tokenCount, int k)
     {
         for (var t = 0; t < tokenCount; t++)
         {

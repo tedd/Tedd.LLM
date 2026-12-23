@@ -20,7 +20,7 @@ internal sealed class EngineScheduler : IDisposable
         public readonly LlmSequenceState Sequence = sequence;
         internal int Token;
         internal float[] Logits;
-        internal int[] Accepted = [];
+        internal LogitSelection Selection;
         internal bool Expected; // The next batch waits for this decoder.
         internal TaskCompletionSource<Decoder[]> Turn; // Result: the batch that this decoder must run, or null when another decoder has run it.
 
@@ -87,14 +87,14 @@ internal sealed class EngineScheduler : IDisposable
     }
 
     /// <summary>
-    /// Append <paramref name="token"/> and calculate the next logits, together with the other decoding generations. With a list of <paramref name="accepted"/> tokens, the
-    /// logits of all other tokens are not useful.
+    /// Append <paramref name="token"/> and calculate the next logits, together with the other decoding generations. Logits that are not in the
+    /// <paramref name="selection"/> are not useful.
     /// </summary>
-    public Task DecodeAsync(Decoder decoder, int token, float[] logits, ReadOnlySpan<int> accepted)
+    public Task DecodeAsync(Decoder decoder, int token, float[] logits, LogitSelection selection = default)
     {
         decoder.Token = token;
         decoder.Logits = logits;
-        decoder.Accepted = accepted.IsEmpty ? [] : accepted.ToArray();
+        decoder.Selection = selection;
         return DecodeAsync(decoder);
     }
 
@@ -161,11 +161,12 @@ internal sealed class EngineScheduler : IDisposable
         Exception error = null;
         try
         {
-            if (batch.Length == 1) _engine.ForwardTokensSelectedLogits(self.Sequence, [self.Token], self.Logits, self.Accepted);
+            if (batch.Length == 1) _engine.ForwardTokensSelectedLogits(self.Sequence, [self.Token], self.Logits, self.Selection);
             else
             {
                 SharedBatches++;
-                _engine.ForwardBatchSingleToken(Array.ConvertAll(batch, d => d.Sequence), Array.ConvertAll(batch, d => d.Token), Array.ConvertAll(batch, d => d.Logits));
+                _engine.ForwardBatchSingleToken(Array.ConvertAll(batch, d => d.Sequence), Array.ConvertAll(batch, d => d.Token), Array.ConvertAll(batch, d => d.Logits),
+                    Array.ConvertAll(batch, d => d.Selection));
             }
         }
         catch (Exception e) { error = e; }

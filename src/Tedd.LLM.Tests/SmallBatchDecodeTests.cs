@@ -42,14 +42,16 @@ public sealed unsafe class SmallBatchDecodeTests
     }
 
     /// <summary>A pinned weight matrix.</summary>
-    private sealed class Matrix : IDisposable
+    internal sealed class Matrix : IDisposable
     {
         private GCHandle _pin;
         public GgufTensorInfo Info { get; }
 
         public Matrix(GgmlType type, int rows, int k, int seed, bool interleave = false)
+            : this(type, rows, k, SyntheticWeights.RandomRows(type, rows, k, 0.2f, new Random(seed)), interleave) { }
+
+        public Matrix(GgmlType type, int rows, int k, byte[] raw, bool interleave = false)
         {
-            var raw = SyntheticWeights.RandomRows(type, rows, k, 0.2f, new Random(seed));
             _pin = GCHandle.Alloc(raw, GCHandleType.Pinned);
             Info = new GgufTensorInfo("w", [k, rows], type, 0, raw.Length, GgmlTypeInfo.RowBytes(type, k), (byte*)_pin.AddrOfPinnedObject());
             if (!interleave || !InterleavedMatVec.Supports(type, k, rows)) return;

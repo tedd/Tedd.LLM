@@ -183,6 +183,9 @@ public sealed class LlmWeights : IDisposable
     /// <summary>Bytes of private memory that the interleaved copies use.</summary>
     internal long InterleavedBytes { get; private set; }
 
+    /// <summary>The source of a small approximation of <see cref="OutputWeight"/>, or null if the matrix is not suitable or has no interleaved copy.</summary>
+    internal OutputSketchSource OutputSketches { get; private set; }
+
     /// <summary>
     /// Copy the projection matrices into the layout of the single-token CPU kernels. The copies need private memory of about the size of the matrices.
     /// The GGUF rows stay mapped for the embedding lookup. If memory is insufficient, all matrices keep only their GGUF rows.
@@ -244,6 +247,7 @@ public sealed class LlmWeights : IDisposable
             _interleavedMemory = memory;
             _interleaved.AddRange(tensors);
             InterleavedBytes = bytes;
+            if (OutputWeight.Ne1 == Params.VocabSize && OutputSketch.Supports(OutputWeight)) OutputSketches = new OutputSketchSource(OutputWeight);
         }
     }
 
@@ -294,6 +298,8 @@ public sealed class LlmWeights : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            OutputSketches?.Dispose(); // Its build reads the rows of the file.
+            OutputSketches = null;
             foreach (var tensor in _interleaved) tensor.Interleaved = null;
             _interleaved.Clear();
             CpuWorkerPool.Shared.WaitForLateWorkers();

@@ -3,6 +3,7 @@
 // Design intent: uses the zero-allocation AVX2 GreedyGrammarSampler / SimdArgMax fast path whenever greedy decoding is active, and minimizes allocations on stochastic paths.
 using System.Runtime.CompilerServices;
 using Tedd.LLM.Grammar;
+using Tedd.LLM.Model;
 using Tedd.LLM.Tokenizer;
 
 namespace Tedd.LLM.Cli.Sampling;
@@ -85,18 +86,32 @@ public sealed class TokenSampler
         return ids;
     }
 
+    /// <summary>
+    /// The logits that the next <see cref="Sample"/> call reads: those of <see cref="AcceptedTokens"/>, those of the best tokens and of the tokens that get a penalty,
+    /// or all. The selection does not change afterwards.
+    /// </summary>
+    public LogitSelection Selection()
+    {
+        if (_grammar != null) return LogitSelection.Only(AcceptedTokens().ToArray());
+        if (IsGreedy) return LogitSelection.Top(1, PenalizedTokens());
+        return _params.Mirostat is 1 or 2 || _params.TopK <= 0 ? LogitSelection.All : LogitSelection.Top(_params.TopK, PenalizedTokens());
+    }
+
     private bool IsGreedy => _params.Mirostat == 0 && (_params.Temperature <= 0f || _params.TopK == 1);
+
+    private bool HasPenalties => _recentCount > 0 &&
+        (MathF.Abs(_params.RepeatPenalty - 1.0f) > 1e-6f ||
+         MathF.Abs(_params.FrequencyPenalty) > 1e-6f ||
+         MathF.Abs(_params.PresencePenalty) > 1e-6f);
+
+    private int[] PenalizedTokens() => HasPenalties ? [.. _tokenCounts.Keys] : [];
 
     public int Sample(ReadOnlySpan<float> logits)
     {
         var vocab = Math.Min(logits.Length, _tokenizer.VocabSize);
         if (vocab <= 0) return _tokenizer.EosTokenId >= 0 ? _tokenizer.EosTokenId : 0;
 
-        var hasPenalties = _recentCount > 0 &&
-            (MathF.Abs(_params.RepeatPenalty - 1.0f) > 1e-6f ||
-             MathF.Abs(_params.FrequencyPenalty) > 1e-6f ||
-             MathF.Abs(_params.PresencePenalty) > 1e-6f);
-
+        var hasPenalties = HasPenalties;
         var isGreedy = IsGreedy;
 
         // Ultra-fast AVX2 greedy path when no penalties are active.

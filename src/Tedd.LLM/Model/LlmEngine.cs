@@ -213,11 +213,34 @@ public sealed unsafe class LlmEngine : IDisposable
     }
 
     /// <summary>
-    /// As <see cref="ForwardTokens"/>, and return the recurrent state after each of the <paramref name="savedLengths"/>: token counts of the sequence in ascending
-    /// order, from the count before the call to the count after it. The states are copied during the pass, thus they do not split it. CPU only.
+    /// Process <paramref name="tokens"/> and write the logits after the last one. Logits that are not in <paramref name="selection"/> can be negative infinity: the
+    /// CPU then reads only a part of the output matrix.
     /// </summary>
-    /// <param name="selected">Tokens whose logits are necessary, as in <see cref="ForwardTokensSelectedLogits"/>. Empty: all.</param>
-    public LlmRecurrentState[] ForwardTokensAndSave(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, bool computeLogits, ReadOnlySpan<int> savedLengths, ReadOnlySpan<int> selected = default)
+    public void ForwardTokensSelectedLogits(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, LogitSelection selection)
+    {
+        if (tokens.IsEmpty) return;
+        if (selection.IsAll || (IsGpuActive && seq.GpuSlotId >= 0))
+        {
+            ForwardTokens(seq, tokens, outLogits);
+            return;
+        }
+        if (outLogits.Length < _hp.VocabSize)
+            throw new ArgumentException($"The buffer must hold {_hp.VocabSize} logits.", nameof(outLogits));
+        if (seq.TokenCount + tokens.Length > _maxContextTokens)
+            throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
+
+        var threads = tokens.Length > 1 ? _batchThreads : _decodeThreads;
+        CpuWorkerPool.Shared.BeginBurst(threads);
+        try { ForwardCpuTokens(seq, tokens, outLogits, tokens.Length - 1, threads, [selection]); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
+    /// <summary>
+    /// As <see cref="ForwardTokensSelectedLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float}, LogitSelection)"/>, and return the recurrent state after each of the
+    /// <paramref name="savedLengths"/>: token counts of the sequence in ascending order, from the count before the call to the count after it. The states are copied
+    /// during the pass, thus they do not split it. CPU only.
+    /// </summary>
+    public LlmRecurrentState[] ForwardTokensAndSave(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, bool computeLogits, ReadOnlySpan<int> savedLengths, LogitSelection selection = default)
     {
         if (IsGpuActive && !savedLengths.IsEmpty) throw new NotSupportedException("The recurrent state can be saved on the CPU only.");
         var saved = savedLengths.IsEmpty ? [] : new LlmRecurrentState[savedLengths.Length];
@@ -230,7 +253,7 @@ public sealed unsafe class LlmEngine : IDisposable
         _saved = saved;
         try
         {
-            if (computeLogits) ForwardTokensSelectedLogits(seq, tokens, outLogits, selected);
+            if (computeLogits) ForwardTokensSelectedLogits(seq, tokens, outLogits, selection);
             else ForwardTokens(seq, tokens, outLogits, computeLogits: false);
         }
         finally { _saved = []; }
@@ -262,16 +285,10 @@ public sealed unsafe class LlmEngine : IDisposable
             System.Buffers.ArrayPool<float>.Shared.Return(kept);
             return;
         }
-        if (seq.TokenCount + tokens.Length > _maxContextTokens)
-            throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
-
-        var threads = tokens.Length > 1 ? _batchThreads : _decodeThreads;
-        CpuWorkerPool.Shared.BeginBurst(threads);
-        try { ForwardCpuTokens(seq, tokens, outLogits, tokens.Length - 1, threads, selected); }
-        finally { CpuWorkerPool.Shared.EndBurst(); }
+        ForwardTokensSelectedLogits(seq, tokens, outLogits, LogitSelection.Only(selected.ToArray()));
     }
 
-    /// <summary>Longest batch of <see cref="ForwardTokensAllLogits"/>.</summary>
+    /// <summary>Longest batch of <see cref="ForwardTokensAllLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float})"/>.</summary>
     public const int MaxAllLogitsTokens = PackedGemm.MinTokens - 1;
 
     /// <summary>
@@ -279,7 +296,10 @@ public sealed unsafe class LlmEngine : IDisposable
     /// ([tokens x vocabulary]). The logits and the sequence state have the same bits as one <see cref="ForwardTokens"/> call per token, but the weights are read
     /// from memory only once. This is the verification step of speculative decoding.
     /// </summary>
-    public void ForwardTokensAllLogits(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> logits)
+    public void ForwardTokensAllLogits(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> logits) => ForwardTokensAllLogits(seq, tokens, logits, default);
+
+    /// <summary>The same with a <paramref name="selection"/> that applies to each position. Logits that are not in the selection can be negative infinity.</summary>
+    public void ForwardTokensAllLogits(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> logits, LogitSelection selection)
     {
         if (tokens.IsEmpty || tokens.Length > MaxAllLogitsTokens)
             throw new ArgumentOutOfRangeException(nameof(tokens), $"The batch must have 1 to {MaxAllLogitsTokens} tokens.");
@@ -291,18 +311,24 @@ public sealed unsafe class LlmEngine : IDisposable
             throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
 
         CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
-        try { ForwardCpuTokens(seq, tokens, logits, firstLogit: 0, _decodeThreads); }
+        try { ForwardCpuTokens(seq, tokens, logits, firstLogit: 0, _decodeThreads, [selection]); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
     /// <summary>Lockstep multi-sequence decode: advance <paramref name="seqs"/> by 1 token each in one batched weight pass.</summary>
-    public void ForwardBatchSingleToken(IReadOnlyList<LlmSequenceState> seqs, ReadOnlySpan<int> tokens, float[][] outLogits)
+    public void ForwardBatchSingleToken(IReadOnlyList<LlmSequenceState> seqs, ReadOnlySpan<int> tokens, float[][] outLogits) => ForwardBatchSingleToken(seqs, tokens, outLogits, default);
+
+    /// <summary>
+    /// The same with one selection for each sequence, or an empty list for all logits. Logits that are not in the selection of a sequence can be negative infinity.
+    /// </summary>
+    public void ForwardBatchSingleToken(IReadOnlyList<LlmSequenceState> seqs, ReadOnlySpan<int> tokens, float[][] outLogits, ReadOnlySpan<LogitSelection> selections)
     {
         var count = seqs.Count;
         if (count == 0) return;
+        if (!selections.IsEmpty && selections.Length != count) throw new ArgumentException("Each sequence must have one selection.", nameof(selections));
         if (count == 1)
         {
-            ForwardTokens(seqs[0], tokens.Slice(0, 1), outLogits[0], computeLogits: true);
+            ForwardTokensSelectedLogits(seqs[0], tokens.Slice(0, 1), outLogits[0], selections.IsEmpty ? default : selections[0]);
             return;
         }
 
@@ -324,7 +350,7 @@ public sealed unsafe class LlmEngine : IDisposable
 
         // CPU batched multi-sequence decode: run shared weight MatMuls across all B sequences together!
         CpuWorkerPool.Shared.BeginBurst(_batchThreads);
-        try { ForwardCpuBatchSingleToken(seqs, tokens, outLogits); }
+        try { ForwardCpuBatchSingleToken(seqs, tokens, outLogits, selections); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
@@ -333,8 +359,7 @@ public sealed unsafe class LlmEngine : IDisposable
     // =========================================================================
 
     // Writes the logits of the tokens from firstLogit to the last one. firstLogit = tokens.Length: no logits.
-    // With a selection of vocabulary rows, only the last token can have logits.
-    private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads, ReadOnlySpan<int> selected = default)
+    private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads, ReadOnlySpan<LogitSelection> selections = default)
     {
         var nTok = tokens.Length;
         var startPos = seq.TokenCount;
@@ -445,18 +470,60 @@ public sealed unsafe class LlmEngine : IDisposable
             {
                 CpuTensorOps.RmsNormBatch(xPtr + (long)firstLogit * embd, (float*)_weights.OutputNorm.DataPointer, normPtr, nLogits, embd, _hp.RmsNormEps, threads);
                 fixed (float* logitsPtr = outLogits)
-                {
-                    if (!selected.IsEmpty)
-                    {
-                        CpuTensorOps.MatVecSelected(_weights.OutputWeight, normPtr, logitsPtr, selected, threads, _hp.FinalLogitSoftcapping);
-                        return;
-                    }
-                    CpuTensorOps.MatMul(_weights.OutputWeight, normPtr, logitsPtr, nLogits, threads);
-                    if (_hp.FinalLogitSoftcapping > 0f)
-                        CpuTensorOps.SoftcapInPlace(logitsPtr, nLogits * _hp.VocabSize, _hp.FinalLogitSoftcapping, threads);
-                }
+                    ComputeLogits(tokens[firstLogit..], normPtr, logitsPtr, threads, selections);
             }
         }
+    }
+
+    /// <summary>
+    /// Output matrix and softcap for the normalized hidden states after <paramref name="tokens"/>. <paramref name="selections"/>: one for each state, one for all states,
+    /// or an empty list for all logits.
+    /// </summary>
+    private void ComputeLogits(ReadOnlySpan<int> tokens, float* norm, float* logits, int threads, ReadOnlySpan<LogitSelection> selections)
+    {
+        var weight = _weights.OutputWeight;
+        var softcap = _hp.FinalLogitSoftcapping;
+        if (tokens.Length >= PackedGemm.MinTokens) selections = default; // The packed GEMM gives other bits than a pass for each state.
+        if (AreShortLists(selections, tokens.Length))
+        {
+            for (var t = 0; t < tokens.Length; t++)
+                CpuTensorOps.MatVecSelected(weight, norm + (long)t * _hp.EmbeddingLength, logits + (long)t * _hp.VocabSize, selections[selections.Length == 1 ? 0 : t].Tokens.Span, threads, softcap);
+            return;
+        }
+
+        if (_weights.OutputSketches is { } source && OutputSketch.Accepts(selections, tokens.Length) && CpuTensorOps.HasInterleaved(weight))
+        {
+            var sketch = source.Sketch;
+            if (sketch == null)
+            {
+                for (var t = 0; t < tokens.Length; t++) source.Add(tokens[t], norm + (long)t * _hp.EmbeddingLength);
+            }
+            else if (sketch.IsUseful())
+            {
+                for (var open = sketch.Run(norm, tokens.Length, logits, selections, threads, softcap); open != 0; open &= open - 1)
+                {
+                    var t = System.Numerics.BitOperations.TrailingZeroCount(open);
+                    ComputeAllLogits(norm + (long)t * _hp.EmbeddingLength, logits + (long)t * _hp.VocabSize, 1, threads);
+                }
+                return;
+            }
+        }
+        ComputeAllLogits(norm, logits, tokens.Length, threads);
+    }
+
+    /// <summary>True if each selection is a list of tokens. For more than one state, long lists return false: one pass over the complete matrix is then faster.</summary>
+    private static bool AreShortLists(ReadOnlySpan<LogitSelection> selections, int states)
+    {
+        foreach (ref readonly var selection in selections)
+            if (selection.TopCount > 0 || selection.Tokens.IsEmpty || (states > 1 && selection.Tokens.Length > OutputSketch.MaxAlways)) return false;
+        return !selections.IsEmpty;
+    }
+
+    private void ComputeAllLogits(float* norm, float* logits, int count, int threads)
+    {
+        CpuTensorOps.MatMul(_weights.OutputWeight, norm, logits, count, threads);
+        if (_hp.FinalLogitSoftcapping > 0f)
+            CpuTensorOps.SoftcapInPlace(logits, count * _hp.VocabSize, _hp.FinalLogitSoftcapping, threads);
     }
 
     /// <summary>x += proj (attention residual); proj = FFN(RmsNorm(x)). The caller adds the FFN residual.</summary>
@@ -468,7 +535,7 @@ public sealed unsafe class LlmEngine : IDisposable
     }
 
     // Lockstep CPU multi-sequence decode: runs every linear projection as a batch-B MatMul!
-    private void ForwardCpuBatchSingleToken(IReadOnlyList<LlmSequenceState> seqs, ReadOnlySpan<int> tokens, float[][] outLogits)
+    private void ForwardCpuBatchSingleToken(IReadOnlyList<LlmSequenceState> seqs, ReadOnlySpan<int> tokens, float[][] outLogits, ReadOnlySpan<LogitSelection> selections)
     {
         var bCount = seqs.Count;
         Span<int> positions = stackalloc int[bCount];
@@ -561,14 +628,9 @@ public sealed unsafe class LlmEngine : IDisposable
             CpuTensorOps.RmsNormBatch(xPtr, (float*)_weights.OutputNorm.DataPointer, normPtr, bCount, embd, _hp.RmsNormEps, threads);
 
             // Batched LM head across all B sequences using reusable _batchLogits scratch (zero LOH allocs!).
-            var totalLogits = bCount * _hp.VocabSize;
-            EnsureSize(ref _batchLogits, totalLogits);
+            EnsureSize(ref _batchLogits, bCount * _hp.VocabSize);
             fixed (float* flatPtr = _batchLogits)
-            {
-                CpuTensorOps.MatMul(_weights.OutputWeight, normPtr, flatPtr, bCount, threads);
-                if (_hp.FinalLogitSoftcapping > 0f)
-                    CpuTensorOps.SoftcapInPlace(flatPtr, totalLogits, _hp.FinalLogitSoftcapping, threads);
-            }
+                ComputeLogits(tokens[..bCount], normPtr, flatPtr, threads, selections);
             for (var b = 0; b < bCount; b++)
                 Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
         }
