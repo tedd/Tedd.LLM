@@ -675,6 +675,7 @@ tbody .table-divider > * { border-top: 2px solid #9fbbb4; }
   font-size: .88rem;
 }
 .boundary-list strong { color: #493f33; }
+.boundary-list a { color: var(--aqua-dark); text-decoration: underline; text-underline-offset: 3px; }
 
 footer {
   min-height: 90px;

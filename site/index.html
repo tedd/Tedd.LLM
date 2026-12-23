@@ -302,6 +302,9 @@
           <pre><code id="example-cli-ollama"># Start unified Ollama (/api/*) + OpenAI (/v1/*) server on :11434
 tedd-llm serve
 
+# Use the KV cache type of Ollama on the CPU (f16 instead of f32)
+tedd-llm serve --compat ollama
+
 # Pull from Ollama registry or Hugging Face, or run a local .gguf directly
 tedd-llm pull qwen2.5:0.5b
 tedd-llm pull hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M
@@ -334,7 +337,10 @@ tedd-llm -m model.gguf -f edit-this-code.txt --no-lookup
 tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all
 
 # Measure prefill (pp) and decode (tg) tok/s
-tedd-llm bench -m model.gguf -p 512 -n 128 -r 3</code></pre>
+tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
+
+# CPU with an f16 KV cache, the default type of llama.cpp
+tedd-llm bench -m model.gguf -ngl 0 -ctk f16 -ctv f16</code></pre>
         </div>
       </div>
     </section>
@@ -672,6 +678,7 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
         <p><strong>Vulkan GPU offload:</strong> Requires a Vulkan 1.2 driver with Buffer Device Address support and sufficient VRAM for full offload. When unavailable, <code>VulkanComputeBackend.TryCreate</code> returns <code>null</code> and <code>LlmEngine</code> executes on CPU.</p>
         <p><strong>Shader compiler dependency:</strong> GLSL 450 compute shaders compile to SPIR-V 1.5 at runtime via <code>Silk.NET.Shaderc</code> and <code>Ahwoo.BRUTAL.ShaderC.Native</code>—no <code>llama.cpp</code> or <code>LLamaSharp</code> native binaries are used.</p>
         <p><strong>Hybrid recurrent rewind:</strong> Models with recurrent layers (<code>qwen35</code> Gated DeltaNet and <code>lfm2</code> ShortConv) cannot partially rewind recurrent state in-place; fork from a saved checkpoint or reset to token 0.</p>
+        <p><strong>Differences from llama.cpp and Ollama:</strong> Both tools store the CPU KV cache as <code>f16</code>. Tedd.LLM stores it as <code>f32</code> by default. Select <code>f16</code> with <code>LlmEngineOptions.KvCacheType</code>, <code>-ctk f16</code>, <code>OLLAMA_KV_CACHE_TYPE=f16</code>, or the preset <code>--compat ollama</code>. It uses half of the memory; the Vulkan backend always uses <code>f32</code>. The preset sets only this type. Sampling defaults also differ, for example the repeat penalty (1.1 instead of 1.0). See the <a href="https://github.com/tedd/Tedd.LLM#differences-from-llamacpp-and-ollama">full comparison</a>.</p>
       </div>
     </section>
   </main>
