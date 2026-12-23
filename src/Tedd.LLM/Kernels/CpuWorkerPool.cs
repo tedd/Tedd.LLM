@@ -9,7 +9,7 @@ using System.Runtime.Intrinsics.X86;
 
 namespace Tedd.LLM.Kernels;
 
-internal sealed unsafe class CpuWorkerPool
+internal sealed unsafe partial class CpuWorkerPool
 {
     public static readonly CpuWorkerPool Shared = new();
 
@@ -72,6 +72,7 @@ internal sealed unsafe class CpuWorkerPool
         var doneBytes = (nuint)(_maxWorkers * WorkerDoneStrideLongs * sizeof(long));
         _workerDone = (long*)NativeMemory.AlignedAlloc(doneBytes, 64);
         NativeMemory.Clear(_workerDone, doneBytes);
+        AllocateUnitMemory();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -91,10 +92,11 @@ internal sealed unsafe class CpuWorkerPool
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void GrowAligned(ref byte* ptr, ref nuint cap, nuint needed)
+    private void GrowAligned(ref byte* ptr, ref nuint cap, nuint needed)
     {
         var newCap = Math.Max(4096UL, Math.Max(cap * 2, (needed + 63UL) & ~63UL));
         var newPtr = (byte*)NativeMemory.AlignedAlloc((nuint)newCap, 64);
+        WaitForLateWorkers(); // They can still read the old buffer.
         if (ptr != null) NativeMemory.AlignedFree(ptr);
         ptr = newPtr;
         cap = (nuint)newCap;
@@ -117,22 +119,26 @@ internal sealed unsafe class CpuWorkerPool
     private static void WaitForWorkerSlow(long* doneSlot, long targetGen)
     {
         var spins = 0;
-        while (Volatile.Read(ref *doneSlot) != targetGen)
+        while (Volatile.Read(ref *doneSlot) != targetGen) WaitStep(ref spins);
+    }
+
+    /// <summary>One step of a wait for another worker: first about 25 us of PAUSE, then yields.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WaitStep(ref int spins)
+    {
+        if (spins < 1_500)
         {
-            if (spins < 1_500)
-            {
-                if (X86Base.IsSupported) X86Base.Pause();
-                spins++;
-            }
-            else if (spins < 1_564)
-            {
-                YieldCold();
-                spins++;
-            }
-            else
-            {
-                SleepZeroCold();
-            }
+            if (X86Base.IsSupported) X86Base.Pause();
+            spins++;
+        }
+        else if (spins < 1_564)
+        {
+            YieldCold();
+            spins++;
+        }
+        else
+        {
+            SleepZeroCold();
         }
     }
 
@@ -161,22 +167,7 @@ internal sealed unsafe class CpuWorkerPool
             return;
         }
 
-        if (_spawnedWorkers < n - 1)
-            EnsureWorkers(n - 1);
-
-        _workerException = null;
-        _dispatch.Func = fn;
-        _dispatch.State = state;
-
-        var nextGen = (((_dispatch.Generation >> ActiveBits) + 1) << ActiveBits) | (uint)n;
-        Volatile.Write(ref _dispatch.Generation, nextGen);
-
-        // Full barrier guarantees visibility of nextGen before reading SleepingMask (Dekker paired with worker sleep).
-        // Sleeping workers that this dispatch does not use (id >= n) stay asleep.
-        Interlocked.MemoryBarrier();
-        var usedMask = n > 63 ? ~1L : (1L << n) - 2;
-        if ((Volatile.Read(ref _sleep.SleepingMask) & usedMask) != 0)
-            WakeSleepingWorkers();
+        var nextGen = Publish(n, fn, state);
 
         // Caller thread executes worker 0 immediately with zero wakeup latency.
         Exception mainEx = null;
@@ -195,18 +186,48 @@ internal sealed unsafe class CpuWorkerPool
         {
             var slot = donePtr + w * WorkerDoneStrideLongs;
             if (Volatile.Read(ref *slot) == nextGen) continue;
-            if (workSharing)
-            {
-                // All units are claimed. If the worker has not entered, close the generation for it; the exchange decides the race.
-                var entered = Volatile.Read(ref slot[EntrySlot]);
-                if (entered != nextGen && Interlocked.CompareExchange(ref slot[EntrySlot], nextGen, entered) == entered) continue;
-            }
+            if (workSharing && TryClose(slot, nextGen)) continue; // All units are claimed.
             WaitForWorkerSlow(slot, nextGen);
         }
+        ThrowIfFailed(mainEx);
+    }
 
-        var workerEx = _workerException;
-        if (mainEx != null) throw mainEx;
-        if (workerEx != null) throw new AggregateException(workerEx);
+    /// <summary>Start a dispatch on the workers 1 to <paramref name="n"/> - 1 and return its generation.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long Publish(int n, delegate*<int, int, void*, void> fn, void* state)
+    {
+        if (_spawnedWorkers < n - 1)
+            EnsureWorkers(n - 1);
+
+        _workerException = null;
+        _dispatch.Func = fn;
+        _dispatch.State = state;
+
+        var nextGen = (((_dispatch.Generation >> ActiveBits) + 1) << ActiveBits) | (uint)n;
+        Volatile.Write(ref _dispatch.Generation, nextGen);
+
+        // Full barrier guarantees visibility of nextGen before reading SleepingMask (Dekker paired with worker sleep).
+        // Sleeping workers that this dispatch does not use (id >= n) stay asleep.
+        Interlocked.MemoryBarrier();
+        var usedMask = n > 63 ? ~1L : (1L << n) - 2;
+        if ((Volatile.Read(ref _sleep.SleepingMask) & usedMask) != 0)
+            WakeSleepingWorkers();
+        return nextGen;
+    }
+
+    /// <summary>Close a generation for a worker that has not entered it. False if the worker has entered; the exchange decides the race.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryClose(long* line, long generation)
+    {
+        var entered = Volatile.Read(ref line[EntrySlot]);
+        return entered != generation && Interlocked.CompareExchange(ref line[EntrySlot], generation, entered) == entered;
+    }
+
+    private void ThrowIfFailed(Exception callerException)
+    {
+        var workerException = _workerException;
+        if (callerException != null) throw callerException;
+        if (workerException != null) throw new AggregateException(workerException);
     }
 
     /// <summary>Convenience dispatch that acquires the shared pool when uncontended and falls back safely under concurrent callers.</summary>
@@ -288,8 +309,8 @@ internal sealed unsafe class CpuWorkerPool
                     Name = $"Tedd.LLM.CpuWorker-{workerId}"
                 };
                 _workers[workerId] = t;
-                _spawnedWorkers++;
                 t.Start(new WorkerStartArg(workerId, initialGen));
+                _spawnedWorkers++; // Only after a successful start: a dispatch waits for each worker that is counted.
             }
         }
     }
@@ -352,6 +373,7 @@ internal sealed unsafe class CpuWorkerPool
                 catch (Exception ex)
                 {
                     Interlocked.CompareExchange(ref _workerException, ex, null);
+                    Volatile.Write(ref myDoneSlot[UnitSlot], 0);
                 }
                 // Private cache-line release store — zero atomic contention!
                 Volatile.Write(ref *myDoneSlot, seenGen);

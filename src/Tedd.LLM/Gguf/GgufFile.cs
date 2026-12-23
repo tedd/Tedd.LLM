@@ -433,6 +433,7 @@ public sealed unsafe class GgufFile : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Kernels.CpuWorkerPool.Shared.WaitForLateWorkers(); // They can still read the mapped weights.
         if (_basePtr != null)
         {
             _accessor.SafeMemoryMappedViewHandle.ReleasePointer();

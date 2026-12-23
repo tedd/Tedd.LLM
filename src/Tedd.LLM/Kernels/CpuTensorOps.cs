@@ -649,38 +649,6 @@ public static unsafe partial class CpuTensorOps
 
     private static WeightRows RowsFor(GgufTensorInfo w, int tokenCount) => new(w, tokenCount < PackedGemm.MinTokens && HasInterleaved(w));
 
-    private struct MatVecTask
-    {
-        public byte* WPtr;
-        public long RowBytes;
-        public float* X;
-        public BlockQ8_1* Q81;
-        public BlockQ8_K* Q8K;
-        public float* Output;
-        public float* Bias;
-        public int K;
-        public int M;
-        public int TokenCount;
-        public int Chunk;
-        public GgmlType Type;
-        public long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
-        public int NextRow;
-    }
-
-    private static void MatVecWorker(int tid, int nThreads, void* state)
-    {
-        ref var s = ref *(MatVecTask*)state;
-        var chunk = s.Chunk;
-        var m = s.M;
-        while (true)
-        {
-            var r0 = Interlocked.Add(ref s.NextRow, chunk) - chunk;
-            if (r0 >= m) return;
-            var r1 = Math.Min(m, r0 + chunk);
-            ComputeSmallBatchRows(s.Type, s.WPtr, s.RowBytes, s.X, s.Q81, s.Q8K, s.Output, s.Bias, s.K, m, s.TokenCount, r0, r1);
-        }
-    }
-
     /// <summary>Parallel quantized matrix-vector multiply: out[M] = W[M x K] * x[K].</summary>
     public static void MatVec(GgufTensorInfo weight, float* x, float* output, int threads, float* bias = null) =>
         MatMulSmallBatch(weight, x, output, 1, threads, bias);
@@ -716,24 +684,9 @@ public static unsafe partial class CpuTensorOps
                 }
                 else
                 {
-                    var chunk = m >= 16384 ? 128 : (m >= 2048 ? 64 : 32);
-                    var task = new MatVecTask
-                    {
-                        WPtr = rows.Ptr,
-                        RowBytes = rows.RowBytes,
-                        X = x,
-                        Q81 = q81,
-                        Q8K = q8k,
-                        Output = output,
-                        Bias = bias,
-                        K = k,
-                        M = m,
-                        TokenCount = tokenCount,
-                        Chunk = chunk,
-                        Type = rows.Type,
-                        NextRow = 0
-                    };
-                    pool.RunOwned(Math.Min(threads, (m + chunk - 1) / chunk), &MatVecWorker, &task, workSharing: true);
+                    var task = new SmallBatchTask { X = x, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = m >= 16384 ? 128 : (m >= 2048 ? 64 : 32) };
+                    task.Add(weight, output, bias);
+                    RunSmallBatch(pool, ref task, threads);
                 }
                 return;
             }
@@ -1015,24 +968,12 @@ public static unsafe partial class CpuTensorOps
             if (g0 >= totalRows) return;
             var g1 = Math.Min(totalRows, g0 + chunk);
 
-            if (s.TokenCount < PackedGemm.MinTokens)
-            {
-                if (g0 < qEnd)
-                    ComputeSmallBatchRows(s.Tq, s.Wq, s.RbQ, s.XBatch, s.Q81, s.Q8K, s.OutQ, s.Bq, s.K, s.Mq, s.TokenCount, g0, Math.Min(g1, qEnd));
-                if (g1 > qEnd && g0 < kEnd)
-                    ComputeSmallBatchRows(s.Tk, s.Wk, s.RbK, s.XBatch, s.Q81, s.Q8K, s.OutK, s.Bk, s.K, s.Mk, s.TokenCount, Math.Max(g0, qEnd) - qEnd, Math.Min(g1, kEnd) - qEnd);
-                if (g1 > kEnd && s.Wv != null)
-                    ComputeSmallBatchRows(s.Tv, s.Wv, s.RbV, s.XBatch, s.Q81, s.Q8K, s.OutV, s.Bv, s.K, s.Mv, s.TokenCount, Math.Max(g0, kEnd) - kEnd, g1 - kEnd);
-            }
-            else
-            {
-                if (g0 < qEnd)
-                    ComputeMatMulRows(s.Tq, s.Wq, s.RbQ, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.OutQ, s.Bq, s.K, s.Mq, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, g0, Math.Min(g1, qEnd));
-                if (g1 > qEnd && g0 < kEnd)
-                    ComputeMatMulRows(s.Tk, s.Wk, s.RbK, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.OutK, s.Bk, s.K, s.Mk, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, qEnd) - qEnd, Math.Min(g1, kEnd) - qEnd);
-                if (g1 > kEnd && s.Wv != null)
-                    ComputeMatMulRows(s.Tv, s.Wv, s.RbV, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.OutV, s.Bv, s.K, s.Mv, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, kEnd) - kEnd, g1 - kEnd);
-            }
+            if (g0 < qEnd)
+                ComputeMatMulRows(s.Tq, s.Wq, s.RbQ, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.OutQ, s.Bq, s.K, s.Mq, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, g0, Math.Min(g1, qEnd));
+            if (g1 > qEnd && g0 < kEnd)
+                ComputeMatMulRows(s.Tk, s.Wk, s.RbK, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.OutK, s.Bk, s.K, s.Mk, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, qEnd) - qEnd, Math.Min(g1, kEnd) - qEnd);
+            if (g1 > kEnd && s.Wv != null)
+                ComputeMatMulRows(s.Tv, s.Wv, s.RbV, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.OutV, s.Bv, s.K, s.Mv, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, kEnd) - kEnd, g1 - kEnd);
         }
     }
 
@@ -1087,44 +1028,51 @@ public static unsafe partial class CpuTensorOps
                 if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
                 if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
                 QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
+                var small = new SmallBatchTask { X = xBatch, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = SmallBatchUnitRows };
+                small.Add(wQ, outQ, biasQ);
+                small.Add(wK, outK, biasK);
+                if (wV != null) small.Add(wV, outV, biasV);
+                RunSmallBatch(pool, ref small, threads);
+                return;
             }
-            else
-            {
-                var packK = (!NeedsQ8K(wQ.Type, k) || SupportsPackedPanel(wQ.Type))
-                         && (!NeedsQ8K(wK.Type, k) || SupportsPackedPanel(wK.Type))
-                         && (wV == null || !NeedsQ8K(wV.Type, k) || SupportsPackedPanel(wV.Type));
-                var pack1 = (!NeedsQ80(wQ.Type, k) || SupportsPackedPanel(wQ.Type))
-                         && (!NeedsQ80(wK.Type, k) || SupportsPackedPanel(wK.Type))
-                         && (wV == null || !NeedsQ80(wV.Type, k) || SupportsPackedPanel(wV.Type));
-                AllocateQuantScratch(pool, needsQ8K, needsQ81, packK, pack1, tokenCount, blocksPerTokK, blocksPerTok0,
-                    out q8k, out q81, out p8k, out p81);
 
-                if (q8k != null || q81 != null || p8k != null || p81 != null)
+            var packK = (!NeedsQ8K(wQ.Type, k) || SupportsPackedPanel(wQ.Type))
+                     && (!NeedsQ8K(wK.Type, k) || SupportsPackedPanel(wK.Type))
+                     && (wV == null || !NeedsQ8K(wV.Type, k) || SupportsPackedPanel(wV.Type));
+            var pack1 = (!NeedsQ80(wQ.Type, k) || SupportsPackedPanel(wQ.Type))
+                     && (!NeedsQ80(wK.Type, k) || SupportsPackedPanel(wK.Type))
+                     && (wV == null || !NeedsQ80(wV.Type, k) || SupportsPackedPanel(wV.Type));
+            AllocateQuantScratch(pool, needsQ8K, needsQ81, packK, pack1, tokenCount, blocksPerTokK, blocksPerTok0,
+                out q8k, out q81, out p8k, out p81);
+
+            if (q8k != null || q81 != null || p8k != null || p81 != null)
+            {
+                var qt = new QuantBatchTask
                 {
-                    var qt = new QuantBatchTask
-                    {
-                        XBatch = xBatch, Q8K = q8k, Q81 = q81, P8K = p8k, P81 = p81,
-                        K = k, TokenCount = tokenCount, NumTiles = tokenCount >> 3,
-                        BlocksPerTokK = blocksPerTokK, BlocksPerTok0 = blocksPerTok0
-                    };
-                    var qThreads = (p8k != null || p81 != null) ? Math.Min(threads, Math.Max(1, tokenCount >> 3)) : Math.Min(threads, tokenCount);
-                    pool.RunOwned(qThreads, &QuantBatchWorker, &qt);
-                }
+                    XBatch = xBatch, Q8K = q8k, Q81 = q81, P8K = p8k, P81 = p81,
+                    K = k, TokenCount = tokenCount, NumTiles = tokenCount >> 3,
+                    BlocksPerTokK = blocksPerTokK, BlocksPerTok0 = blocksPerTok0
+                };
+                var qThreads = (p8k != null || p81 != null) ? Math.Min(threads, Math.Max(1, tokenCount >> 3)) : Math.Min(threads, tokenCount);
+                pool.RunOwned(qThreads, &QuantBatchWorker, &qt);
             }
 
             var totalRows = mQ + mK + mV;
-            var chunk = tokenCount < PackedGemm.MinTokens ? 32 : 16;
-            var rowsQ = RowsFor(wQ, tokenCount);
-            var rowsK = RowsFor(wK, tokenCount);
-            var rowsV = wV != null ? RowsFor(wV, tokenCount) : default;
+            const int chunk = 16;
             var task = new FusedQkvTask
             {
-                Wq = rowsQ.Ptr, RbQ = rowsQ.RowBytes, Tq = rowsQ.Type, Mq = mQ, Bq = biasQ, OutQ = outQ,
-                Wk = rowsK.Ptr, RbK = rowsK.RowBytes, Tk = rowsK.Type, Mk = mK, Bk = biasK, OutK = outK,
-                Wv = rowsV.Ptr, RbV = rowsV.RowBytes, Tv = rowsV.Type, Mv = mV, Bv = biasV, OutV = outV,
+                Wq = wQ.DataPointer, RbQ = wQ.RowBytes, Tq = wQ.Type, Mq = mQ, Bq = biasQ, OutQ = outQ,
+                Wk = wK.DataPointer, RbK = wK.RowBytes, Tk = wK.Type, Mk = mK, Bk = biasK, OutK = outK,
+                Mv = mV, Bv = biasV, OutV = outV,
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, K = k, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, NextRow = 0
             };
+            if (wV != null)
+            {
+                task.Wv = wV.DataPointer;
+                task.RbV = wV.RowBytes;
+                task.Tv = wV.Type;
+            }
             pool.RunOwned(Math.Min(Math.Max(1, threads), (totalRows + chunk - 1) / chunk), &FusedQkvWorker, &task, workSharing: true);
         }
         finally
@@ -1172,20 +1120,10 @@ public static unsafe partial class CpuTensorOps
             if (g0 >= total) return;
             var g1 = Math.Min(total, g0 + chunk);
 
-            if (s.TokenCount < PackedGemm.MinTokens)
-            {
-                if (g0 < e0) ComputeSmallBatchRows(s.T0, s.W0, s.Rb0, s.XBatch, s.Q81, s.Q8K, s.Out0, null, s.K, s.M0, s.TokenCount, g0, Math.Min(g1, e0));
-                if (g1 > e0 && g0 < e1) ComputeSmallBatchRows(s.T1, s.W1, s.Rb1, s.XBatch, s.Q81, s.Q8K, s.Out1, null, s.K, s.M1, s.TokenCount, Math.Max(g0, e0) - e0, Math.Min(g1, e1) - e0);
-                if (g1 > e1 && g0 < e2) ComputeSmallBatchRows(s.T2, s.W2, s.Rb2, s.XBatch, s.Q81, s.Q8K, s.Out2, null, s.K, s.M2, s.TokenCount, Math.Max(g0, e1) - e1, Math.Min(g1, e2) - e1);
-                if (g1 > e2) ComputeSmallBatchRows(s.T3, s.W3, s.Rb3, s.XBatch, s.Q81, s.Q8K, s.Out3, null, s.K, s.M3, s.TokenCount, Math.Max(g0, e2) - e2, g1 - e2);
-            }
-            else
-            {
-                if (g0 < e0) ComputeMatMulRows(s.T0, s.W0, s.Rb0, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out0, null, s.K, s.M0, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, g0, Math.Min(g1, e0));
-                if (g1 > e0 && g0 < e1) ComputeMatMulRows(s.T1, s.W1, s.Rb1, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out1, null, s.K, s.M1, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, e0) - e0, Math.Min(g1, e1) - e0);
-                if (g1 > e1 && g0 < e2) ComputeMatMulRows(s.T2, s.W2, s.Rb2, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out2, null, s.K, s.M2, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, e1) - e1, Math.Min(g1, e2) - e1);
-                if (g1 > e2) ComputeMatMulRows(s.T3, s.W3, s.Rb3, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out3, null, s.K, s.M3, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, e2) - e2, g1 - e2);
-            }
+            if (g0 < e0) ComputeMatMulRows(s.T0, s.W0, s.Rb0, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out0, null, s.K, s.M0, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, g0, Math.Min(g1, e0));
+            if (g1 > e0 && g0 < e1) ComputeMatMulRows(s.T1, s.W1, s.Rb1, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out1, null, s.K, s.M1, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, e0) - e0, Math.Min(g1, e1) - e0);
+            if (g1 > e1 && g0 < e2) ComputeMatMulRows(s.T2, s.W2, s.Rb2, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out2, null, s.K, s.M2, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, e1) - e1, Math.Min(g1, e2) - e1);
+            if (g1 > e2) ComputeMatMulRows(s.T3, s.W3, s.Rb3, s.XBatch, s.Q81, s.Q8K, s.P81, s.P8K, s.Out3, null, s.K, s.M3, s.TokenCount, s.BlocksPerTok0, s.BlocksPerTokK, Math.Max(g0, e2) - e2, g1 - e2);
         }
     }
 
@@ -1240,45 +1178,46 @@ public static unsafe partial class CpuTensorOps
                 if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
                 if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
                 QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
+                var small = new SmallBatchTask { X = xBatch, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = SmallBatchUnitRows };
+                small.Add(w0, out0);
+                small.Add(w1, out1);
+                small.Add(w2, out2);
+                small.Add(w3, out3);
+                RunSmallBatch(pool, ref small, threads);
+                return;
             }
-            else
-            {
-                var packK = (!NeedsQ8K(w0.Type, k) || SupportsPackedPanel(w0.Type))
-                         && (!NeedsQ8K(w1.Type, k) || SupportsPackedPanel(w1.Type))
-                         && (!NeedsQ8K(w2.Type, k) || SupportsPackedPanel(w2.Type))
-                         && (!NeedsQ8K(w3.Type, k) || SupportsPackedPanel(w3.Type));
-                var pack1 = (!NeedsQ80(w0.Type, k) || SupportsPackedPanel(w0.Type))
-                         && (!NeedsQ80(w1.Type, k) || SupportsPackedPanel(w1.Type))
-                         && (!NeedsQ80(w2.Type, k) || SupportsPackedPanel(w2.Type))
-                         && (!NeedsQ80(w3.Type, k) || SupportsPackedPanel(w3.Type));
-                AllocateQuantScratch(pool, needsQ8K, needsQ81, packK, pack1, tokenCount, blocksPerTokK, blocksPerTok0,
-                    out q8k, out q81, out p8k, out p81);
 
-                if (q8k != null || q81 != null || p8k != null || p81 != null)
+            var packK = (!NeedsQ8K(w0.Type, k) || SupportsPackedPanel(w0.Type))
+                     && (!NeedsQ8K(w1.Type, k) || SupportsPackedPanel(w1.Type))
+                     && (!NeedsQ8K(w2.Type, k) || SupportsPackedPanel(w2.Type))
+                     && (!NeedsQ8K(w3.Type, k) || SupportsPackedPanel(w3.Type));
+            var pack1 = (!NeedsQ80(w0.Type, k) || SupportsPackedPanel(w0.Type))
+                     && (!NeedsQ80(w1.Type, k) || SupportsPackedPanel(w1.Type))
+                     && (!NeedsQ80(w2.Type, k) || SupportsPackedPanel(w2.Type))
+                     && (!NeedsQ80(w3.Type, k) || SupportsPackedPanel(w3.Type));
+            AllocateQuantScratch(pool, needsQ8K, needsQ81, packK, pack1, tokenCount, blocksPerTokK, blocksPerTok0,
+                out q8k, out q81, out p8k, out p81);
+
+            if (q8k != null || q81 != null || p8k != null || p81 != null)
+            {
+                var qt = new QuantBatchTask
                 {
-                    var qt = new QuantBatchTask
-                    {
-                        XBatch = xBatch, Q8K = q8k, Q81 = q81, P8K = p8k, P81 = p81,
-                        K = k, TokenCount = tokenCount, NumTiles = tokenCount >> 3,
-                        BlocksPerTokK = blocksPerTokK, BlocksPerTok0 = blocksPerTok0
-                    };
-                    var qThreads = (p8k != null || p81 != null) ? Math.Min(threads, Math.Max(1, tokenCount >> 3)) : Math.Min(threads, tokenCount);
-                    pool.RunOwned(qThreads, &QuantBatchWorker, &qt);
-                }
+                    XBatch = xBatch, Q8K = q8k, Q81 = q81, P8K = p8k, P81 = p81,
+                    K = k, TokenCount = tokenCount, NumTiles = tokenCount >> 3,
+                    BlocksPerTokK = blocksPerTokK, BlocksPerTok0 = blocksPerTok0
+                };
+                var qThreads = (p8k != null || p81 != null) ? Math.Min(threads, Math.Max(1, tokenCount >> 3)) : Math.Min(threads, tokenCount);
+                pool.RunOwned(qThreads, &QuantBatchWorker, &qt);
             }
 
             var totalRows = m0 + m1 + m2 + m3;
-            var chunk = tokenCount < PackedGemm.MinTokens ? 32 : 16;
-            var rows0 = RowsFor(w0, tokenCount);
-            var rows1 = RowsFor(w1, tokenCount);
-            var rows2 = RowsFor(w2, tokenCount);
-            var rows3 = RowsFor(w3, tokenCount);
+            const int chunk = 16;
             var task = new FusedMatMul4Task
             {
-                W0 = rows0.Ptr, Rb0 = rows0.RowBytes, T0 = rows0.Type, M0 = m0, Out0 = out0,
-                W1 = rows1.Ptr, Rb1 = rows1.RowBytes, T1 = rows1.Type, M1 = m1, Out1 = out1,
-                W2 = rows2.Ptr, Rb2 = rows2.RowBytes, T2 = rows2.Type, M2 = m2, Out2 = out2,
-                W3 = rows3.Ptr, Rb3 = rows3.RowBytes, T3 = rows3.Type, M3 = m3, Out3 = out3,
+                W0 = w0.DataPointer, Rb0 = w0.RowBytes, T0 = w0.Type, M0 = m0, Out0 = out0,
+                W1 = w1.DataPointer, Rb1 = w1.RowBytes, T1 = w1.Type, M1 = m1, Out1 = out1,
+                W2 = w2.DataPointer, Rb2 = w2.RowBytes, T2 = w2.Type, M2 = m2, Out2 = out2,
+                W3 = w3.DataPointer, Rb3 = w3.RowBytes, T3 = w3.Type, M3 = m3, Out3 = out3,
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, K = k, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = chunk, NextRow = 0
             };
@@ -1326,8 +1265,8 @@ public static unsafe partial class CpuTensorOps
         return 0.5f * g * (1f + MathF.Tanh(Sqrt2OverPi * g * (1f + Coeff * g * g))) * u;
     }
 
-    /// <summary>Gate, up and activation of token <paramref name="t"/> of a small batch for rows [r0, r1).</summary>
-    private static void ComputeGateUpTokenRows(ref FusedGateUpTask s, int t, int r0, int r1, int prefetchEnd)
+    /// <summary>Gate, up and activation of token <paramref name="t"/> of a small batch for rows [r0, r1). Row r goes to outAct[r].</summary>
+    private static void ComputeGateUpTokenRows(ref FusedGateUpTask s, int t, float* outAct, int r0, int r1, int prefetchEnd)
     {
         var k = s.K;
         var isGelu = s.IsGelu;
@@ -1338,7 +1277,6 @@ public static unsafe partial class CpuTensorOps
         var x = s.XBatch + (long)t * k;
         var q8k = s.Q8K == null ? null : s.Q8K + (long)t * s.BlocksPerTokK;
         var q81 = s.Q81 == null ? null : s.Q81 + (long)t * s.BlocksPerTok0;
-        var outAct = s.OutAct + (long)t * s.M;
         float* gBuf = stackalloc float[8];
         float* uBuf = stackalloc float[8];
         if (InterleavedMatVec.IsTagged(s.TGate))
@@ -1440,15 +1378,6 @@ public static unsafe partial class CpuTensorOps
 
     private static void ComputeFusedGateUpRange(ref FusedGateUpTask s, int r0, int r1)
     {
-        if (s.TokenCount < PackedGemm.MinTokens)
-        {
-            var group = s.TokenCount == 1 ? r1 - r0 : SmallBatchRowGroup;
-            for (var r = r0; r < r1; r += group)
-                for (var t = 0; t < s.TokenCount; t++)
-                    ComputeGateUpTokenRows(ref s, t, r, Math.Min(r1, r + group), prefetchEnd: t == 0 ? r1 : 0);
-            return;
-        }
-
         var k = s.K;
         var isGelu = s.IsGelu;
         var wGate = s.WGate;
@@ -1782,35 +1711,42 @@ public static unsafe partial class CpuTensorOps
                 if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
                 if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
                 QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
-            }
-            else
-            {
-                var sameAndPack = wGate.Type == wUp.Type && SupportsPackedPanel(wGate.Type);
-                AllocateQuantScratch(pool, needsQ8K, needsQ81, sameAndPack, sameAndPack, tokenCount, blocksPerTokK, blocksPerTok0,
-                    out q8k, out q81, out p8k, out p81);
-
-                if (q8k != null || q81 != null || p8k != null || p81 != null)
+                // The unit reads both matrices in the same layout.
+                var interleaved = HasInterleaved(wGate) && HasInterleaved(wUp);
+                var rowsGate = new WeightRows(wGate, interleaved);
+                var rowsUp = new WeightRows(wUp, interleaved);
+                var small = new FusedGateUpTask
                 {
-                    var qt = new QuantBatchTask
-                    {
-                        XBatch = xBatch, Q8K = q8k, Q81 = q81, P8K = p8k, P81 = p81,
-                        K = k, TokenCount = tokenCount, NumTiles = tokenCount >> 3,
-                        BlocksPerTokK = blocksPerTokK, BlocksPerTok0 = blocksPerTok0
-                    };
-                    var qThreads = (p8k != null || p81 != null) ? Math.Min(threads, Math.Max(1, tokenCount >> 3)) : Math.Min(threads, tokenCount);
-                    pool.RunOwned(qThreads, &QuantBatchWorker, &qt);
-                }
+                    WGate = rowsGate.Ptr, RbGate = rowsGate.RowBytes, TGate = rowsGate.Type,
+                    WUp = rowsUp.Ptr, RbUp = rowsUp.RowBytes, TUp = rowsUp.Type,
+                    XBatch = xBatch, Q81 = q81, Q8K = q8k, OutAct = outAct, K = k, M = m, TokenCount = tokenCount,
+                    BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = SmallBatchUnitRows, IsGelu = isGelu
+                };
+                pool.RunUnitsOwned(threads, (m + SmallBatchUnitRows - 1) / SmallBatchUnitRows, &ComputeGateUpUnit, &CommitGateUpUnit, ref small, GateUpReadsOnlyQuantized(small));
+                return;
             }
 
-            var chunk = tokenCount < PackedGemm.MinTokens ? 32 : 16;
-            // The worker reads both matrices in the same layout.
-            var interleaved = tokenCount < PackedGemm.MinTokens && HasInterleaved(wGate) && HasInterleaved(wUp);
-            var rowsGate = new WeightRows(wGate, interleaved);
-            var rowsUp = new WeightRows(wUp, interleaved);
+            var sameAndPack = wGate.Type == wUp.Type && SupportsPackedPanel(wGate.Type);
+            AllocateQuantScratch(pool, needsQ8K, needsQ81, sameAndPack, sameAndPack, tokenCount, blocksPerTokK, blocksPerTok0,
+                out q8k, out q81, out p8k, out p81);
+
+            if (q8k != null || q81 != null || p8k != null || p81 != null)
+            {
+                var qt = new QuantBatchTask
+                {
+                    XBatch = xBatch, Q8K = q8k, Q81 = q81, P8K = p8k, P81 = p81,
+                    K = k, TokenCount = tokenCount, NumTiles = tokenCount >> 3,
+                    BlocksPerTokK = blocksPerTokK, BlocksPerTok0 = blocksPerTok0
+                };
+                var qThreads = (p8k != null || p81 != null) ? Math.Min(threads, Math.Max(1, tokenCount >> 3)) : Math.Min(threads, tokenCount);
+                pool.RunOwned(qThreads, &QuantBatchWorker, &qt);
+            }
+
+            const int chunk = 16;
             var task = new FusedGateUpTask
             {
-                WGate = rowsGate.Ptr, RbGate = rowsGate.RowBytes, TGate = rowsGate.Type,
-                WUp = rowsUp.Ptr, RbUp = rowsUp.RowBytes, TUp = rowsUp.Type,
+                WGate = wGate.DataPointer, RbGate = wGate.RowBytes, TGate = wGate.Type,
+                WUp = wUp.DataPointer, RbUp = wUp.RowBytes, TUp = wUp.Type,
                 XBatch = xBatch, Q81 = q81, Q8K = q8k, P81 = p81, P8K = p8k, OutAct = outAct,
                 K = k, M = m, TokenCount = tokenCount,
                 BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK,

@@ -62,6 +62,7 @@ public sealed unsafe class SmallBatchDecodeTests
 
         public void Dispose()
         {
+            CpuWorkerPool.Shared.WaitForLateWorkers();
             if (Info.Interleaved != null) NativeMemory.AlignedFree(Info.Interleaved);
             Info.Interleaved = null;
             _pin.Free();

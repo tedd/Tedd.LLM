@@ -296,6 +296,7 @@ public sealed class LlmWeights : IDisposable
             _disposed = true;
             foreach (var tensor in _interleaved) tensor.Interleaved = null;
             _interleaved.Clear();
+            CpuWorkerPool.Shared.WaitForLateWorkers();
             NativeMemory.AlignedFree(_interleavedMemory);
             _interleavedMemory = null;
         }
