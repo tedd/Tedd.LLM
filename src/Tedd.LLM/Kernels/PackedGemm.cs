@@ -1,7 +1,7 @@
 // Purpose: row-interleaved quantized GEMM for prefill and batched decode on AVX2+FMA CPUs.
 // Responsibilities: quantize the activations, pack 16 weight rows at a time into u8 panels, and run 16-row x 1..4-token micro-kernels for Q4_K, Q5_K, Q6_K, Q4_0, Q5_0 and Q8_0.
 // Design intent: every SIMD lane belongs to one weight row, so the inner loop has no horizontal reductions (SIMD-09) and stays in int16 for as long as the weight width permits (SIMD-10).
-// Weights are packed just in time into an L1-sized buffer. The mapped GGUF stays the only copy of the model.
+// Weights are packed just in time into an L1-sized buffer, from the interleaved panels of decode when the tensor has them, else from the GGUF rows.
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -20,8 +20,15 @@ internal unsafe struct GemmProjection(GgmlType type, byte* w, long rowBytes, int
     public float* Out = output;
     public float* Bias = bias;
 
+    /// <summary>The same weights as panels of <see cref="InterleavedMatVec"/>, or null. PanelBytes is the size of one panel of 8 rows.</summary>
+    public byte* Panels;
+    public long PanelBytes;
+
     public static GemmProjection From(GgufTensorInfo w, float* output, float* bias = null) =>
-        new(w.Type, w.DataPointer, w.RowBytes, checked((int)w.Ne1), output, bias);
+        new(w.Type, w.DataPointer, w.RowBytes, checked((int)w.Ne1), output, bias) { Panels = w.Interleaved, PanelBytes = w.InterleavedRowBytes * InterleavedMatVec.Rows };
+
+    /// <summary>The two interleaved panels of the 16-row group at <paramref name="row"/>, or null when the group must use the GGUF rows.</summary>
+    public readonly byte* PanelsOf(int row) => Panels != null && row + PackedGemm.Rows <= M ? Panels + row / InterleavedMatVec.Rows * PanelBytes : null;
 }
 
 internal enum GemmActivation { None, SwiGlu, GeGlu }
@@ -54,7 +61,7 @@ internal unsafe struct GemmPrologue(float* state, float* residual, float* weight
 }
 
 [SkipLocalsInit]
-internal static unsafe class PackedGemm
+internal static unsafe partial class PackedGemm
 {
     /// <summary>Rows per panel.</summary>
     internal const int Rows = 16;
@@ -305,9 +312,10 @@ internal static unsafe class PackedGemm
         // The 16 rows of a panel are 16 short streams, which the hardware prefetcher does not follow. Without software prefetch, packing waits for
         // DRAM for most of its time. Between kernel calls, fetch the weights of the next block into L2, a few lines at a time.
         var kernelCalls = (j.Tokens + 3) / 4;
-        if (!warm) new WeightPrefetch(p, r0, 0, Math.Min(BlockCols, j.K)).Advance(int.MaxValue);
+        if (!warm) new WeightPrefetch(p, r0, j.K, 0).Advance(int.MaxValue);
         var rows = Math.Min(Rows, p->M - r0);
         var w = p->W + r0 * p->RowBytes;
+        var panels = p->PanelsOf(r0);
         var isK = IsK(p->Type);
         for (var t = 0; t < j.Tokens; t++)
         {
@@ -318,12 +326,13 @@ internal static unsafe class PackedGemm
         for (var c = 0; c < j.K; c += BlockCols)
         {
             var cols = Math.Min(BlockCols, j.K - c);
-            Pack(p->Type, w, p->RowBytes, rows, c, cols, panel);
+            if (panels != null) PackInterleaved(p->Type, panels, p->PanelBytes, j.K, c, cols, panel);
+            else Pack(p->Type, w, p->RowBytes, rows, c, cols, panel);
             var q = (isK ? j.QK : j.QB) + c;
             var meta = isK ? j.MetaK + c / 256 * KMetaBytes : j.MetaB + c / 32 * BMetaBytes;
             var metaStride = isK ? j.MetaKStride : j.MetaBStride;
-            var next = c + BlockCols < j.K ? new WeightPrefetch(p, r0, c + BlockCols, Math.Min(BlockCols, j.K - c - BlockCols))
-                : nextP != null ? new WeightPrefetch(nextP, nextRow, 0, Math.Min(BlockCols, j.K)) : default;
+            var next = c + BlockCols < j.K ? new WeightPrefetch(p, r0, j.K, c + BlockCols)
+                : nextP != null ? new WeightPrefetch(nextP, nextRow, j.K, 0) : default;
             var linesPerCall = next.Lines / kernelCalls + 1;
             var t = 0;
             for (; t <= j.Tokens - 4; t += 4)
@@ -350,7 +359,7 @@ internal static unsafe class PackedGemm
         }
     }
 
-    /// <summary>Incremental L2 prefetch of one weight block: a range of columns of up to 16 rows.</summary>
+    /// <summary>Incremental L2 prefetch of one weight block: up to 1024 columns of up to 16 rows, as 16 row segments or as 2 panel segments.</summary>
     private struct WeightPrefetch
     {
         private byte* _row, _line;
@@ -358,14 +367,30 @@ internal static unsafe class PackedGemm
         private int _rowsLeft;
         public readonly int Lines;
 
-        public WeightPrefetch(GemmProjection* p, int row, int col, int cols)
+        public WeightPrefetch(GemmProjection* p, int row, int k, int col)
         {
-            var blockSize = GgmlTypeInfo.BlockSize(p->Type);
-            var typeSize = GgmlTypeInfo.TypeSize(p->Type);
-            _rowBytes = p->RowBytes;
-            _segmentBytes = cols / blockSize * typeSize;
-            _rowsLeft = Math.Min(Rows, p->M - row);
-            _row = p->W + row * _rowBytes + col / blockSize * typeSize;
+            var cols = Math.Min(BlockCols, k - col);
+            var panels = p->PanelsOf(row);
+            if (panels != null)
+            {
+                // The first block also fetches the scales of all columns, which are at the start of the panel.
+                var (columns, vectorBytes, scales) = InterleavedMatVec.Shape(p->Type);
+                var vectors = InterleavedMatVec.ScaleBytes(k / columns, scales);
+                var start = col == 0 ? 0 : vectors + col / columns * vectorBytes;
+                _rowBytes = p->PanelBytes;
+                _segmentBytes = (col + cols == k ? p->PanelBytes : vectors + (col + cols) / columns * vectorBytes) - start;
+                _rowsLeft = Rows / InterleavedMatVec.Rows;
+                _row = panels + start;
+            }
+            else
+            {
+                var blockSize = GgmlTypeInfo.BlockSize(p->Type);
+                var typeSize = GgmlTypeInfo.TypeSize(p->Type);
+                _rowBytes = p->RowBytes;
+                _segmentBytes = cols / blockSize * typeSize;
+                _rowsLeft = Math.Min(Rows, p->M - row);
+                _row = p->W + row * _rowBytes + col / blockSize * typeSize;
+            }
             if (_segmentBytes == _rowBytes)
             {
                 // The block covers full rows, so the rows are one contiguous range.
@@ -603,32 +628,39 @@ internal static unsafe class PackedGemm
     {
         PackFloats(w, rowBytes, (float*)dst, fp16);
         PackFloats(w + 2, rowBytes, (float*)dst + 16, fp16);
-        var mask3F = Vector256.Create((byte)0x3F);
-        var mask0F = Vector256.Create((byte)0x0F);
-        var mask30 = Vector256.Create((byte)0x30);
         for (var half = 0; half < 2; half++)
         {
             Transpose4(w + half * 8 * rowBytes, rowBytes, out _, out var u0, out var u1, out var u2);
-            var scales0 = Avx2.And(u0, mask3F);
-            var scales1 = Avx2.Or(Avx2.And(u2, mask0F), Avx2.And(Avx2.ShiftRightLogical(u0.AsUInt16(), 2).AsByte(), mask30));
-            var mins0 = Avx2.And(u1, mask3F);
-            var mins1 = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(u2.AsUInt16(), 4).AsByte(), mask0F), Avx2.And(Avx2.ShiftRightLogical(u1.AsUInt16(), 2).AsByte(), mask30));
-            var o = dst + KScales + half * 32;
-            for (var i = 0; i < 4; i++)
-            {
-                // Byte i of each row as an int16 pair (s, s).
-                var pick = Avx2.Or(Vector256.Create(0x80008000u).AsByte(), Avx2.Add(RowDwords, Vector256.Create((uint)(i | i << 16)).AsByte()));
-                Avx.Store(o + i * 64, Avx2.Shuffle(scales0, pick));
-                Avx.Store(o + i * 64 + 256, Avx2.Shuffle(scales1, pick));
-            }
-            o = dst + KMins + half * 32;
-            for (var i = 0; i < 2; i++)
-            {
-                // Bytes 2i and 2i + 1 of each row as an int16 pair.
-                var pick = Avx2.Or(Vector256.Create(0x80008000u).AsByte(), Avx2.Add(RowDwords, Vector256.Create((uint)(2 * i | (2 * i + 1) << 16)).AsByte()));
-                Avx.Store(o + i * 64, Avx2.Shuffle(mins0, pick));
-                Avx.Store(o + i * 64 + 128, Avx2.Shuffle(mins1, pick));
-            }
+            PackKScales(u0, u1, u2, dst + half * 32);
+        }
+    }
+
+    /// <summary>The 12 bytes of 6-bit scales and mins of 8 rows (dword i of each row in u_i) as int16 pairs.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PackKScales(Vector256<byte> u0, Vector256<byte> u1, Vector256<byte> u2, byte* dst)
+    {
+        var mask3F = Vector256.Create((byte)0x3F);
+        var mask0F = Vector256.Create((byte)0x0F);
+        var mask30 = Vector256.Create((byte)0x30);
+        var scales0 = Avx2.And(u0, mask3F);
+        var scales1 = Avx2.Or(Avx2.And(u2, mask0F), Avx2.And(Avx2.ShiftRightLogical(u0.AsUInt16(), 2).AsByte(), mask30));
+        var mins0 = Avx2.And(u1, mask3F);
+        var mins1 = Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(u2.AsUInt16(), 4).AsByte(), mask0F), Avx2.And(Avx2.ShiftRightLogical(u1.AsUInt16(), 2).AsByte(), mask30));
+        var o = dst + KScales;
+        for (var i = 0; i < 4; i++)
+        {
+            // Byte i of each row as an int16 pair (s, s).
+            var pick = Avx2.Or(Vector256.Create(0x80008000u).AsByte(), Avx2.Add(RowDwords, Vector256.Create((uint)(i | i << 16)).AsByte()));
+            Avx.Store(o + i * 64, Avx2.Shuffle(scales0, pick));
+            Avx.Store(o + i * 64 + 256, Avx2.Shuffle(scales1, pick));
+        }
+        o = dst + KMins;
+        for (var i = 0; i < 2; i++)
+        {
+            // Bytes 2i and 2i + 1 of each row as an int16 pair.
+            var pick = Avx2.Or(Vector256.Create(0x80008000u).AsByte(), Avx2.Add(RowDwords, Vector256.Create((uint)(2 * i | (2 * i + 1) << 16)).AsByte()));
+            Avx.Store(o + i * 64, Avx2.Shuffle(mins0, pick));
+            Avx.Store(o + i * 64 + 128, Avx2.Shuffle(mins1, pick));
         }
     }
 
@@ -684,10 +716,10 @@ internal static unsafe class PackedGemm
                     for (var c = 0; c < 4; c++, p += 32, o += 1024)
                     {
                         Transpose4(p, rowBytes, out var v0, out var v1, out var v2, out var v3);
-                        StoreQ5K(o, v0, h0);
-                        StoreQ5K(o + 64, v1, h1);
-                        StoreQ5K(o + 128, v2, h2);
-                        StoreQ5K(o + 192, v3, h3);
+                        StoreNibblesBit4(o, 512, v0, h0);
+                        StoreNibblesBit4(o + 64, 512, v1, h1);
+                        StoreNibblesBit4(o + 128, 512, v2, h2);
+                        StoreNibblesBit4(o + 192, 512, v3, h3);
                         // The next 32 columns use the next two high bits.
                         h0 = Avx2.ShiftRightLogical(h0.AsUInt16(), 2).AsByte();
                         h1 = Avx2.ShiftRightLogical(h1.AsUInt16(), 2).AsByte();
@@ -699,14 +731,14 @@ internal static unsafe class PackedGemm
         }
     }
 
-    /// <summary>Low and high nibbles of v with bit 0 and bit 1 of h as their fifth bit.</summary>
+    /// <summary>Store the low nibbles of v at o and its high nibbles at (o + distance), with bit 0 and bit 1 of h as their fifth bit.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreQ5K(byte* o, Vector256<byte> v, Vector256<byte> h)
+    private static void StoreNibblesBit4(byte* o, int distance, Vector256<byte> v, Vector256<byte> h)
     {
         var mask = Vector256.Create((byte)0x0F);
         var bit4 = Vector256.Create((byte)0x10);
         Avx.Store(o, Avx2.Or(Avx2.And(v, mask), Avx2.And(Avx2.ShiftLeftLogical(h.AsUInt16(), 4).AsByte(), bit4)));
-        Avx.Store(o + 512, Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), mask), Avx2.And(Avx2.ShiftLeftLogical(h.AsUInt16(), 3).AsByte(), bit4)));
+        Avx.Store(o + distance, Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), mask), Avx2.And(Avx2.ShiftLeftLogical(h.AsUInt16(), 3).AsByte(), bit4)));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

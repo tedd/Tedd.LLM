@@ -268,6 +268,21 @@ public sealed unsafe class SmallBatchDecodeTests
                 for (var t = 0; t < MaxBatch; t++) CpuTensorOps.MatMul4(q.Info, kw.Info, v.Info, last.Info, px + t * k, e0 + t * mQ, e1 + t * mK, e2 + t * mV, e3 + t * m4, 1, threads);
                 for (var n = 2; n <= MaxBatch; n++) { CpuTensorOps.MatMul4(q.Info, kw.Info, v.Info, last.Info, px, a0, a1, a2, a3, n, threads); Check(n, 4, $"4 projections threads={threads}"); }
 
+                // The packed GEMM of larger batches reads the panels in groups of 16 rows. 200 rows leave a group of 8, which uses the GGUF rows.
+                using (var rowsOnly = new Matrix(type, mQ, k, 1))
+                {
+                    const int Large = 11;
+                    var xl = RandomActivations(Large, k, 7);
+                    var fromRows = new float[Large * mQ];
+                    var fromPanels = new float[Large * mQ];
+                    fixed (float* pl = xl, pr = fromRows, pp = fromPanels)
+                    {
+                        CpuTensorOps.MatMul(rowsOnly.Info, pl, pr, Large, threads, pb);
+                        CpuTensorOps.MatMul(q.Info, pl, pp, Large, threads, pb);
+                    }
+                    Assert.True(SameBits(fromRows, fromPanels), $"{type} batch of {Large} threads={threads}");
+                }
+
                 foreach (var gelu in new[] { false, true })
                 {
                     for (var t = 0; t < MaxBatch; t++) CpuTensorOps.MatMulFusedGateUpAct(q.Info, q.Info, px + t * k, e0 + t * mQ, 1, gelu, threads);

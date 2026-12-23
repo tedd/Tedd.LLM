@@ -32,7 +32,7 @@ internal static unsafe class InterleavedMatVec
         };
 
     /// <summary>Columns of a block, vector bytes of 8 blocks, and half-precision values of a block.</summary>
-    private static (int Columns, int VectorBytes, int Scales) Shape(GgmlType type) => type switch
+    internal static (int Columns, int VectorBytes, int Scales) Shape(GgmlType type) => type switch
     {
         GgmlType.Q4_0 => (32, 128, 1),
         GgmlType.Q5_0 => (32, 160, 1),
@@ -43,7 +43,7 @@ internal static unsafe class InterleavedMatVec
         _ => throw new NotSupportedException(type.ToString())
     };
 
-    private static long ScaleBytes(int blocks, int scales) => ((long)blocks * scales * Rows * sizeof(ushort) + 63) & ~63L;
+    internal static long ScaleBytes(int blocks, int scales) => ((long)blocks * scales * Rows * sizeof(ushort) + 63) & ~63L;
 
     internal static long PanelBytes(GgmlType type, int k)
     {
@@ -222,7 +222,7 @@ internal static unsafe class InterleavedMatVec
 
     /// <summary>8 half-precision values to float, exact for all finite values. Subnormal halves go through an integer conversion, because subnormal float operands are slow on some CPUs.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<float> Halves(ushort* p)
+    internal static Vector256<float> Halves(ushort* p)
     {
         var h = Avx2.ConvertToVector256Int32(p);
         var magnitude = Avx2.And(h, Vector256.Create(0x7FFF));

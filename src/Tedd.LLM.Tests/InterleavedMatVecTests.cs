@@ -66,6 +66,51 @@ public sealed unsafe class InterleavedMatVecTests
     }
 
     [Fact]
+    public void PrefillPanelsAreEqualFromBothLayouts()
+    {
+        var rng = new Random(11);
+        foreach (var type in Types)
+        {
+            foreach (var k in Widths(type))
+            {
+                if (!InterleavedMatVec.Supports(type, k, 16)) return;
+                var rowBytes = GgmlTypeInfo.RowBytes(type, k);
+                var raw = new byte[16 * rowBytes];
+                rng.NextBytes(raw); // All bit patterns of the values and of the integer scales.
+                SetScales(type, raw, i => (ushort)((i & 1) << 15 | rng.Next(0x7C00))); // All finite half-precision values.
+                var panelBytes = InterleavedMatVec.PanelBytes(type, k);
+                var interleaved = (byte*)NativeMemory.AlignedAlloc((nuint)(2 * panelBytes), 64);
+                const int Size = 64 * 1024;
+                var expected = (byte*)NativeMemory.AlignedAlloc(Size, 64);
+                var actual = (byte*)NativeMemory.AlignedAlloc(Size, 64);
+                try
+                {
+                    fixed (byte* w = raw)
+                    {
+                        for (var p = 0; p < 2; p++)
+                            InterleavedMatVec.Interleave(type, w + p * 8 * rowBytes, rowBytes, k, interleaved + p * panelBytes);
+                        for (var col = 0; col < k; col += 1024)
+                        {
+                            new Span<byte>(expected, Size).Fill(0xA5);
+                            new Span<byte>(actual, Size).Fill(0xA5);
+                            var cols = Math.Min(1024, k - col);
+                            PackedGemm.Pack(type, w, rowBytes, 16, col, cols, expected);
+                            PackedGemm.PackInterleaved(type, interleaved, panelBytes, k, col, cols, actual);
+                            Assert.True(new ReadOnlySpan<byte>(expected, Size).SequenceEqual(new ReadOnlySpan<byte>(actual, Size)), $"{type} k={k} col={col}");
+                        }
+                    }
+                }
+                finally
+                {
+                    NativeMemory.AlignedFree(interleaved);
+                    NativeMemory.AlignedFree(expected);
+                    NativeMemory.AlignedFree(actual);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void MatchesTheRowKernels()
     {
         foreach (var type in Types)
