@@ -238,7 +238,7 @@ public static class GenerationRunner
 
             if (decoder != null)
             {
-                decoder.Advance(nextTok, maxGen - step - 1);
+                decoder.Advance(nextTok, maxGen - step - 1, sampler.AcceptedTokens());
                 continue;
             }
             singleTok[0] = nextTok;

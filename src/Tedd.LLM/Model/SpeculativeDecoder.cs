@@ -59,9 +59,10 @@ public sealed class SpeculativeDecoder
 
     /// <summary>
     /// Append the token that the caller chose and update <see cref="Logits"/>. The caller will use the logits of at most <paramref name="remaining"/> positions,
-    /// including this one, thus the sequence never becomes longer than without speculation.
+    /// including this one, thus the sequence never becomes longer than without speculation. If a grammar permits only a few tokens after this one, give them in
+    /// <paramref name="accepted"/>: the other logits are then not computed, or not useful. An empty list permits all tokens.
     /// </summary>
-    public void Advance(int token, int remaining)
+    public void Advance(int token, int remaining, ReadOnlySpan<int> accepted = default)
     {
         _drafter.Append(token);
         if (_position + 1 < _batchLength && _batch[_position + 1] == token)
@@ -74,6 +75,8 @@ public sealed class SpeculativeDecoder
         RemoveUnusedTokens();
         _batch[0] = token;
         var drafted = _drafter.Draft(_batch.AsSpan(1, Math.Clamp(remaining - 1, 0, _batch.Length - 1)), FixedCost ?? Math.Max(_cost, MinCost));
+        // The caller cannot choose a draft that the grammar rejects.
+        if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
         // The logits after an end-of-generation token are never used.
         for (var i = 1; i <= drafted; i++)
             if (_engine.Weights.Tokenizer.IsEndOfGeneration(_batch[i])) drafted = i - 1;
@@ -85,7 +88,8 @@ public sealed class SpeculativeDecoder
         if (drafted == 0)
         {
             _logits = _singleLogits;
-            _engine.ForwardTokens(_seq, _batch.AsSpan(0, 1), _logits, computeLogits: true);
+            _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, accepted);
+            if (!accepted.IsEmpty) return; // Shorter than a complete pass, thus not a measure for the cost of a draft.
         }
         else
         {
