@@ -39,6 +39,12 @@ public sealed class LlmLayerKvCache : IDisposable
 
     public int CapacityTokens { get; private set; }
 
+    /// <summary>The array of the key rows, independent of <see cref="Type"/>.</summary>
+    internal Array KArray => Type == KvCacheType.F16 ? _k16 : _k;
+
+    /// <summary>The array of the value rows, independent of <see cref="Type"/>.</summary>
+    internal Array VArray => Type == KvCacheType.F16 ? _v16 : _v;
+
     /// <summary>First byte of the key rows, for pinning independent of <see cref="Type"/>.</summary>
     internal ref byte KData => ref DataOf(_k, _k16);
 

@@ -714,7 +714,7 @@ public sealed unsafe class LlmEngine : IDisposable
             {
                 CpuTensorOps.GqaAttentionBatch(
                     qPtr, kCachePtr, vCachePtr, kvLayer.Type, attnOutPtr,
-                    nHeads, nKvHeads, headDim, startPos, nTok, startPos + nTok, swaWindow, scale, threads, kvLayer.Layout);
+                    nHeads, nKvHeads, headDim, startPos, nTok, startPos + nTok, swaWindow, scale, threads, kvLayer.Layout, [kvLayer.KArray, kvLayer.VArray]);
             }
         }
 
@@ -781,10 +781,11 @@ public sealed unsafe class LlmEngine : IDisposable
                 CpuTensorOps.MatMul(layer.AttnQ, normPtr, qOut, bCount, threads, qBias);
             }
 
-            const int MaxPinChunk = 32;
+            const int MaxPinChunk = CpuTensorOps.MaxKvSources;
             var kCaches = stackalloc byte*[MaxPinChunk];
             var vCaches = stackalloc byte*[MaxPinChunk];
             var kvTypes = stackalloc KvCacheType[MaxPinChunk];
+            var arrays = new KvArrays();
             for (var b0 = 0; b0 < bCount; b0 += MaxPinChunk)
             {
                 var kRows = hasOwnKv ? kPtr + (long)b0 * kvDim : null;
@@ -796,29 +797,37 @@ public sealed unsafe class LlmEngine : IDisposable
                     KNormW = layer.AttnKNorm != null ? (float*)layer.AttnKNorm.DataPointer : null,
                     Cos = cosPtr, Sin = sinPtr, RopeMode = _hp.RopeMode, Gated = isQwen35, NormalizeV = isGemma4,
                     Heads = nHeads, KvHeads = nKvHeads, HeadDim = headDim, RotDim = rotDim, Window = swaWindow, Eps = _hp.RmsNormEps, Scale = scale
-                }, threads);
+                }, threads, arrays);
             }
         }
 
         CpuTensorOps.MatMul(layer.AttnO, attnOutPtr, projPtr, bCount, threads);
     }
 
-    // Pins the KV rows of all sequences, then runs their attention in one dispatch.
-    private static void RunLockstepAttentionPinned(IReadOnlyList<LlmSequenceState> seqs, int kvLayer, int seqOffset, int localIdx, int count, in LockstepAttentionArgs args, int threads)
+    [InlineArray(2 * CpuTensorOps.MaxKvSources)]
+    private struct KvArrays
+    {
+        private Array _first;
+    }
+
+    // Pins the KV rows of all sequences, then runs their attention.
+    private static void RunLockstepAttentionPinned(IReadOnlyList<LlmSequenceState> seqs, int kvLayer, int seqOffset, int localIdx, int count, in LockstepAttentionArgs args, int threads, Span<Array> arrays)
     {
         if (localIdx == count)
         {
-            CpuTensorOps.LockstepAttention(args, count, threads);
+            CpuTensorOps.LockstepAttention(args, count, threads, arrays[..(2 * count)]);
             return;
         }
         var kv = seqs[seqOffset + localIdx].KvLayers[kvLayer];
+        arrays[2 * localIdx] = kv.KArray;
+        arrays[2 * localIdx + 1] = kv.VArray;
         fixed (byte* k = &kv.KData)
         fixed (byte* v = &kv.VData)
         {
             args.KCaches[localIdx] = k;
             args.VCaches[localIdx] = v;
             args.KvTypes[localIdx] = kv.Type;
-            RunLockstepAttentionPinned(seqs, kvLayer, seqOffset, localIdx + 1, count, args, threads);
+            RunLockstepAttentionPinned(seqs, kvLayer, seqOffset, localIdx + 1, count, args, threads, arrays);
         }
     }
 

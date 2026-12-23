@@ -1,7 +1,8 @@
 // Purpose: attention of decode and of small or unusual prefill batches: query heads against the K and V rows of the KV cache.
-// Responsibilities: scores, softmax and weighted sums for a group of query heads that share one KV head, and the dispatch of these groups for successive tokens of one sequence.
-// Design intent: each K and V row is read once per group, in storage order. All callers use the same kernel, thus the result does not depend on the batch size, the threads,
-// the grouping of the heads or the row layout. FP16 rows are decoded and then use the same arithmetic.
+// Responsibilities: scores, softmax and weighted sums of one block of positions for the queries that share a KV head, the division into these units, and the sum of the blocks.
+// Design intent: a unit reads its K and V rows once for all its queries, in storage order, and has a small private result. Thus the workers can share the positions of a long
+// context, and the pool can repeat the unit of a late worker. The blocks have fixed positions and all callers use the same kernels, so the result does not depend on the batch
+// size, the threads, the division into units or the row layout. FP16 rows are decoded and then use the same arithmetic.
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -17,71 +18,277 @@ public static unsafe partial class CpuTensorOps
     // Rows per step of the V kernel. Contiguous rows: 8 KB of one head with HeadDim 128. Plain rows: 8, because rows that are 4 KB apart share one 8-way L1 set.
     private const int ValueRows = 16, PlainValueRows = 8;
 
-    /// <summary>One token of one sequence against the positions [StartPos, EndPos).</summary>
+    /// <summary>Positions of one unit: 128 KB of K and the same of V for an FP32 head with HeadDim 128. A block starts at a multiple of this number.</summary>
+    private const int AttentionBlock = 256;
+
+    // The K kernel writes complete groups of scores, thus up to 3 past the end, and the softmax reads complete vectors.
+    private const int BlockStride = AttentionBlock + 8;
+
+    /// <summary>Largest number of queries in a unit: it bounds the scores on the stack.</summary>
+    private const int MaxUnitQueries = 12;
+
+    /// <summary>Largest number of query tokens in one dispatch. It bounds the size of the results.</summary>
+    private const int MaxQueryTokens = 8;
+
+    /// <summary>Largest number of sequences in one dispatch.</summary>
+    internal const int MaxKvSources = 32;
+
+    /// <summary>The KV rows of one sequence. Each of its query tokens attends to the positions up to its own.</summary>
+    private struct KvSource
+    {
+        public byte* K, V;
+        public KvCacheType Type;
+        public int StartPos; // Position of the first query token
+        public int FirstBlock, Blocks; // Blocks that hold the attended positions of all query tokens
+        public int FirstUnit;
+    }
+
+    [InlineArray(MaxKvSources)]
+    private struct KvSources
+    {
+        private KvSource _first;
+    }
+
+    /// <summary>Successive query tokens of one sequence, or one query token of each of several sequences. A query is one head of one token.</summary>
     private struct KvAttentionTask
     {
-        public float* Q, Out; // [query head][HeadDim]
-        public byte* KCache, VCache;
-        public KvCacheType KvType;
+        public float* Queries; // [source][KV head][token][head of the KV head][HeadDim]
+        public float* Results; // [unit][ResultStride]
         public KvLayout Layout;
-        public int HeadsPerKv, StartPos, EndPos;
+        public int HeadsPerKv, Tokens, KvLen, Window;
         public float Scale;
+        public int Count; // Used sources
+        public int Groups; // Groups of the queries that share a KV head
+        public int ResultStride;
+        public KvSources Sources; // The last field: the pool copies only the used part.
+
+        public readonly int QueriesPerKv => HeadsPerKv * Tokens;
+        public readonly int UnitsPerBlock => Layout.KvHeads * Groups;
+        public readonly int UsedBytes => sizeof(KvAttentionTask) - (MaxKvSources - Count) * sizeof(KvSource);
+        public readonly long QueryFloats => (long)Count * Layout.KvHeads * QueriesPerKv * Layout.HeadDim;
+
+        /// <summary>Divide the work into units and return their number.</summary>
+        public int SetUnits(int threads)
+        {
+            var blocks = 0;
+            for (var i = 0; i < Count; i++)
+            {
+                ref var kv = ref Sources[i];
+                kv.FirstBlock = (Window > 0 ? Math.Max(0, kv.StartPos - Window + 1) : 0) / AttentionBlock;
+                kv.Blocks = Math.Max(0, (Math.Min(kv.StartPos + Tokens, KvLen) + AttentionBlock - 1) / AttentionBlock - kv.FirstBlock);
+                kv.FirstUnit = blocks;
+                blocks += kv.Blocks;
+            }
+
+            // Each group reads the K and V rows again. Thus use only as many groups as the results and the threads need.
+            var resultFloats = Layout.HeadDim + 2;
+            var maxCount = Math.Min(MaxUnitQueries, CpuWorkerPool.MaxUnitResultBytes / (resultFloats * sizeof(float)));
+            if (maxCount == 0) throw new NotSupportedException($"An attention head of size {Layout.HeadDim} is not supported.");
+            Groups = (QueriesPerKv + maxCount - 1) / maxCount;
+            if (threads > 1)
+            {
+                var unitsPerGroup = Math.Max(1, blocks * Layout.KvHeads);
+                Groups = Math.Max(Groups, Math.Min((threads + unitsPerGroup - 1) / unitsPerGroup, (QueriesPerKv + 2) / 3));
+                if (unitsPerGroup * Groups < 4) Groups = Math.Min(QueriesPerKv, (unitsPerGroup + 3) / unitsPerGroup);
+            }
+            for (var i = 0; i < Count; i++) Sources[i].FirstUnit *= UnitsPerBlock;
+            ResultStride = (QueriesPerKv + Groups - 1) / Groups * resultFloats;
+            return blocks * UnitsPerBlock;
+        }
+
+        public readonly int GroupStart(int group) => group * QueriesPerKv / Groups;
+
+        /// <summary>Positions of a block that query token <paramref name="token"/> attends to.</summary>
+        public readonly void GetRange(in KvSource kv, int token, int block, out int from, out int to)
+        {
+            var pos = kv.StartPos + token;
+            var start = (kv.FirstBlock + block) * AttentionBlock;
+            from = Math.Max(start, Window > 0 ? pos - Window + 1 : 0);
+            to = Math.Max(from, Math.Min(start + AttentionBlock, Math.Min(pos + 1, KvLen)));
+        }
     }
 
     private static bool HasVectorAttention(int headDim) => Avx2.IsSupported && Fma.IsSupported && headDim % 32 == 0;
 
-    /// <summary>Attention of <paramref name="heads"/> query heads from <paramref name="h0"/> that share one KV head.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void AttendHeads(ref KvAttentionTask s, int h0, int heads)
+    /// <summary>
+    /// One block of positions for a group of queries. The result has, per query, the sum of exp(score - maximum) * V, and after all sums, per query, the sum of
+    /// these weights and the maximum score. The maximum is that of the block, so that no unit waits for another one.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void ComputeAttentionUnit(void* task, int unit, byte* result)
+    {
+        ref var s = ref *(KvAttentionTask*)task;
+        var source = s.Count - 1;
+        while (s.Sources[source].FirstUnit > unit) source--;
+        ref var kv = ref s.Sources[source];
+        unit -= kv.FirstUnit;
+        var block = unit / s.UnitsPerBlock;
+        var kvHead = (unit - block * s.UnitsPerBlock) / s.Groups;
+        var group = unit - block * s.UnitsPerBlock - kvHead * s.Groups;
+        var q0 = s.GroupStart(group);
+        var count = s.GroupStart(group + 1) - q0;
+
+        var headDim = s.Layout.HeadDim;
+        var queries = s.Queries + (((long)source * s.Layout.KvHeads + kvHead) * s.QueriesPerKv + q0) * headDim;
+        var sums = (float*)result;
+        var totals = sums + (long)count * headDim;
+        var weights = stackalloc float[MaxUnitQueries * BlockStride];
+        var vector = HasVectorAttention(headDim);
+        new Span<float>(sums, count * headDim).Clear();
+        for (int q = 0, end; q < count; q = end)
+        {
+            // The queries of several tokens share the rows of most blocks. Only the first and the last block can have a different range per token.
+            var token = (q0 + q) / s.HeadsPerKv;
+            s.GetRange(kv, token, block, out var from, out var to);
+            for (end = (token + 1) * s.HeadsPerKv - q0; end < count; end += s.HeadsPerKv)
+            {
+                s.GetRange(kv, ++token, block, out var nextFrom, out var nextTo);
+                if (nextFrom != from || nextTo != to) break;
+            }
+            end = Math.Min(end, count);
+
+            if (from < to)
+            {
+                if (vector) ScoreKeys(ref s, ref kv, kvHead, from, to, queries + (long)q * headDim, end - q, weights);
+                else ScoreKeysAnyShape(ref s, ref kv, kvHead, from, to, queries + (long)q * headDim, end - q, weights);
+            }
+            for (var i = q; i < end; i++) totals[2 * i] = ExpInPlace(weights + (long)(i - q) * BlockStride, to - from, out totals[2 * i + 1]);
+            if (from < to)
+            {
+                if (vector) SumValues(ref s, ref kv, kvHead, from, to, weights, sums + (long)q * headDim, end - q);
+                else SumValuesAnyShape(ref s, ref kv, kvHead, from, to, weights, sums + (long)q * headDim, end - q);
+            }
+        }
+    }
+
+    private static void CommitAttentionUnit(void* task, int unit, byte* result)
+    {
+        ref var s = ref *(KvAttentionTask*)task;
+        new ReadOnlySpan<float>(result, s.ResultStride).CopyTo(new Span<float>(s.Results + (long)unit * s.ResultStride, s.ResultStride));
+    }
+
+    /// <summary>
+    /// Compute all queries of <paramref name="s"/> and write output [source][token][head][HeadDim]. The caller has divided the work with <see cref="KvAttentionTask.SetUnits"/>
+    /// and owns the pool. Without a pool, the calling thread does everything. <paramref name="caches"/>: the arrays of all K and V rows, if a late worker may read them after this call.
+    /// </summary>
+    private static void RunAttention(CpuWorkerPool pool, ref KvAttentionTask s, int units, int threads, float* output, ReadOnlySpan<Array> caches)
+    {
+        if (pool != null)
+            pool.RunUnitsOwned(threads, units, &ComputeAttentionUnit, &CommitAttentionUnit, ref s, canRepeat: !caches.IsEmpty, caches, s.UsedBytes);
+        else
+            fixed (KvAttentionTask* task = &s)
+                for (var u = 0; u < units; u++) ComputeAttentionUnit(task, u, (byte*)(s.Results + (long)u * s.ResultStride));
+
+        var headDim = s.Layout.HeadDim;
+        var tokenFloats = (long)s.Layout.KvHeads * s.HeadsPerKv * headDim;
+        for (var source = 0; source < s.Count; source++, output += s.Tokens * tokenFloats)
+            for (var kvHead = 0; kvHead < s.Layout.KvHeads; kvHead++)
+                for (var group = 0; group < s.Groups; group++)
+                {
+                    var q0 = s.GroupStart(group);
+                    var count = s.GroupStart(group + 1) - q0;
+                    var blocks = s.Results + (s.Sources[source].FirstUnit + kvHead * (long)s.Groups + group) * s.ResultStride;
+                    for (var q = 0; q < count; q++)
+                    {
+                        var token = (q0 + q) / s.HeadsPerKv;
+                        var head = kvHead * s.HeadsPerKv + (q0 + q - token * s.HeadsPerKv);
+                        SumBlocks(ref s, blocks, s.Sources[source].Blocks, count, q, output + token * tokenFloats + (long)head * headDim);
+                    }
+                }
+    }
+
+    /// <summary>The attention output of one query from the results of its blocks, in ascending order of the positions.</summary>
+    private static void SumBlocks(ref KvAttentionTask s, float* first, int blocks, int count, int q, float* output)
     {
         var headDim = s.Layout.HeadDim;
-        var output = s.Out + (long)h0 * headDim;
-        new Span<float>(output, heads * headDim).Clear();
-        var positions = s.EndPos - s.StartPos;
-        if (positions <= 0) return;
+        var step = (long)s.UnitsPerBlock * s.ResultStride;
+        var totals = first + (long)count * headDim + 2 * q;
+        var max = float.NegativeInfinity;
+        for (var b = 0; b < blocks; b++) max = Math.Max(max, totals[b * step + 1]);
+        new Span<float>(output, headDim).Clear();
+        var total = 0f;
+        for (var b = 0; b < blocks; b++)
+        {
+            var blockMax = totals[b * step + 1];
+            if (blockMax == float.NegativeInfinity) continue; // No position of this block, or no finite score
+            var factor = MathF.Exp(blockMax - max);
+            total += factor * totals[b * step];
+            MulAddInPlace(output, first + b * step + (long)q * headDim, factor, headDim);
+        }
+        ScaleInPlace(output, headDim, total > 0f ? 1f / total : 0f);
+    }
 
-        // The K kernel writes complete groups of scores, thus up to 3 past the end.
-        var stride = (positions + KeyRows + 7) & ~7;
-        var scores = (float*)PackedGemm.ThreadScratch.Get(0, (long)stride * heads * sizeof(float));
-        var kvHead = h0 / s.HeadsPerKv;
-        var q = s.Q + (long)h0 * headDim;
-        var vector = HasVectorAttention(headDim);
-        if (vector) ScoreKeys(ref s, kvHead, q, heads, scores, stride);
-        else ScoreKeysAnyShape(ref s, kvHead, q, heads, scores, stride);
-        for (var j = 0; j < heads; j++) SoftmaxInPlace(scores + (long)j * stride, positions);
-        if (vector) SumValues(ref s, kvHead, scores, stride, output, heads);
-        else SumValuesAnyShape(ref s, kvHead, scores, stride, output, heads);
+    /// <summary>x[i] = exp(x[i] - max) for the first <paramref name="n"/> values. Returns the sum. Reads and writes complete vectors.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float ExpInPlace(float* x, int n, out float max)
+    {
+        max = float.NegativeInfinity;
+        if (n <= 0) return 0f;
+        if (Avx2.IsSupported && Fma.IsSupported)
+        {
+            // Lanes past the end count as minus infinity, and their result is 0.
+            var tail = Avx2.CompareGreaterThan(Vector256.Create(((n - 1) & 7) + 1), Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7)).AsSingle();
+            var last = x + ((n - 1) & ~7);
+            var vMax = Avx.BlendVariable(Vector256.Create(float.NegativeInfinity), Avx.LoadVector256(last), tail);
+            for (var p = x; p < last; p += 8) vMax = Avx.Max(vMax, Avx.LoadVector256(p));
+            var half = Sse.Max(vMax.GetLower(), vMax.GetUpper());
+            half = Sse.Max(half, Sse.MoveHighToLow(half, half));
+            max = Sse.MaxScalar(half, Sse.Shuffle(half, half, 0x55)).ToScalar();
+
+            vMax = Vector256.Create(max);
+            var vSum = Vector256<float>.Zero;
+            for (var p = x; p <= last; p += 8)
+            {
+                var w = GgmlQuant.FastExp256(Avx.Subtract(Avx.LoadVector256(p), vMax));
+                if (p == last) w = Avx.And(w, tail);
+                Avx.Store(p, w);
+                vSum = Avx.Add(vSum, w);
+            }
+            return HorizontalSum256F(vSum);
+        }
+
+        for (var i = 0; i < n; i++) max = Math.Max(max, x[i]);
+        var sum = 0f;
+        for (var i = 0; i < n; i++)
+        {
+            x[i] = MathF.Exp(x[i] - max);
+            sum += x[i];
+        }
+        return sum;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
-    private static void ScoreKeys(ref KvAttentionTask s, int kvHead, float* q, int heads, float* scores, int scoreStride)
+    private static void ScoreKeys(ref KvAttentionTask s, ref KvSource kv, int kvHead, int from, int to, float* q, int queries, float* scores)
     {
         const int Ahead = 2 * KeyRows;
         var layout = s.Layout;
         var headDim = layout.HeadDim;
-        var f16 = s.KvType == KvCacheType.F16;
+        var f16 = kv.Type == KvCacheType.F16;
         var lineElements = f16 ? 32 : 16;
         var elementSize = f16 ? sizeof(ushort) : sizeof(float);
         long step = layout.RowStep;
         var decoded = stackalloc float[f16 ? KeyRows * headDim : 1];
         var scale = Vector128.Create(s.Scale);
-        for (var p = s.StartPos; p < s.EndPos;)
+        for (var p = from; p < to;)
         {
-            var runEnd = layout.RunEnd(p, s.EndPos);
+            var runEnd = layout.RunEnd(p, to);
             var offset = layout.Offset(p, kvHead);
             while (p < runEnd)
             {
                 var n = Math.Min(KeyRows, runEnd - p);
-                // A prefetch past the last position is harmless: a prefetch of an invalid address does not fault.
-                var ahead = s.KCache + (p + Ahead < runEnd ? offset + Ahead * step : layout.Offset(p + Ahead, kvHead)) * elementSize;
-                for (var r = 0; r < KeyRows; r++, ahead += step * elementSize)
-                    for (var d = 0; d < headDim; d += lineElements) Sse.Prefetch0(ahead + d * elementSize);
+                if (p + Ahead < to)
+                {
+                    // A prefetch past the last position is harmless: a prefetch of an invalid address does not fault.
+                    var ahead = kv.K + (p + Ahead < runEnd ? offset + Ahead * step : layout.Offset(p + Ahead, kvHead)) * elementSize;
+                    for (var r = 0; r < KeyRows; r++, ahead += step * elementSize)
+                        for (var d = 0; d < headDim; d += lineElements) Sse.Prefetch0(ahead + d * elementSize);
+                }
 
-                var k0 = (float*)s.KCache + offset;
+                var k0 = (float*)kv.K + offset;
                 var rowStep = step;
                 if (f16)
                 {
-                    for (var r = 0; r < n; r++) GgmlQuant.DecodeFp16Row((ushort*)s.KCache + offset + r * step, decoded + r * headDim, headDim);
+                    for (var r = 0; r < n; r++) GgmlQuant.DecodeFp16Row((ushort*)kv.K + offset + r * step, decoded + r * headDim, headDim);
                     k0 = decoded;
                     rowStep = headDim;
                 }
@@ -89,8 +296,8 @@ public static unsafe partial class CpuTensorOps
                 var k1 = n > 1 ? k0 + rowStep : k0;
                 var k2 = n > 2 ? k0 + 2 * rowStep : k0;
                 var k3 = n > 3 ? k0 + 3 * rowStep : k0;
-                for (var j = 0; j < heads; j++)
-                    Sse.Store(scores + (long)j * scoreStride + (p - s.StartPos), Sse.Multiply(DotRows(q + (long)j * headDim, k0, k1, k2, k3, headDim), scale));
+                for (var j = 0; j < queries; j++)
+                    Sse.Store(scores + (long)j * BlockStride + (p - from), Sse.Multiply(DotRows(q + (long)j * headDim, k0, k1, k2, k3, headDim), scale));
                 p += n;
                 offset += n * step;
             }
@@ -121,27 +328,27 @@ public static unsafe partial class CpuTensorOps
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
-    private static void SumValues(ref KvAttentionTask s, int kvHead, float* weights, int weightStride, float* output, int heads)
+    private static void SumValues(ref KvAttentionTask s, ref KvSource kv, int kvHead, int from, int to, float* weights, float* output, int queries)
     {
         var layout = s.Layout;
         var headDim = layout.HeadDim;
-        var f16 = s.KvType == KvCacheType.F16;
+        var f16 = kv.Type == KvCacheType.F16;
         var maxRows = layout.ChunkShift == 0 ? PlainValueRows : ValueRows;
         long step = layout.RowStep;
         var decoded = stackalloc float[f16 ? maxRows * headDim : 1];
-        for (var p = s.StartPos; p < s.EndPos;)
+        for (var p = from; p < to;)
         {
-            var runEnd = layout.RunEnd(p, s.EndPos);
+            var runEnd = layout.RunEnd(p, to);
             var offset = layout.Offset(p, kvHead);
             while (p < runEnd)
             {
                 var n = Math.Min(maxRows, runEnd - p);
-                var ahead = (p + maxRows < runEnd ? maxRows * step : layout.Offset(p + maxRows, kvHead) - offset);
-                var values = (float*)s.VCache + offset;
+                var ahead = p + maxRows >= to ? 0 : p + maxRows < runEnd ? maxRows * step : layout.Offset(p + maxRows, kvHead) - offset;
+                var values = (float*)kv.V + offset;
                 var rowStep = step;
                 if (f16)
                 {
-                    var src = (ushort*)s.VCache + offset;
+                    var src = (ushort*)kv.V + offset;
                     for (var r = 0; r < n; r++, src += step)
                     {
                         for (var d = 0; d < headDim; d += 32) Sse.Prefetch1(src + ahead + d);
@@ -151,8 +358,8 @@ public static unsafe partial class CpuTensorOps
                     rowStep = headDim;
                     ahead = 0;
                 }
-                for (var j = 0; j < heads; j += 3)
-                    SumRows(values, rowStep, j == 0 ? ahead : 0, n, weights + (long)j * weightStride + (p - s.StartPos), weightStride, output + (long)j * headDim, headDim, Math.Min(3, heads - j));
+                for (var j = 0; j < queries; j += 3)
+                    SumRows(values, rowStep, j == 0 ? ahead : 0, n, weights + (long)j * BlockStride + (p - from), BlockStride, output + (long)j * headDim, headDim, Math.Min(3, queries - j));
                 p += n;
                 offset += n * step;
             }
@@ -243,103 +450,41 @@ public static unsafe partial class CpuTensorOps
 
     // The two steps for head sizes that are not a multiple of 32 and for CPUs without AVX2 and FMA.
 
-    private static void ScoreKeysAnyShape(ref KvAttentionTask s, int kvHead, float* q, int heads, float* scores, int scoreStride)
+    private static void ScoreKeysAnyShape(ref KvAttentionTask s, ref KvSource kv, int kvHead, int from, int to, float* q, int queries, float* scores)
     {
         var headDim = s.Layout.HeadDim;
         var decoded = stackalloc float[headDim];
-        for (var p = s.StartPos; p < s.EndPos; p++)
+        for (var p = from; p < to; p++)
         {
-            var row = KvRow(ref s, s.KCache, p, kvHead, decoded);
-            for (var j = 0; j < heads; j++)
-                scores[(long)j * scoreStride + (p - s.StartPos)] = GgmlQuant.VecDotF32(q + (long)j * headDim, row, headDim) * s.Scale;
+            var row = KvRow(ref s, kv.Type, kv.K, p, kvHead, decoded);
+            for (var j = 0; j < queries; j++)
+                scores[(long)j * BlockStride + (p - from)] = GgmlQuant.VecDotF32(q + (long)j * headDim, row, headDim) * s.Scale;
         }
     }
 
-    private static void SumValuesAnyShape(ref KvAttentionTask s, int kvHead, float* weights, int weightStride, float* output, int heads)
+    private static void SumValuesAnyShape(ref KvAttentionTask s, ref KvSource kv, int kvHead, int from, int to, float* weights, float* output, int queries)
     {
         var headDim = s.Layout.HeadDim;
         var decoded = stackalloc float[headDim];
-        for (var p = s.StartPos; p < s.EndPos; p++)
+        for (var p = from; p < to; p++)
         {
-            var row = KvRow(ref s, s.VCache, p, kvHead, decoded);
-            for (var j = 0; j < heads; j++)
-                MulAddInPlace(output + (long)j * headDim, row, weights[(long)j * weightStride + (p - s.StartPos)], headDim);
+            var row = KvRow(ref s, kv.Type, kv.V, p, kvHead, decoded);
+            for (var j = 0; j < queries; j++)
+                MulAddInPlace(output + (long)j * headDim, row, weights[(long)j * BlockStride + (p - from)], headDim);
         }
     }
 
-    private static float* KvRow(ref KvAttentionTask s, byte* cache, int position, int kvHead, float* decoded)
+    private static float* KvRow(ref KvAttentionTask s, KvCacheType type, byte* cache, int position, int kvHead, float* decoded)
     {
         var offset = s.Layout.Offset(position, kvHead);
-        if (s.KvType != KvCacheType.F16) return (float*)cache + offset;
+        if (type != KvCacheType.F16) return (float*)cache + offset;
         GgmlQuant.Fp16ToFp32Bulk((ushort*)cache + offset, decoded, s.Layout.HeadDim);
         return decoded;
-    }
-
-    private static void SoftmaxInPlace(float* scores, int n)
-    {
-        var maxScore = float.NegativeInfinity;
-        for (var i = 0; i < n; i++)
-            if (scores[i] > maxScore) maxScore = scores[i];
-
-        var idx = 0;
-        var sumExp = 0f;
-        if (Avx2.IsSupported && Fma.IsSupported)
-        {
-            var vMax = Vector256.Create(maxScore);
-            var vSum = Vector256<float>.Zero;
-            for (; idx <= n - 8; idx += 8)
-            {
-                var w = GgmlQuant.FastExp256(Avx.Subtract(Avx.LoadVector256(scores + idx), vMax));
-                Avx.Store(scores + idx, w);
-                vSum = Avx.Add(vSum, w);
-            }
-            sumExp = HorizontalSum256F(vSum);
-        }
-        for (; idx < n; idx++)
-        {
-            var w = MathF.Exp(scores[idx] - maxScore);
-            scores[idx] = w;
-            sumExp += w;
-        }
-        ScaleInPlace(scores, n, sumExp > 0f ? 1f / sumExp : 0f);
     }
 
     // =========================================================================
     // Successive tokens of one sequence
     // =========================================================================
-
-    /// <summary>Largest group of query heads: it bounds the scores of a unit.</summary>
-    private const int MaxGroupHeads = 12;
-
-    private struct GqaBatchTask
-    {
-        public KvAttentionTask First; // The task of the first token.
-        public int KvLen, Window, QDim, GroupsPerKv, UnitsPerToken, Units;
-        private fixed long _pad[8];
-        public int NextUnit;
-    }
-
-    private static void GqaBatchWorker(int tid, int nThreads, void* state)
-    {
-        ref var s = ref *(GqaBatchTask*)state;
-        for (int claim; (claim = Interlocked.Increment(ref s.NextUnit) - 1) < s.Units;)
-        {
-            // The last token attends to the most positions and goes first.
-            var unit = s.Units - 1 - claim;
-            var t = unit / s.UnitsPerToken;
-            var kvHead = (unit - t * s.UnitsPerToken) / s.GroupsPerKv;
-            var group = unit - t * s.UnitsPerToken - kvHead * s.GroupsPerKv;
-            var pos = s.First.StartPos + t;
-            var sub = s.First;
-            sub.Q += (long)t * s.QDim;
-            sub.Out += (long)t * s.QDim;
-            sub.StartPos = s.Window > 0 ? Math.Max(0, pos - s.Window + 1) : 0;
-            sub.EndPos = Math.Min(pos + 1, s.KvLen);
-            var h0 = group * sub.HeadsPerKv / s.GroupsPerKv;
-            var h1 = (group + 1) * sub.HeadsPerKv / s.GroupsPerKv;
-            AttendHeads(ref sub, kvHead * sub.HeadsPerKv + h0, h1 - h0);
-        }
-    }
 
     /// <summary>Causal attention of one query token at <paramref name="pos"/> with an optional sliding window. The cache has plain rows [position][KV head][headDim].</summary>
     public static void GqaAttentionSingle(
@@ -347,33 +492,55 @@ public static unsafe partial class CpuTensorOps
         int nHeads, int nKvHeads, int headDim, int pos, int kvLen, int swaWindow, float scale, int threads) =>
         GqaAttentionBatch(q, (byte*)kCache, (byte*)vCache, KvCacheType.F32, attnOut, nHeads, nKvHeads, headDim, pos, 1, kvLen, swaWindow, scale, threads);
 
-    /// <summary>Causal attention of <paramref name="nTok"/> successive query tokens in one dispatch. The cache has plain rows [position][KV head][headDim].</summary>
+    /// <summary>Causal attention of <paramref name="nTok"/> successive query tokens. The cache has plain rows [position][KV head][headDim].</summary>
     public static void GqaAttentionBatch(
         float* q, float* kCache, float* vCache, float* attnOut,
         int nHeads, int nKvHeads, int headDim, int startPos, int nTok, int kvLen, int swaWindow, float scale, int threads) =>
         GqaAttentionBatch(q, (byte*)kCache, (byte*)vCache, KvCacheType.F32, attnOut, nHeads, nKvHeads, headDim, startPos, nTok, kvLen, swaWindow, scale, threads);
 
+    /// <summary>The same for any row layout. <paramref name="caches"/>: the arrays of <paramref name="kCache"/> and <paramref name="vCache"/>, see <see cref="RunAttention"/>.</summary>
     internal static void GqaAttentionBatch(
         float* q, byte* kCache, byte* vCache, KvCacheType kvType, float* attnOut,
-        int nHeads, int nKvHeads, int headDim, int startPos, int nTok, int kvLen, int swaWindow, float scale, int threads, KvLayout layout = default)
+        int nHeads, int nKvHeads, int headDim, int startPos, int nTok, int kvLen, int swaWindow, float scale, int threads,
+        KvLayout layout = default, ReadOnlySpan<Array> caches = default)
     {
-        // Query heads of one KV head share the rows that they read. Split them only when there are too few units for the threads.
-        var headsPerKv = nHeads / nKvHeads;
-        var groups = (headsPerKv + MaxGroupHeads - 1) / MaxGroupHeads;
-        if (threads > 1)
-            groups = Math.Max(groups, nTok == 1 ? Math.Max((headsPerKv + 2) / 3, (4 + nKvHeads - 1) / nKvHeads) : (2 * threads + nTok * nKvHeads - 1) / (nTok * nKvHeads));
-        groups = Math.Min(groups, headsPerKv);
-        var task = new GqaBatchTask
-        {
-            First = new KvAttentionTask
-            {
-                Q = q, Out = attnOut, KCache = kCache, VCache = vCache, KvType = kvType, Layout = layout.OrPlainRows(nKvHeads, headDim),
-                HeadsPerKv = headsPerKv, StartPos = startPos, Scale = scale
-            },
-            KvLen = kvLen, Window = swaWindow, QDim = nHeads * headDim, GroupsPerKv = groups, UnitsPerToken = groups * nKvHeads, Units = nTok * groups * nKvHeads
-        };
         var attend = swaWindow > 0 ? Math.Min(swaWindow, kvLen) : kvLen;
-        if (threads <= 1 || task.Units <= 2 || (long)attend * nHeads * nTok < 1024) GqaBatchWorker(0, 1, &task);
-        else CpuWorkerPool.Shared.Run(Math.Min(threads, task.Units), &GqaBatchWorker, &task, workSharing: true);
+        if ((long)attend * nHeads * nTok < 1024) threads = 1;
+        var qDim = (long)nHeads * headDim;
+        for (var t0 = 0; t0 < nTok; t0 += MaxQueryTokens)
+        {
+            var task = new KvAttentionTask
+            {
+                Layout = layout.OrPlainRows(nKvHeads, headDim), HeadsPerKv = nHeads / nKvHeads, Tokens = Math.Min(MaxQueryTokens, nTok - t0),
+                KvLen = kvLen, Window = swaWindow, Scale = scale, Count = 1
+            };
+            task.Sources[0] = new KvSource { K = kCache, V = vCache, Type = kvType, StartPos = startPos + t0 };
+            var units = task.SetUnits(threads);
+            var pool = threads > 1 && units > 2 && CpuWorkerPool.Shared.TryAcquire() ? CpuWorkerPool.Shared : null;
+            try
+            {
+                AllocateAttention(pool, ref task, units);
+                var heads = task.HeadsPerKv;
+                var target = task.Queries;
+                for (var kvHead = 0; kvHead < nKvHeads; kvHead++)
+                    for (var t = t0; t < t0 + task.Tokens; t++, target += heads * headDim)
+                        new ReadOnlySpan<float>(q + t * qDim + (long)kvHead * heads * headDim, heads * headDim).CopyTo(new Span<float>(target, heads * headDim));
+                RunAttention(pool, ref task, units, threads, attnOut + t0 * qDim, caches);
+            }
+            finally
+            {
+                pool?.Release();
+            }
+        }
+    }
+
+    /// <summary>Queries and results are in the scratch buffer of the pool, which stays allocated while a late worker reads it.</summary>
+    private static void AllocateAttention(CpuWorkerPool pool, ref KvAttentionTask s, int units)
+    {
+        var queryBytes = (s.QueryFloats * sizeof(float) + 63) & ~63L;
+        var bytes = queryBytes + (long)units * s.ResultStride * sizeof(float);
+        var scratch = pool != null ? pool.GetAlignedScratchA((nuint)bytes) : PackedGemm.ThreadScratch.Get(0, bytes);
+        s.Queries = (float*)scratch;
+        s.Results = (float*)(scratch + queryBytes);
     }
 }

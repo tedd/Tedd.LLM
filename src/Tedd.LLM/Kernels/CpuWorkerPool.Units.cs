@@ -11,9 +11,13 @@ namespace Tedd.LLM.Kernels;
 internal sealed unsafe partial class CpuWorkerPool
 {
     /// <summary>Largest result of one unit, in bytes.</summary>
-    public const int MaxUnitResultBytes = 4096;
-    private const int MaxUnitTaskBytes = 512;
-    private const int UnitBufferStride = MaxUnitResultBytes + MaxUnitTaskBytes + 512;
+    public const int MaxUnitResultBytes = 16 * 1024;
+    private const int MaxUnitTaskBytes = 1536;
+    private const int MaxUnitInputs = 64;
+
+    // Private memory of a worker: the result, the copy of the task description, and the number and handles of the pinned inputs. No multiple of 4 KB, because of the cache sets.
+    private const int UnitInputsOffset = MaxUnitResultBytes + MaxUnitTaskBytes;
+    private const int UnitBufferStride = UnitInputsOffset + (MaxUnitInputs + 8) * 8;
 
     // Third long of a worker line: 0 when the worker computes no unit, u + 1 while it computes unit u, and TakenUnit after the caller has completed that unit.
     private const int UnitSlot = 2;
@@ -54,16 +58,20 @@ internal sealed unsafe partial class CpuWorkerPool
     /// <para>
     /// With <paramref name="canRepeat"/>, the caller computes a unit again when its worker does not finish it in time. The first of the two results is committed, and
     /// the worker discards the other one, possibly long after this method has returned. Thus <paramref name="compute"/> must then be a pure function that does not
-    /// throw, and all memory that it reads, except the task description itself, must stay allocated until <see cref="WaitForLateWorkers"/> has returned.
-    /// The content of that memory may change.
+    /// throw, and all native memory that it reads, except the task description itself, must stay allocated until <see cref="WaitForLateWorkers"/> has returned.
+    /// The content of that memory may change. Managed arrays that it reads must be in <paramref name="inputs"/>: they stay pinned until the worker is done.
     /// </para>
     /// </summary>
+    /// <param name="taskBytes">Bytes of <paramref name="task"/> that the units use, from its start. 0: all.</param>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void RunUnitsOwned<TTask>(
-        int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, ref TTask task, bool canRepeat)
+        int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, ref TTask task, bool canRepeat,
+        ReadOnlySpan<Array> inputs = default, int taskBytes = 0)
         where TTask : unmanaged
     {
-        if (sizeof(TTask) > MaxUnitTaskBytes) throw new ArgumentException("The task description is too large.", nameof(task));
+        if (taskBytes == 0) taskBytes = sizeof(TTask);
+        if (taskBytes > MaxUnitTaskBytes) throw new ArgumentException("The task description is too large.", nameof(task));
+        if (inputs.Length > MaxUnitInputs) throw new ArgumentException("Too many input arrays.", nameof(inputs));
         var n = Math.Clamp(Math.Min(threads, units), 1, _maxWorkers);
         var buffer = _unitBuffers;
         fixed (TTask* pTask = &task)
@@ -81,7 +89,7 @@ internal sealed unsafe partial class CpuWorkerPool
             *_nextUnit = 0;
             var dispatch = new UnitDispatch
             {
-                Compute = compute, Commit = commit, Task = pTask, TaskBytes = sizeof(TTask), Units = units,
+                Compute = compute, Commit = commit, Task = pTask, TaskBytes = taskBytes, Units = units,
                 NextUnit = _nextUnit, Lines = _workerDone, Buffers = _unitBuffers
             };
             var generation = Publish(n, &UnitWorker, &dispatch);
@@ -114,7 +122,7 @@ internal sealed unsafe partial class CpuWorkerPool
             {
                 var line = _workerDone + w * WorkerDoneStrideLongs;
                 if (Volatile.Read(ref *line) != generation && !TryClose(line, generation))
-                    FinishWorker(line, generation, ref dispatch, buffer, late);
+                    FinishWorker(w, line, generation, ref dispatch, buffer, late, inputs);
             }
             ThrowIfFailed(callerException);
         }
@@ -122,15 +130,16 @@ internal sealed unsafe partial class CpuWorkerPool
 
     /// <summary>Wait until the worker has left the dispatch, or complete its unit when it is late.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void FinishWorker(long* line, long generation, ref UnitDispatch dispatch, byte* buffer, long late)
+    private static void FinishWorker(int workerId, long* line, long generation, ref UnitDispatch dispatch, byte* buffer, long late, ReadOnlySpan<Array> inputs)
     {
+        var workerBuffer = dispatch.Buffers + (long)workerId * UnitBufferStride;
         var spins = 0;
         while (Volatile.Read(ref *line) != generation)
         {
             if (late != long.MaxValue && Stopwatch.GetTimestamp() >= late)
             {
                 var current = Volatile.Read(ref line[UnitSlot]);
-                if (current > 0)
+                if (current > 0 && PinInputs(workerBuffer, inputs))
                 {
                     dispatch.Compute(dispatch.Task, (int)current - 1, buffer);
                     Volatile.Write(ref line[LateSlot], generation);
@@ -140,6 +149,7 @@ internal sealed unsafe partial class CpuWorkerPool
                         dispatch.Commit(dispatch.Task, (int)current - 1, buffer);
                         return;
                     }
+                    ReleaseInputs(workerBuffer);
                 }
             }
             WaitStep(ref spins);
@@ -164,11 +174,38 @@ internal sealed unsafe partial class CpuWorkerPool
             if (Interlocked.CompareExchange(ref current, 0, unit + 1) != unit + 1)
             {
                 // The caller has completed this unit and has left the dispatch: only the private copies are still valid.
+                ReleaseInputs(buffer);
                 Volatile.Write(ref current, 0);
                 return;
             }
             dispatch.Commit(task, (int)unit, buffer);
         }
+    }
+
+    /// <summary>Keep the input arrays in place for a worker that reads them after its dispatch. Whoever loses the exchange releases them. False: out of memory.</summary>
+    private static bool PinInputs(byte* workerBuffer, ReadOnlySpan<Array> inputs)
+    {
+        var pins = (nint*)(workerBuffer + UnitInputsOffset);
+        *pins = 0;
+        try
+        {
+            foreach (var array in inputs)
+            {
+                pins[*pins + 1] = GCHandle.ToIntPtr(GCHandle.Alloc(array, GCHandleType.Pinned));
+                ++*pins;
+            }
+            return true;
+        }
+        catch (OutOfMemoryException)
+        {
+            ReleaseInputs(workerBuffer);
+            return false;
+        }
+    }
+
+    private static void ReleaseInputs(byte* workerBuffer)
+    {
+        for (var pins = (nint*)(workerBuffer + UnitInputsOffset); *pins > 0; --*pins) GCHandle.FromIntPtr(pins[*pins]).Free();
     }
 
     /// <summary>

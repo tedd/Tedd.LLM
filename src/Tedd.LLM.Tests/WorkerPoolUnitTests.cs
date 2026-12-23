@@ -2,6 +2,7 @@
 // Responsibilities: prove that each unit is committed exactly once, that a late worker neither delays the caller nor writes a result, and that the pool stays usable.
 // Design intent: the tests hold a worker inside a unit until the dispatch has returned, so that the late case occurs in each run and not only on a loaded computer.
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Tedd.LLM.Kernels;
 using Xunit;
@@ -95,7 +96,8 @@ public sealed unsafe class WorkerPoolUnitTests : IDisposable
         Buffer.MemoryCopy(result, t.Output + unit * UnitFloats, UnitFloats * sizeof(float), UnitFloats * sizeof(float));
     }
 
-    private void Run(int threads, int units, UnitTask task, bool canRepeat) => _pool.RunUnitsOwned(threads, units, &Compute, &Commit, ref task, canRepeat);
+    private void Run(int threads, int units, UnitTask task, bool canRepeat, params ReadOnlySpan<Array> inputs) =>
+        _pool.RunUnitsOwned(threads, units, &Compute, &Commit, ref task, canRepeat, inputs);
 
     private void AssertCommitted(int units, int seed, int times)
     {
@@ -158,6 +160,35 @@ public sealed unsafe class WorkerPoolUnitTests : IDisposable
         Assert.True(waiter.Wait(s_limit));
         Assert.Equal(0, _shared->TimedOut);
     }
+
+    [Fact]
+    public void AnInputArrayStaysInPlaceUntilTheLateWorkerHasLeftItsUnit()
+    {
+        _shared->Hold = 1;
+        var (input, address) = RunWithInput();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        Assert.Equal(address, AddressOf(input));
+        Volatile.Write(ref _shared->Hold, 0);
+        _pool.WaitForLateWorkers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        Assert.Equal(0, AddressOf(input));
+        Assert.Equal(0, _shared->TimedOut);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private (WeakReference Input, nint Address) RunWithInput()
+    {
+        for (var i = 0; i < 1000; i++) GC.KeepAlive(new byte[64]); // Without a pin, a compaction moves the array to this place.
+        var input = new WeakReference(new byte[1000]);
+        var address = AddressOf(input);
+        Run(Threads, 64, new UnitTask { Shared = _shared, Output = _output, Seed = 2 }, canRepeat: true, (Array)input.Target);
+        Assert.True(Volatile.Read(ref _shared->Held) > 0, "no worker had a unit");
+        return (input, address);
+    }
+
+    /// <summary>Address of the first element, or 0 if the array does not exist any more.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static nint AddressOf(WeakReference input) => input.Target is byte[] array ? (nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array)) : 0;
 
     private static void CountRuns(int tid, int nThreads, void* state) => ((int*)state)[tid * 16]++;
 

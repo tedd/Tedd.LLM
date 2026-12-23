@@ -1,7 +1,6 @@
 // Purpose: attention of a lockstep step, in which several sequences decode one token each.
-// Responsibilities: QK-norm and RoPE of the new rows, KV cache store, attention, and the Qwen3.5 output gate, for all sequences in one dispatch.
-// Design intent: a unit is a group of query heads of one sequence that share a KV head. Its worker touches the K and V rows once and does all steps on them.
-using System.Runtime.CompilerServices;
+// Responsibilities: QK-norm and RoPE of the new rows, KV cache store, attention with the units of KvAttention.cs, and the Qwen3.5 output gate.
+// Design intent: the units of all sequences are in one dispatch, so that a short sequence leaves its workers to the others.
 using Tedd.LLM.Model;
 
 namespace Tedd.LLM.Kernels;
@@ -29,84 +28,75 @@ internal unsafe struct LockstepAttentionArgs
 
 public static unsafe partial class CpuTensorOps
 {
-    private struct LockstepAttentionTask
+    // Fewer Q, K and V rows than this take less time on the caller than a dispatch.
+    private const int MinParallelLockstepRows = 64;
+
+    private struct LockstepRowsTask
     {
-        public LockstepAttentionArgs A;
-        public byte* Stored; // [sequence][KV head]: 1 when the new K and V rows are in the cache.
-        public int HeadsPerKv, GroupsPerKv, UnitsPerSequence, Units;
+        public LockstepAttentionArgs* Args;
+        public float* Queries;
+        public int Sequences;
         private fixed long _pad[8];
-        public int NextUnit;
+        public int NextSequence;
     }
 
-    /// <summary>One token of each sequence: normalize and rotate the new rows, store K and V, then attend to all positions of the sequence.</summary>
-    internal static void LockstepAttention(in LockstepAttentionArgs args, int sequences, int threads)
+    /// <summary>
+    /// One token of each sequence: normalize and rotate the new rows, store K and V, then attend to all positions of the sequence.
+    /// <paramref name="caches"/>: the arrays of all K and V caches, see <see cref="RunAttention"/>.
+    /// </summary>
+    internal static void LockstepAttention(in LockstepAttentionArgs args, int sequences, int threads, ReadOnlySpan<Array> caches = default)
     {
-        // Use the largest head groups that still give two units per thread.
-        var headsPerKv = args.Heads / args.KvHeads;
-        var kvHeads = sequences * args.KvHeads;
-        var minGroups = (headsPerKv + MaxGroupHeads - 1) / MaxGroupHeads;
-        var groups = Math.Min(headsPerKv, Math.Max(minGroups, (2 * threads + kvHeads - 1) / kvHeads));
-        var stored = stackalloc byte[kvHeads];
-        new Span<byte>(stored, kvHeads).Clear();
-        var task = new LockstepAttentionTask
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(sequences, MaxKvSources);
+        var task = new KvAttentionTask
         {
-            A = args, Stored = stored, HeadsPerKv = headsPerKv, GroupsPerKv = groups, UnitsPerSequence = groups * args.KvHeads, Units = groups * kvHeads
+            Layout = args.Layout.OrPlainRows(args.KvHeads, args.HeadDim), HeadsPerKv = args.Heads / args.KvHeads, Tokens = 1,
+            KvLen = int.MaxValue, Window = args.Window, Scale = args.Scale, Count = sequences
         };
-        task.A.Layout = args.Layout.OrPlainRows(args.KvHeads, args.HeadDim);
-        if (threads <= 1 || task.Units <= 2) LockstepAttentionWorker(0, 1, &task);
-        else CpuWorkerPool.Shared.Run(Math.Min(threads, task.Units), &LockstepAttentionWorker, &task, workSharing: true);
-    }
-
-    [SkipLocalsInit]
-    private static void LockstepAttentionWorker(int tid, int nThreads, void* state)
-    {
-        ref var s = ref *(LockstepAttentionTask*)state;
-        ref var a = ref s.A;
-        var headDim = a.HeadDim;
-        var half = a.RotDim / 2;
-        var queries = stackalloc float[MaxGroupHeads * headDim];
-        for (int unit; (unit = Interlocked.Increment(ref s.NextUnit) - 1) < s.Units;)
+        for (var b = 0; b < sequences; b++)
+            task.Sources[b] = new KvSource { K = args.KCaches[b], V = args.VCaches[b], Type = args.KvTypes[b], StartPos = args.Positions[b] };
+        var units = task.SetUnits(threads);
+        var pool = threads > 1 && units > 2 && CpuWorkerPool.Shared.TryAcquire() ? CpuWorkerPool.Shared : null;
+        try
         {
-            var b = unit / s.UnitsPerSequence;
-            var kvh = (unit - b * s.UnitsPerSequence) / s.GroupsPerKv;
-            var group = unit - b * s.UnitsPerSequence - kvh * s.GroupsPerKv;
-            var h0 = kvh * s.HeadsPerKv + group * s.HeadsPerKv / s.GroupsPerKv;
-            var h1 = kvh * s.HeadsPerKv + (group + 1) * s.HeadsPerKv / s.GroupsPerKv;
-            var pos = a.Positions[b];
-            var cos = a.Cos + (long)pos * half;
-            var sin = a.Sin + (long)pos * half;
-
-            // The first group of a KV head stores the new rows. Units are claimed in ascending order, thus its worker runs already when another group waits here.
-            if (a.K != null)
+            AllocateAttention(pool, ref task, units);
+            fixed (LockstepAttentionArgs* a = &args)
             {
-                ref var stored = ref s.Stored[b * a.KvHeads + kvh];
-                if (group == 0)
-                {
-                    StoreLockstepRows(ref a, b, kvh, cos, sin);
-                    Volatile.Write(ref stored, 1);
-                }
+                var rows = new LockstepRowsTask { Args = a, Queries = task.Queries, Sequences = sequences };
+                if (pool != null && sequences * (args.Heads + 2 * args.KvHeads) >= MinParallelLockstepRows)
+                    pool.RunOwned(Math.Min(threads, sequences), &LockstepRowsWorker, &rows, workSharing: true);
                 else
-                {
-                    var spin = new SpinWait();
-                    while (Volatile.Read(ref stored) == 0) spin.SpinOnce(sleep1Threshold: -1);
-                }
+                    LockstepRowsWorker(0, 1, &rows);
             }
 
-            var stride = a.Gated ? 2 * headDim : headDim;
+            RunAttention(pool, ref task, units, threads, args.Out, caches);
+            if (args.Gated)
+                for (var h = 0; h < sequences * args.Heads; h++)
+                    SigmoidMulInPlace(args.Out + (long)h * args.HeadDim, args.Q + (2L * h + 1) * args.HeadDim, args.HeadDim);
+        }
+        finally
+        {
+            pool?.Release();
+        }
+    }
+
+    private static void LockstepRowsWorker(int tid, int nThreads, void* state)
+    {
+        ref var s = ref *(LockstepRowsTask*)state;
+        ref var a = ref *s.Args;
+        var headDim = a.HeadDim;
+        var half = a.RotDim / 2;
+        var stride = a.Gated ? 2 * headDim : headDim;
+        for (int b; (b = Interlocked.Increment(ref s.NextSequence) - 1) < s.Sequences;)
+        {
+            var cos = a.Cos + (long)a.Positions[b] * half;
+            var sin = a.Sin + (long)a.Positions[b] * half;
+            if (a.K != null)
+                for (var kvHead = 0; kvHead < a.KvHeads; kvHead++) StoreLockstepRows(ref a, b, kvHead, cos, sin);
+
             var source = a.Q + (long)b * a.Heads * stride;
-            for (var h = h0; h < h1; h++) NormalizeOrCopy(source + (long)h * stride, a.QNormW, queries + (h - h0) * headDim, headDim, a.Eps);
-            ApplyRoPEWithTables(queries, h1 - h0, headDim, half, a.RopeMode, cos, sin);
-
-            var output = a.Out + (long)b * a.Heads * headDim;
-            var sub = new KvAttentionTask
-            {
-                Q = queries - (long)h0 * headDim, Out = output, KCache = a.KCaches[b], VCache = a.VCaches[b], KvType = a.KvTypes[b], Layout = a.Layout,
-                HeadsPerKv = s.HeadsPerKv, StartPos = a.Window > 0 ? Math.Max(0, pos - a.Window + 1) : 0, EndPos = pos + 1, Scale = a.Scale
-            };
-            AttendHeads(ref sub, h0, h1 - h0);
-
-            if (a.Gated)
-                for (var h = h0; h < h1; h++) SigmoidMulInPlace(output + (long)h * headDim, source + (long)h * stride + headDim, headDim);
+            var queries = s.Queries + (long)b * a.Heads * headDim;
+            for (var h = 0; h < a.Heads; h++) NormalizeOrCopy(source + (long)h * stride, a.QNormW, queries + (long)h * headDim, headDim, a.Eps);
+            ApplyRoPEWithTables(queries, a.Heads, headDim, half, a.RopeMode, cos, sin);
         }
     }
 
