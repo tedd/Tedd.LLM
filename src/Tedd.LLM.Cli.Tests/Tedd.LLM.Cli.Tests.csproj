@@ -19,6 +19,7 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <ProjectReference Include="..\Tedd.LLM.Cli\Tedd.LLM.Cli.csproj" />
+    <Compile Include="..\Tedd.LLM.Tests\SyntheticModels.cs" Link="SyntheticModels.cs" />
   </ItemGroup>
 
 </Project>

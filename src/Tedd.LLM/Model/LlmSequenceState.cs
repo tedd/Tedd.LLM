@@ -223,7 +223,8 @@ public sealed class LlmSequenceState : IDisposable
     {
         if (newTokenCount < 0 || newTokenCount > TokenCount)
             throw new ArgumentOutOfRangeException(nameof(newTokenCount));
-        if (newTokenCount == TokenCount) return;
+        // A pass that failed can leave a recurrent state without a token, thus 0 always clears it.
+        if (newTokenCount == TokenCount && (newTokenCount > 0 || !Params.HasAnyRecurrentLayer)) return;
         if (Params.HasAnyRecurrentLayer && newTokenCount > 0)
             throw new InvalidOperationException("Hybrid recurrent sequences cannot partially rewind without a saved recurrent state; use a saved state or reset to 0.");
         TokenCount = newTokenCount;

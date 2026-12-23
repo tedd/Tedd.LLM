@@ -66,8 +66,8 @@ public static class GenerationRunner
         }
         catch when (slot != null && model.Weights.Params.HasAnyRecurrentLayer)
         {
-            // An attention cache keeps its first rows, thus the prompt stays valid. The state of a recurrent layer does not.
-            slot.Cached = SequenceSlot.Content.Empty;
+            // The KV rows of the prompt and the saved states stay valid, but an incomplete pass changes the present state of the recurrent layers.
+            slot.HasUnknownState = true;
             throw;
         }
         finally
@@ -142,24 +142,27 @@ public static class GenerationRunner
         SequenceSlot slot = null;
         LlmSequenceState seq = null;
         int commonPrefix = 0, offset = 0;
+        int[] savePositions = [];
         Stopwatch ppSw = null;
         void PrefillChunk()
         {
             if (slot == null)
             {
                 ppSw = Stopwatch.StartNew();
-                slot = model.Slots.Take(promptTokens, request.CachePrompt, out commonPrefix);
+                slot = model.Slots.Take(promptTokens, request.CachePrompt, out commonPrefix, out savePositions);
                 onSlot(slot);
                 seq = slot.Sequence;
                 offset = commonPrefix;
             }
             var chunkLen = Math.Min(scheduler.DecoderCount > 0 ? Math.Min(batchSize, SharedPrefillTokens) : batchSize, promptTokens.Length - offset);
-            if (offset + chunkLen == promptTokens.Length)
-                engine.ForwardTokensSelectedLogits(seq, promptTokens.AsSpan(offset, chunkLen), logits, sampler.AcceptedTokens());
-            else
-                engine.ForwardTokens(seq, promptTokens.AsSpan(offset, chunkLen), Span<float>.Empty, computeLogits: false);
-            offset += chunkLen;
-            if (request.CachePrompt) slot.Cached = new(promptTokens, offset);
+            var end = offset + chunkLen;
+            var isLast = end == promptTokens.Length;
+            var states = engine.ForwardTokensAndSave(seq, promptTokens.AsSpan(offset, chunkLen), isLast ? logits : [], isLast,
+                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? sampler.AcceptedTokens() : default);
+            offset = end;
+            if (!request.CachePrompt) return;
+            slot.Cached = new(promptTokens, offset);
+            SequenceSlots.AddStates(slot, states);
         }
         do
         {

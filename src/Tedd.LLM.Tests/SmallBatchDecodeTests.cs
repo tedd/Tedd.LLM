@@ -17,51 +17,6 @@ public sealed class WorkerPoolOwnerCollection
     public const string Name = "WorkerPoolOwner";
 }
 
-/// <summary>Random but valid weight rows for every GGML type that the CPU decode supports.</summary>
-internal static class SyntheticWeights
-{
-    public static readonly GgmlType[] AllTypes =
-    [
-        GgmlType.F32, GgmlType.F16, GgmlType.BF16, GgmlType.Q4_0, GgmlType.Q4_1, GgmlType.Q5_0, GgmlType.Q5_1, GgmlType.Q8_0,
-        GgmlType.Q2_K, GgmlType.Q3_K, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K
-    ];
-
-    /// <summary>Rows with values of about [-magnitude, magnitude]: random quants and block scales that match the integer range of the type.</summary>
-    public static byte[] RandomRows(GgmlType type, int rows, int k, float magnitude, Random rng)
-    {
-        var raw = new byte[rows * (int)GgmlTypeInfo.RowBytes(type, k)];
-        rng.NextBytes(raw);
-        // Offset of the block scale, offset of the minimum (-1: none), integer range of the scaled quants, integer range of the scaled minimum.
-        var (scaleAt, minAt, range, minRange) = type switch
-        {
-            GgmlType.Q4_0 => (0, -1, 8, 0),
-            GgmlType.Q4_1 => (0, 2, 15, 1),
-            GgmlType.Q5_0 => (0, -1, 16, 0),
-            GgmlType.Q5_1 => (0, 2, 31, 1),
-            GgmlType.Q8_0 => (0, -1, 127, 0),
-            GgmlType.Q2_K => (80, 82, 15 * 3, 15),
-            GgmlType.Q3_K => (108, -1, 32 * 4, 0),
-            GgmlType.Q4_K => (0, 2, 63 * 15, 63),
-            GgmlType.Q5_K => (0, 2, 63 * 31, 63),
-            GgmlType.Q6_K => (208, -1, 128 * 32, 0),
-            _ => (-1, -1, 1, 1)
-        };
-        float Scale() => magnitude * (float)(0.5 + rng.NextDouble());
-        for (var o = 0; o < raw.Length; o += GgmlTypeInfo.TypeSize(type))
-        {
-            var at = raw.AsSpan(o);
-            var value = magnitude * (float)(rng.NextDouble() * 2 - 1);
-            if (type == GgmlType.F32) BinaryPrimitives.WriteSingleLittleEndian(at, value);
-            else if (type == GgmlType.F16) BinaryPrimitives.WriteUInt16LittleEndian(at, GgmlQuant.Fp32ToFp16(value));
-            else if (type == GgmlType.BF16) BinaryPrimitives.WriteUInt16LittleEndian(at, (ushort)(BitConverter.SingleToInt32Bits(value) >> 16));
-            if (scaleAt >= 0) BinaryPrimitives.WriteUInt16LittleEndian(at[scaleAt..], GgmlQuant.Fp32ToFp16(2 * Scale() / range));
-            // The K types subtract the minimum, Q4_1 and Q5_1 add it.
-            if (minAt >= 0) BinaryPrimitives.WriteUInt16LittleEndian(at[minAt..], GgmlQuant.Fp32ToFp16((minRange == 1 ? -1 : 1) * Scale() / minRange));
-        }
-        return raw;
-    }
-}
-
 [Collection(WorkerPoolOwnerCollection.Name)]
 public sealed unsafe class SmallBatchDecodeTests
 {

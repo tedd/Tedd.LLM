@@ -153,7 +153,7 @@ public sealed unsafe class LlmEngine : IDisposable
         {
             if (newTokenCount < 0 || newTokenCount > seq.TokenCount)
                 throw new ArgumentOutOfRangeException(nameof(newTokenCount));
-            if (newTokenCount == seq.TokenCount) return;
+            if (newTokenCount == seq.TokenCount && newTokenCount > 0) return;
             if (_hp.HasAnyRecurrentLayer && newTokenCount > 0)
                 throw new InvalidOperationException("Hybrid recurrent sequences cannot partially rewind on the GPU; use a checkpoint or reset to 0.");
             _gpu.RewindSequenceSlot(seq.GpuSlotId, newTokenCount);
@@ -216,10 +216,11 @@ public sealed unsafe class LlmEngine : IDisposable
     /// As <see cref="ForwardTokens"/>, and return the recurrent state after each of the <paramref name="savedLengths"/>: token counts of the sequence in ascending
     /// order, from the count before the call to the count after it. The states are copied during the pass, thus they do not split it. CPU only.
     /// </summary>
-    public LlmRecurrentState[] ForwardTokensAndSave(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, bool computeLogits, ReadOnlySpan<int> savedLengths)
+    /// <param name="selected">Tokens whose logits are necessary, as in <see cref="ForwardTokensSelectedLogits"/>. Empty: all.</param>
+    public LlmRecurrentState[] ForwardTokensAndSave(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, bool computeLogits, ReadOnlySpan<int> savedLengths, ReadOnlySpan<int> selected = default)
     {
-        if (IsGpuActive) throw new NotSupportedException("The recurrent state can be saved on the CPU only.");
-        var saved = new LlmRecurrentState[savedLengths.Length];
+        if (IsGpuActive && !savedLengths.IsEmpty) throw new NotSupportedException("The recurrent state can be saved on the CPU only.");
+        var saved = savedLengths.IsEmpty ? [] : new LlmRecurrentState[savedLengths.Length];
         for (var i = 0; i < saved.Length; i++)
         {
             if (savedLengths[i] < (i == 0 ? seq.TokenCount : savedLengths[i - 1]) || savedLengths[i] > seq.TokenCount + tokens.Length)
@@ -227,7 +228,11 @@ public sealed unsafe class LlmEngine : IDisposable
             saved[i] = new LlmRecurrentState(_hp) { TokenCount = savedLengths[i] };
         }
         _saved = saved;
-        try { ForwardTokens(seq, tokens, outLogits, computeLogits); }
+        try
+        {
+            if (computeLogits) ForwardTokensSelectedLogits(seq, tokens, outLogits, selected);
+            else ForwardTokens(seq, tokens, outLogits, computeLogits: false);
+        }
         finally { _saved = []; }
         return saved;
     }
