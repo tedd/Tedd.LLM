@@ -161,7 +161,15 @@ public sealed class LlmSequenceState : IDisposable
 {
     public LlmHyperParams Params { get; }
     public int MaxContextTokens { get; }
-    public int TokenCount { get; internal set; }
+    public int TokenCount
+    {
+        get => _tokenCount;
+        internal set
+        {
+            _tokenCount = value;
+            NextnEnd = Math.Min(NextnEnd, value); // The rows of removed tokens do not become valid again.
+        }
+    }
 
     /// <summary>Element type of the host KV cache. Not used while the sequence is attached to a GPU slot.</summary>
     public KvCacheType KvCacheType { get; }
@@ -178,6 +186,14 @@ public sealed class LlmSequenceState : IDisposable
     internal int GpuSlotId { get; set; } = -1;
     internal Action<int> OnDisposeGpuSlot { get; set; }
     private bool _disposed;
+    private int _tokenCount;
+
+    /// <summary>KV cache of the block for multi-token prediction, with the positions of the model. Null before the first pass that writes a row.</summary>
+    internal LlmLayerKvCache NextnKv { get; set; }
+
+    /// <summary>The rows of <see cref="NextnKv"/> from the first position up to the second one are valid.</summary>
+    internal int NextnStart { get; set; }
+    internal int NextnEnd { get; set; }
 
     // Normalized hidden states of successive tokens: those whose logits the last pass calculated. A draft model starts from them.
     private float[] _hidden = [];
@@ -226,19 +242,20 @@ public sealed class LlmSequenceState : IDisposable
     }
 
     /// <summary>The normalized hidden state of the last token, or an empty list if the last pass did not calculate it.</summary>
-    internal ReadOnlySpan<float> LastHidden
+    internal ReadOnlySpan<float> LastHidden => HiddenAt(TokenCount - 1);
+
+    /// <summary>The normalized hidden state of the token at <paramref name="position"/>, or an empty list if the last pass did not calculate it.</summary>
+    internal ReadOnlySpan<float> HiddenAt(int position)
     {
-        get
-        {
-            var row = TokenCount - 1 - _hiddenStart;
-            return (uint)row < (uint)_hiddenCount ? _hidden.AsSpan(row * Params.EmbeddingLength, Params.EmbeddingLength) : default;
-        }
+        var row = position - _hiddenStart;
+        return (uint)row < (uint)_hiddenCount ? _hidden.AsSpan(row * Params.EmbeddingLength, Params.EmbeddingLength) : default;
     }
 
     public void EnsureKvCapacity(int requiredTokens)
     {
         for (var il = 0; il < KvLayers.Length; il++)
             KvLayers[il]?.EnsureCapacity(requiredTokens);
+        NextnKv?.EnsureCapacity(requiredTokens);
     }
 
     /// <summary>Rewind KV sequence length back to <paramref name="newTokenCount"/> in O(1).</summary>
@@ -307,7 +324,14 @@ public sealed class LlmSequenceState : IDisposable
     {
         var recurrent = new LlmRecurrentState(Params);
         recurrent.CopyFrom(saved ?? _recurrent);
-        return new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, [.. KvLayers.Select(kv => kv?.Clone(prefixTokens))], recurrent);
+        var copy = new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, [.. KvLayers.Select(kv => kv?.Clone(prefixTokens))], recurrent);
+        if (NextnStart < prefixTokens && NextnEnd >= prefixTokens)
+        {
+            copy.NextnKv = NextnKv.Clone(prefixTokens);
+            (copy.NextnStart, copy.NextnEnd) = (NextnStart, prefixTokens);
+        }
+        if (prefixTokens == TokenCount && !LastHidden.IsEmpty) copy.KeepHidden(TokenCount - 1, LastHidden);
+        return copy;
     }
 
     private unsafe struct CheckpointTask
@@ -559,5 +583,6 @@ public sealed class LlmSequenceState : IDisposable
         }
         for (var il = 0; il < KvLayers.Length; il++)
             KvLayers[il]?.Dispose();
+        NextnKv?.Dispose();
     }
 }

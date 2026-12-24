@@ -977,6 +977,7 @@ public static class OllamaCommandHandler
             : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection]");
         Console.WriteLine("         [-md <draft.gguf>] [--no-draft] [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
+        Console.WriteLine("Drafts: --no-draft does not use a draft model or the multi-token prediction (MTP) of a model.");
         Console.WriteLine("Lookup: --share-lookup learns phrases from the replies to all clients (default if only this computer can connect), --no-share-lookup only from each conversation.");
         PrintKvCacheHelp();
         PrintSamplingHelp("field of the request, option such as --temp");

@@ -172,33 +172,6 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
     }
 
     /// <summary>
-    /// Write the most probable tokens after <paramref name="token"/>, which comes after the tokens of <paramref name="seq"/>, but is not yet a part of it. The last draft is
-    /// the one before an end-of-generation token, or before the estimated probability that the large model accepts all drafts is less than <paramref name="limit"/>.
-    /// If a grammar permits only a few tokens after <paramref name="token"/>, give them in <paramref name="accepted"/>. Returns the number of drafts.
-    /// <paramref name="steps"/> is the number of tokens that the draft model has calculated, and <paramref name="expected"/> the estimated number of drafts that the large
-    /// model accepts.
-    /// </summary>
-    internal int Draft(LlmSequenceState seq, int token, ReadOnlySpan<int> accepted, Span<int> drafts, float limit, int threads, out int steps, out float expected)
-    {
-        steps = 0;
-        expected = 0f;
-        if (drafts.IsEmpty || !Begin(seq, token)) return 0;
-        var count = 0;
-        var product = 1f;
-        while (count < drafts.Length)
-        {
-            var draft = Next(count == 0 ? accepted : default, threads, out var probability);
-            steps++;
-            // The draft model is too confident: the large model accepts a draft with the probability p in about p * p of all cases.
-            product *= probability * probability;
-            if (!(product >= limit) || Target.Tokenizer.IsEndOfGeneration(draft)) break;
-            drafts[count++] = draft;
-            expected += product;
-        }
-        return count;
-    }
-
-    /// <summary>
     /// Prepare the drafts after <paramref name="token"/>, which comes after the tokens of <paramref name="seq"/>, but is not yet a part of it. Returns false if the last pass
     /// of the sequence did not leave the hidden state of its last token.
     /// </summary>

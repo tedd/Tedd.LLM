@@ -20,7 +20,7 @@ public sealed class LoadedModel : IDisposable
     public string GpuDiagnostic { get; }
     public long LoadDurationNs { get; }
     public long SizeVramBytes => Engine.IsGpuActive ? Entry.Size : 0;
-    public string PlacementDescription => Engine.PlacementDescription + (Engine.DraftModel != null ? " + draft model" : string.Empty);
+    public string PlacementDescription => Engine.PlacementDescription + (Engine.DraftModel != null ? " + draft model" : Engine.HasDraftModel ? " + multi-token prediction" : string.Empty);
 
     /// <summary>End of the keep-alive time, which starts at the end of the last use. While something uses the model, this is the complete time from now on.</summary>
     public DateTimeOffset ExpiresAtUtc
@@ -147,7 +147,8 @@ public sealed class LoadedModel : IDisposable
                 KvCacheType = kvCache?.Type,
                 RepackWeights = repack,
                 ShareLookup = shareLookup,
-                DraftModel = draftModel
+                DraftModel = draftModel,
+                MultiTokenPrediction = draft.UsesPredictionOf(entry)
             });
             sw.Stop();
             var loadNs = (long)(sw.Elapsed.TotalSeconds * 1_000_000_000.0);

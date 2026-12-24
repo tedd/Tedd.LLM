@@ -52,6 +52,54 @@ public sealed class LlmLayerWeights
     public GgufTensorInfo LayerOutputScale { get; init; }
 }
 
+/// <summary>
+/// The first block for multi-token prediction of a Qwen3.5 model. Its input is a projection of two vectors: the embedding of a token, and the normalized hidden state of the
+/// token before it. Its output replaces the hidden state for the token after it.
+/// </summary>
+internal sealed class NextnWeights
+{
+    /// <summary>An attention block. The index is <see cref="LlmHyperParams.BlockCount"/>.</summary>
+    public LlmLayerWeights Block { get; init; }
+
+    /// <summary>The matrix that makes the input of the block from [normalized embedding, normalized hidden state].</summary>
+    public GgufTensorInfo Projection { get; init; }
+
+    public GgufTensorInfo EmbeddingNorm { get; init; }
+    public GgufTensorInfo HiddenNorm { get; init; }
+
+    /// <summary>The norm before the output matrix of the model.</summary>
+    public GgufTensorInfo OutputNorm { get; init; }
+
+    /// <summary>Null if the model has no such block, or if a tensor is missing or has other sizes than the engine expects. The model works without it.</summary>
+    public static NextnWeights TryCreate(GgufFile file, LlmHyperParams hp, Func<int, LlmLayerWeights> loadBlock)
+    {
+        if (hp.NextnBlockCount == 0 || hp.Architecture != LlmArchitectureKind.Qwen35) return null;
+        var il = hp.BlockCount;
+        var p = $"blk.{il}.nextn.";
+        // Own matrices for the embedding or for the output are not supported.
+        if (file.TryGetTensor(p + "embed_tokens.weight", out _) || file.TryGetTensor(p + "shared_head_head.weight", out _)) return null;
+        if (!file.TryGetTensor($"blk.{il}.attn_norm.weight", out _) || !file.TryGetTensor($"blk.{il}.ffn_gate.weight", out _)
+            || !file.TryGetTensor($"blk.{il}.ffn_up.weight", out _) || !file.TryGetTensor($"blk.{il}.ffn_down.weight", out _)) return null;
+        GgufTensorInfo Get(string name) => file.TryGetTensor(p + name, out var t) ? t : null;
+        var result = new NextnWeights
+        {
+            Block = loadBlock(il), Projection = Get("eh_proj.weight"), EmbeddingNorm = Get("enorm.weight"), HiddenNorm = Get("hnorm.weight"),
+            OutputNorm = Get("shared_head_norm.weight")
+        };
+
+        long embd = hp.EmbeddingLength, head = hp.HeadDim(il), q = hp.HeadCount * head, kv = hp.HeadCountKv(il) * head, ffn = hp.FeedForwardLength(il);
+        static bool Has(GgufTensorInfo t, long columns, long rows) => t != null && t.Ne0 == columns && t.Ne1 == rows && t.Ne2 == 1 && t.Ne3 == 1;
+        static bool IsNorm(GgufTensorInfo t, long length) => Has(t, length, 1) && t.Type == GgmlType.F32;
+        var b = result.Block;
+        return kv > 0 && Has(result.Projection, 2 * embd, embd) && IsNorm(result.EmbeddingNorm, embd) && IsNorm(result.HiddenNorm, embd) && IsNorm(result.OutputNorm, embd)
+            && IsNorm(b.AttnNorm, embd) && Has(b.AttnQ, embd, 2 * q) && Has(b.AttnK, embd, kv) && Has(b.AttnV, embd, kv) && Has(b.AttnO, q, embd)
+            && IsNorm(b.AttnQNorm, head) && IsNorm(b.AttnKNorm, head) && b.AttnQBias == null && b.AttnKBias == null && b.AttnVBias == null
+            && IsNorm(b.FfnNorm, embd) && Has(b.FfnGate, embd, ffn) && Has(b.FfnUp, embd, ffn) && Has(b.FfnDown, ffn, embd)
+            ? result
+            : null;
+    }
+}
+
 /// <summary>Resident memory-mapped GGUF model containing tokenizer, hyperparameters, and tensor views.</summary>
 public sealed class LlmWeights : IDisposable
 {
@@ -69,6 +117,9 @@ public sealed class LlmWeights : IDisposable
     public GgufTensorInfo PerLayerProjNorm { get; }
     public GgufTensorInfo RopeFreqs { get; }
     public LlmLayerWeights[] Layers { get; }
+
+    /// <summary>The block that predicts the token after the next one, or null.</summary>
+    internal NextnWeights Nextn { get; private init; }
 
     private readonly Task<LlmTokenizer> _tokenizer;
     private bool _disposed;
@@ -185,7 +236,10 @@ public sealed class LlmWeights : IDisposable
             var tokenizer = Task.Run(() => LlmTokenizer.FromGguf(gguf));
             // The first text compiles the methods of the tokenizer, so that the first prompt does not wait for this.
             _ = tokenizer.ContinueWith(static (Task<LlmTokenizer> t) => t.Result.Tokenize("Hello, world", addBos: false), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
-            return new LlmWeights(gguf, tokenizer, hparams, tokenEmbd, outputNorm, outputWeight, pleTok, pleProj, pleNorm, ropeFreqs, layers);
+            return new LlmWeights(gguf, tokenizer, hparams, tokenEmbd, outputNorm, outputWeight, pleTok, pleProj, pleNorm, ropeFreqs, layers)
+            {
+                Nextn = NextnWeights.TryCreate(gguf, hparams, LoadBlock)
+            };
         }
         catch
         {
@@ -221,6 +275,7 @@ public sealed class LlmWeights : IDisposable
                 tensors.AddRange([l.AttnQ, l.AttnK, l.AttnV, l.AttnO, l.FfnGate, l.FfnUp, l.FfnDown,
                     l.SsmQkv, l.SsmGate, l.SsmAlpha, l.SsmBeta, l.SsmOut,
                     l.ShortConvInProj, l.ShortConvOutProj, l.PleInpGate, l.PleProj]);
+            if (Nextn is { Block: var b }) tensors.AddRange([Nextn.Projection, b.AttnQ, b.AttnK, b.AttnV, b.AttnO, b.FfnGate, b.FfnUp, b.FfnDown]);
             tensors.AddRange([OutputWeight, PerLayerModelProj]);
             _interleaved = InterleavedWeights.TryCreate(tensors, threads);
             if (_interleaved == null) return;

@@ -41,7 +41,7 @@ public sealed class SpeculativeDecoder
         _seq = seq;
         _vocab = engine.Weights.Params.VocabSize;
         _singleLogits = _logits = logits;
-        if (engine.DraftModel == null) _drafter = new NgramDrafter(context, engine.SharedNgrams);
+        if (!engine.HasDraftModel) _drafter = new NgramDrafter(context, engine.SharedNgrams);
     }
 
     /// <summary>False with GPU layers, where one more token is not cheap.</summary>
@@ -166,16 +166,17 @@ public sealed class SpeculativeDecoder
         else if (unused > 0) _engine.RewindSequence(_seq, _seq.TokenCount - unused);
     }
 
-    // A draft is useful while its probability is greater than its cost multiplied by the number of tokens per time, which is 1 to 2 with a draft model. The result changes
-    // little if this number or the cost is wrong by a factor of 2. A caller that often chooses other tokens than expected, for example because of a grammar, gets fewer drafts.
+    // A caller that often chooses other tokens than expected, for example because of a grammar, gets fewer drafts.
     private int DraftWithModel(int token, ReadOnlySpan<int> accepted, Span<int> drafts)
     {
         const float firstDrafts = 4; // So many good drafts are assumed at the start, so that a few wrong ones do not end the drafts.
-        var limit = 1.6f * _engine.DraftCost.DraftTime * Math.Max(1, (_expected + firstDrafts) / (_chosen + firstDrafts));
+        var cost = _engine.DraftCost;
+        var correction = Math.Max(1, (_expected + firstDrafts) / (_chosen + firstDrafts));
+        var stepLimit = cost.StepLimit * correction;
         var (count, steps, expected) = (0, 0, 0f);
         var start = Stopwatch.GetTimestamp();
-        if (limit < 1) count = _engine.Draft(_seq, token, accepted, drafts, limit, out steps, out expected);
-        _engine.DraftCost.AddSteps(steps, Stopwatch.GetTimestamp() - start);
+        if (stepLimit < 1) count = _engine.Draft(_seq, token, accepted, drafts, cost.UseLimit * correction, stepLimit, out steps, out expected);
+        cost.AddSteps(steps, Stopwatch.GetTimestamp() - start);
         // Old passes lose their weight. Thus the drafts also come back after some passes without them.
         var weight = count > 0 ? 1 - 1 / 32f : 1 - 1 / 64f;
         _expected = weight * _expected + expected;

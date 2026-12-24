@@ -101,14 +101,16 @@ public sealed class LlmHyperParams
         // In the draft model of Gemma 4, all blocks are for multi-token prediction. Its own count is then the same.
         var nextnBlocks = arch == LlmArchitectureKind.Gemma4Assistant ? 0 : gguf.GetInt(Key("nextn_predict_layers"), 0);
         if (nextnBlocks < 0 || nextnBlocks >= blockCount) throw new InvalidDataException($"Invalid {Key("nextn_predict_layers")} = {nextnBlocks} for {blockCount} blocks.");
+        var allBlocks = blockCount;
         blockCount -= nextnBlocks;
 
         var contextLength = gguf.GetInt(Key("context_length"), 4096);
         var embd = gguf.GetInt(Key("embedding_length"));
         var headCount = gguf.GetInt(Key("attention.head_count"));
 
-        var kvArr = ExpandPerLayer(gguf.GetIntArray(Key("attention.head_count_kv")), blockCount, headCount);
-        var ffArr = ExpandPerLayer(gguf.GetIntArray(Key("feed_forward_length")), blockCount, 0);
+        // The arrays also have the values of the blocks for multi-token prediction.
+        var kvArr = ExpandPerLayer(gguf.GetIntArray(Key("attention.head_count_kv")), allBlocks, headCount);
+        var ffArr = ExpandPerLayer(gguf.GetIntArray(Key("feed_forward_length")), allBlocks, 0);
 
         var defaultHeadDim = embd / headCount;
         var keyLen = gguf.GetInt(Key("attention.key_length"), defaultHeadDim);
@@ -133,7 +135,7 @@ public sealed class LlmHyperParams
         var softcap = gguf.GetFloat(Key("final_logit_softcapping"), 0f);
         var slidingWindow = gguf.GetInt(Key("attention.sliding_window"), 0);
 
-        var isSwa = new bool[blockCount];
+        var isSwa = new bool[allBlocks];
         var swaPattern = gguf.GetBoolArray(Key("attention.sliding_window_pattern"));
         if (swaPattern != null)
         {
@@ -142,7 +144,7 @@ public sealed class LlmHyperParams
         }
 
         var sharedKv = gguf.GetInt(Key("attention.shared_kv_layers"), 0);
-        var kvSource = new int[blockCount];
+        var kvSource = new int[allBlocks];
         Array.Fill(kvSource, -1);
         if (arch == LlmArchitectureKind.Gemma4 && sharedKv > 0)
         {
@@ -154,7 +156,7 @@ public sealed class LlmHyperParams
 
         var embdPerLayer = gguf.GetInt(Key("embedding_length_per_layer_input"), 0);
 
-        var isRecr = new bool[blockCount];
+        var isRecr = new bool[allBlocks];
         if (arch == LlmArchitectureKind.Qwen35)
         {
             var recrArr = gguf.GetBoolArray(Key("attention.recurrent_layers"));

@@ -45,17 +45,17 @@ public sealed class DraftModelTests
     // Reference
     // =========================================================================
 
-    private static unsafe float[] Values(GgufTensorInfo t, int row = 0)
+    internal static unsafe float[] Values(GgufTensorInfo t, int row = 0)
     {
         var values = new float[t.Ne0];
         fixed (float* p = values) GgmlQuant.DequantizeRow(t.Type, t.GetRowPointer(row), p, values.Length);
         return values;
     }
 
-    private static float[] Multiply(GgufTensorInfo w, float[] x) =>
+    internal static float[] Multiply(GgufTensorInfo w, float[] x) =>
         Enumerable.Range(0, (int)w.Ne1).Select(r => (float)Values(w, r).Zip(x, (a, b) => (double)a * b).Sum()).ToArray();
 
-    private static float[] Norm(float[] x, GgufTensorInfo w, float eps)
+    internal static float[] Norm(float[] x, GgufTensorInfo w, float eps)
     {
         var scale = 1 / Math.Sqrt(x.Sum(v => (double)v * v) / x.Length + eps);
         return x.Zip(Values(w), (v, s) => (float)(v * scale * s)).ToArray();
@@ -160,20 +160,29 @@ public sealed class DraftModelTests
         for (var count = 0; count <= drafts.Length; count++)
         {
             Array.Clear(drafts);
-            Assert.Equal(count, engine.Draft(seq, 20, [], drafts, (count == 0 ? 1f : limits[count - 1]) * 0.9999f, out var steps, out var expected));
+            var limit = (count == 0 ? 1f : limits[count - 1]) * 0.9999f;
+            Assert.Equal(count, engine.Draft(seq, 20, [], drafts, limit, 0f, out var steps, out var expected));
             Assert.Equal(Math.Min(count + 1, drafts.Length), steps);
             Assert.Equal(limits[..count].Sum(), expected, 1e-6f);
             Assert.Equal(tokens[..count], drafts[..count]);
         }
-        Assert.Equal(2, engine.Draft(seq, 20, [], drafts.AsSpan(0, 2), 0f, out _, out _));
-        Assert.Equal(0, engine.Draft(seq, 20, [], [], 0f, out var none, out _));
+        for (var count = 1; count <= drafts.Length; count++)
+        {
+            // The probability of the last draft is too low for one more step, but sufficient for its use.
+            Assert.Equal(count, engine.Draft(seq, 20, [], drafts, 0f, limits[count - 1] * 1.0001f, out var steps, out var expected));
+            Assert.Equal(count, steps);
+            Assert.Equal(limits[..count].Sum(), expected, 1e-6f);
+            Assert.Equal(tokens[..count], drafts[..count]);
+        }
+        Assert.Equal(2, engine.Draft(seq, 20, [], drafts.AsSpan(0, 2), 0f, 0f, out _, out _));
+        Assert.Equal(0, engine.Draft(seq, 20, [], [], 0f, 0f, out var none, out _));
         Assert.Equal(0, none);
 
         // A grammar that ends the text, and lists without a token of the vocabulary
-        Assert.Equal(0, engine.Draft(seq, 20, [endOfSequence], drafts, 0f, out _, out _));
-        Assert.Equal(0, engine.Draft(seq, 20, [weights.Params.VocabSize], drafts, 0f, out _, out _));
-        Assert.Equal(0, engine.Draft(seq, 20, [-1, weights.Params.VocabSize + 7], drafts, 0f, out _, out _));
-        Assert.Equal(6, engine.Draft(seq, 20, [33], drafts, 0f, out _, out _));
+        Assert.Equal(0, engine.Draft(seq, 20, [endOfSequence], drafts, 0f, 0f, out _, out _));
+        Assert.Equal(0, engine.Draft(seq, 20, [weights.Params.VocabSize], drafts, 0f, 0f, out _, out _));
+        Assert.Equal(0, engine.Draft(seq, 20, [-1, weights.Params.VocabSize + 7], drafts, 0f, 0f, out _, out _));
+        Assert.Equal(6, engine.Draft(seq, 20, [33], drafts, 0f, 0f, out _, out _));
         Assert.Equal(33, drafts[0]);
     });
 
@@ -529,9 +538,9 @@ public sealed class DraftModelTests
             int stopped = 0, wrong = 0;
             for (var i = 0; i < 100; i++)
             {
-                var tokens = i == 0 ? length : 1.6 * drafts.DraftTime < 1 ? 1 + i % 7 : 1;
+                var tokens = i == 0 ? length : drafts.StepLimit < 1 ? 1 + i % 7 : 1;
                 drafts.AddPass(tokens, 300 * (1 + cost * (tokens - 1)) * (i == 0 ? slowdown : 1));
-                if (1.6 * drafts.DraftTime >= 1) stopped++;
+                if (drafts.StepLimit >= 1) stopped++;
                 if (drafts.TokenCost < 0.5 * cost || drafts.TokenCost > 2.5 * cost) wrong++;
             }
             Assert.InRange(stopped, 0, 2);
@@ -566,7 +575,7 @@ public sealed class DraftModelTests
             drafts.AddSteps(tokens - 1, 3 * (tokens - 1));
         }
         for (var i = 0; i < 3; i++) drafts.AddPass(1, 160);
-        Assert.True(1.6 * drafts.DraftTime < 1);
+        Assert.True(drafts.StepLimit < 1);
     }
 
     [Fact]
@@ -581,7 +590,7 @@ public sealed class DraftModelTests
         int[] list = [5, 6, 7];
         var logits = new float[weights.Params.VocabSize];
         var passes = 0;
-        bool IsTooHigh() => passes < 1000 && 1.6f * engine.DraftCost.DraftTime >= 1;
+        bool IsTooHigh() => passes < 1000 && engine.DraftCost.StepLimit >= 1;
         while (IsTooHigh())
         {
             using var seq = engine.CreateSequence();

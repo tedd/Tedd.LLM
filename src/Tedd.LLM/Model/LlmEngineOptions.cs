@@ -53,6 +53,12 @@ public sealed class LlmEngineOptions
     public Gemma4DraftModel DraftModel { get; init; }
 
     /// <summary>
+    /// Let <see cref="SpeculativeDecoder"/> use the block for multi-token prediction, which some Qwen3.5 models have. Without such a block, this has no effect. It adds a small
+    /// part to the time of a prompt. The GPU backend does not use the block.
+    /// </summary>
+    public bool MultiTokenPrediction { get; init; }
+
+    /// <summary>
     /// The n-gram lookup of <see cref="SpeculativeDecoder"/> learns from the texts that the engine generated for all sequences, and not only from the sequence itself. This changes
     /// the time of a text and the number of its drafts, but never the text. Set it to false if the sequences belong to users who must not learn from each other: the user of a
     /// sequence can find parts of the other texts by the time or by the number of drafts.

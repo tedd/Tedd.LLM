@@ -25,7 +25,7 @@ public interface ILlmGpuBackend : IDisposable
 }
 
 /// <summary>Pure-C# inference engine driving resident <see cref="LlmWeights"/> on CPU or Vulkan compute GPU.</summary>
-public sealed unsafe class LlmEngine : IDisposable
+public sealed unsafe partial class LlmEngine : IDisposable
 {
     private readonly LlmWeights _weights;
     private readonly LlmHyperParams _hp;
@@ -92,7 +92,7 @@ public sealed unsafe class LlmEngine : IDisposable
         DraftCost = new DraftCost(_decodeThreads);
         if (repackWeights && !IsGpuActive)
         {
-            _ = KernelPreparation.Start(weights.File.Tensors.Values.Where(t => t.Dimensions.Length > 1).Select(t => t.Type), AddFirstMethods);
+            _ = KernelPreparation.Start(weights.File.Tensors.Values.Where(t => t.RowCount > 1).Select(t => t.Type), AddFirstMethods);
             weights.InterleaveForDecode(_decodeThreads);
         }
         _ = weights.Tokenizer; // It was built at the same time. An error in its data must appear before the first use of the engine.
@@ -124,6 +124,7 @@ public sealed unsafe class LlmEngine : IDisposable
     {
         _kvCacheType = options.EffectiveKvCacheType;
         if (!options.ShareLookup) SharedNgrams = null;
+        if (options.MultiTokenPrediction && !IsGpuActive) _nextn = weights.Nextn;
         if (options.DraftModel == null) return;
         if (!ReferenceEquals(options.DraftModel.Target, weights)) throw new ArgumentException("The draft model was loaded for other weights.", nameof(options));
         if (!IsGpuActive) DraftModel = options.DraftModel;
@@ -311,13 +312,36 @@ public sealed unsafe class LlmEngine : IDisposable
     }
 
     /// <summary>
-    /// Write drafts of the tokens after <paramref name="token"/>, which is not yet a part of <paramref name="seq"/>. See <see cref="Gemma4DraftModel.Draft"/>. The engine
-    /// must have a <see cref="DraftModel"/>.
+    /// Write the most probable tokens after <paramref name="token"/>, which comes after the tokens of <paramref name="seq"/>, but is not yet a part of it. The engine must
+    /// have <see cref="HasDraftModel"/>. The last draft is the one before an end-of-generation token, or before the estimated probability that the model accepts all drafts is
+    /// less than <paramref name="limit"/>. If this probability is less than <paramref name="stepLimit"/>, the next draft is not calculated. If a grammar permits only a few
+    /// tokens after <paramref name="token"/>, give them in <paramref name="accepted"/>. Returns the number of drafts. <paramref name="steps"/> is the number of calculated
+    /// tokens, and <paramref name="expected"/> the estimated number of drafts that the model accepts.
     /// </summary>
-    internal int Draft(LlmSequenceState seq, int token, ReadOnlySpan<int> accepted, Span<int> drafts, float limit, out int steps, out float expected)
+    internal int Draft(LlmSequenceState seq, int token, ReadOnlySpan<int> accepted, Span<int> drafts, float limit, float stepLimit, out int steps, out float expected)
     {
+        steps = 0;
+        expected = 0f;
+        if (drafts.IsEmpty || !(DraftModel != null ? DraftModel.Begin(seq, token) : BeginNextn(seq, token, drafts.Length))) return 0;
+        var count = 0;
+        var product = 1f;
         CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
-        try { return DraftModel.Draft(seq, token, accepted, drafts, limit, _decodeThreads, out steps, out expected); }
+        try
+        {
+            do
+            {
+                var permitted = count == 0 ? accepted : default;
+                var draft = DraftModel != null ? DraftModel.Next(permitted, _decodeThreads, out var probability) : NextNextn(permitted, _decodeThreads, out probability);
+                steps++;
+                // The draft model of Gemma 4 is too confident: the large model accepts a draft with the probability p in about p * p of all cases.
+                product *= DraftModel != null ? probability * probability : probability;
+                if (!(product >= limit) || _weights.Tokenizer.IsEndOfGeneration(draft)) break;
+                drafts[count++] = draft;
+                expected += product;
+            }
+            while (count < drafts.Length && product >= stepLimit);
+            return count;
+        }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
 
@@ -542,7 +566,8 @@ public sealed unsafe class LlmEngine : IDisposable
             fixed (float* logitsPtr = outLogits)
                 ComputeLogits(tokens[first..], normPtr, logitsPtr, threads, selections);
         }
-        seq.KeepHidden(startPos, DraftModel != null ? new ReadOnlySpan<float>(normPtr, nTok * embd) : default);
+        if (_nextn != null) AppendNextn(seq, tokens, startPos + nTok - tokens.Length, normPtr, nTok, threads);
+        else seq.KeepHidden(startPos, DraftModel != null ? new ReadOnlySpan<float>(normPtr, nTok * embd) : default);
         GC.KeepAlive(this); // Its work buffers must stay allocated until the pass is complete.
     }
 
@@ -721,7 +746,7 @@ public sealed unsafe class LlmEngine : IDisposable
         for (var b = 0; b < bCount; b++)
         {
             Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
-            seqs[b].KeepHidden(positions[b], DraftModel != null ? new ReadOnlySpan<float>(normPtr + (long)b * embd, embd) : default);
+            seqs[b].KeepHidden(positions[b], HasDraftModel ? new ReadOnlySpan<float>(normPtr + (long)b * embd, embd) : default);
         }
         GC.KeepAlive(this); // As in ForwardCpuTokens
     }
@@ -753,11 +778,12 @@ public sealed unsafe class LlmEngine : IDisposable
         var qDim = nHeads * headDim;
         var kvDim = nKvHeads * headDim;
         var hasOwnKv = _hp.HasOwnKv(il);
-        var kvLayer = seq.KvLayers[_hp.EffectiveKvLayer(il)];
+        var isNextn = il >= _hp.BlockCount;
+        var kvLayer = isNextn ? seq.NextnKv : seq.KvLayers[_hp.EffectiveKvLayer(il)];
         var rotDim = isSwa ? _hp.RopeDimCountSwa : _hp.RopeDimCount;
         var freqBase = isSwa ? _hp.RopeFreqBaseSwa : _hp.RopeFreqBase;
         var scale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
-        var swaWindow = isSwa ? _hp.SlidingWindow : 0;
+        var swaWindow = isSwa ? _hp.SlidingWindow : isNextn && seq.NextnStart > 0 ? startPos + nTok - seq.NextnStart : 0;
 
         // The last layer keeps the per-token path, because at most one token has an output there.
         var packed = firstOut == 0 && nTok >= PrefillAttention.MinTokens && PrefillAttention.Supports(nHeads, nKvHeads, headDim);
@@ -775,7 +801,11 @@ public sealed unsafe class LlmEngine : IDisposable
                 var kBias = layer.AttnKBias != null ? (float*)layer.AttnKBias.DataPointer : null;
                 var vBias = layer.AttnVBias != null ? (float*)layer.AttnVBias.DataPointer : null;
 
-                if (isQwen35)
+                if (isNextn && firstOut >= nTok)
+                {
+                    CpuTensorOps.MatMulQkv(layer.AttnK, layer.AttnV, null, normPtr, kPtr, vPtr, null, nTok, threads, kBias, vBias, null, prologue, [_x.Array, _proj.Array]);
+                }
+                else if (isQwen35)
                 {
                     CpuTensorOps.MatMulQkv(layer.AttnQ, layer.AttnK, layer.AttnV, normPtr, qgPtr, kPtr, vPtr, nTok, threads, qBias, kBias, vBias, prologue, [_x.Array, _proj.Array]);
                     var headBytes = headDim * 4L;
@@ -1284,10 +1314,11 @@ public sealed unsafe class LlmEngine : IDisposable
         var maxHeadDim = Math.Max(_hp.KeyLength, _hp.KeyLengthSwa);
         var maxQDim = _hp.HeadCount * maxHeadDim;
         var maxKvHeads = 1;
-        for (var i = 0; i < _hp.BlockCount; i++) maxKvHeads = Math.Max(maxKvHeads, _hp.HeadCountKv(i));
+        var blocks = _hp.BlockCount + (_nextn != null ? 1 : 0);
+        for (var i = 0; i < blocks; i++) maxKvHeads = Math.Max(maxKvHeads, _hp.HeadCountKv(i));
         var maxKvDim = maxKvHeads * maxHeadDim;
         var maxFf = 0;
-        for (var i = 0; i < _hp.BlockCount; i++) maxFf = Math.Max(maxFf, _hp.FeedForwardLength(i));
+        for (var i = 0; i < blocks; i++) maxFf = Math.Max(maxFf, _hp.FeedForwardLength(i));
 
         WorkBuffer.Ensure(ref _x, nTok * embd);
         WorkBuffer.Ensure(ref _norm, nTok * embd);

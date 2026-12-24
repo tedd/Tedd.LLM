@@ -1,14 +1,45 @@
-// Purpose: verify models with a block for multi-token prediction (MTP).
-// Responsibilities: the block must not change the output of the model.
+// Purpose: prove that the block for multi-token prediction (MTP) calculates what its architecture defines, and that it changes nothing except the speed of the model.
+// Responsibilities: compare the drafts with a scalar reference, check the KV rows of the block after all kinds of passes, and check that the model keeps its bits.
+// Design intent: the tests of SpeculativeDecoder also use models with the block. A wrong KV row costs drafts only, thus no other test would find it.
+using System.Runtime.InteropServices;
+using System.Text;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Model;
 using Xunit;
+using static Tedd.LLM.Tests.DraftModelTests;
 
 namespace Tedd.LLM.Tests;
 
 [Collection(WorkerPoolOwnerCollection.Name)]
 public sealed class MultiTokenPredictionTests
 {
+    private const int Context = 160;
+
+    private static void WithModel(string arch, GgmlType type, Action<LlmWeights> test, Action<byte[]> change = null)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"mtp-{arch}-{type}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
+            if (change != null)
+            {
+                var data = File.ReadAllBytes(path);
+                change(data);
+                File.WriteAllBytes(path, data);
+            }
+            using var weights = LlmWeights.Load(path);
+            test(weights);
+        }
+        finally { File.Delete(path); }
+    }
+
+    private static LlmEngine CreateEngine(LlmWeights weights, bool prediction = true, KvCacheType kv = KvCacheType.F32, bool repack = true) =>
+        new(weights, new LlmEngineOptions { MaxContextTokens = Context, DecodeThreads = 4, BatchThreads = 3, MultiTokenPrediction = prediction, KvCacheType = kv, RepackWeights = repack });
+
+    private static bool SameBits(ReadOnlySpan<float> a, ReadOnlySpan<float> b) => MemoryMarshal.AsBytes(a).SequenceEqual(MemoryMarshal.AsBytes(b));
+
+    private static int[] RandomTokens(LlmWeights weights, int count, Random rng) => Enumerable.Range(0, count).Select(_ => rng.Next(4, weights.Params.VocabSize)).ToArray();
+
     [Theory]
     [InlineData("qwen35", GgmlType.F32, 1)]
     [InlineData("qwen35-equal", GgmlType.Q4_K, 2)]
@@ -27,14 +58,280 @@ public sealed class MultiTokenPredictionTests
             Assert.Equal(4 * repeats, weights.Params.BlockCount);
             Assert.Equal(blocks, weights.Params.NextnBlockCount);
             Assert.Equal(weights.Params.BlockCount, weights.Layers.Length);
-            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 2, batchThreads: 2);
+            using var engine = CreateEngine(weights, prediction: false);
+            Assert.False(engine.HasDraftModel);
             using var seq = engine.CreateSequence();
             var logits = new float[weights.Params.VocabSize * 2];
             engine.ForwardTokens(seq, [1, 4, 5, 6, 7, 8, 9, 10, 11, 12], logits);
             engine.ForwardTokens(seq, [13], logits.AsSpan(weights.Params.VocabSize));
             Assert.DoesNotContain(logits, float.IsNaN);
+            Assert.Null(seq.NextnKv); // Without the option, the block costs nothing.
             return logits;
         }
         finally { File.Delete(path); }
     }
+
+    // =========================================================================
+    // Reference
+    // =========================================================================
+
+    /// <summary>The input vector of the block for a token, and for the hidden state of the token before it.</summary>
+    private static float[] Input(LlmWeights weights, int token, float[] before)
+    {
+        GgufTensorInfo T(string name) => weights.File.RequireTensor($"blk.{weights.Params.BlockCount}.nextn.{name}.weight");
+        var eps = weights.Params.RmsNormEps;
+        return Multiply(T("eh_proj"), [.. Norm(Values(weights.TokenEmbd, token), T("enorm"), eps), .. Norm(before, T("hnorm"), eps)]);
+    }
+
+    /// <summary>
+    /// The block with scalar code for the last one of <paramref name="inputs"/>, which start at position <paramref name="first"/>: its probabilities for all tokens, and the
+    /// hidden state for the next step.
+    /// </summary>
+    private static (double[] Probabilities, float[] Hidden) Reference(LlmWeights weights, List<float[]> inputs, int first)
+    {
+        var (hp, il) = (weights.Params, weights.Params.BlockCount);
+        GgufTensorInfo T(string name) => weights.File.RequireTensor($"blk.{il}.{name}.weight");
+        var (heads, kvHeads, headDim, eps, half) = (hp.HeadCount, hp.HeadCountKv(il), hp.HeadDim(il), hp.RmsNormEps, hp.RopeDimCount / 2);
+
+        float[] Head(float[] row, int head, string norm, int position) // The part for one head, with its norm and its rotation
+        {
+            var v = Norm(row[(head * headDim)..((head + 1) * headDim)], T(norm), eps);
+            for (var i = 0; i < half; i++)
+            {
+                var angle = position * Math.Pow(hp.RopeFreqBase, -(double)i / half);
+                (v[i], v[i + half]) = ((float)(v[i] * Math.Cos(angle) - v[i + half] * Math.Sin(angle)), (float)(v[i] * Math.Sin(angle) + v[i + half] * Math.Cos(angle)));
+            }
+            return v;
+        }
+
+        var normed = inputs.Select(v => Norm(v, T("attn_norm"), eps)).ToArray();
+        var keys = normed.Select((v, i) =>
+        {
+            var row = Multiply(T("attn_k"), v);
+            return Enumerable.Range(0, kvHeads).Select(h => Head(row, h, "attn_k_norm", first + i)).ToArray();
+        }).ToArray();
+        var values = normed.Select(v => Multiply(T("attn_v"), v)).ToArray();
+        var queries = Multiply(T("attn_q"), normed[^1]); // [head][query, gate]
+        var result = new float[heads * headDim];
+        for (var h = 0; h < heads; h++)
+        {
+            var query = Head(queries, 2 * h, "attn_q_norm", first + inputs.Count - 1);
+            var kvHead = h / (heads / kvHeads);
+            var scores = keys.Select(k => Math.Exp(query.Zip(k[kvHead], (a, b) => (double)a * b).Sum() / Math.Sqrt(headDim))).ToArray();
+            for (var i = 0; i < headDim; i++)
+            {
+                var value = scores.Select((s, p) => s * values[p][kvHead * headDim + i]).Sum() / scores.Sum();
+                result[h * headDim + i] = (float)(value / (1 + Math.Exp(-queries[(2 * h + 1) * headDim + i])));
+            }
+        }
+        var x = inputs[^1].Zip(Multiply(T("attn_output"), result), (a, b) => a + b).ToArray();
+        var input = Norm(x, T("post_attention_norm"), eps);
+        var gated = Multiply(T("ffn_gate"), input).Zip(Multiply(T("ffn_up"), input), (g, u) => (float)(g / (1 + Math.Exp(-g)) * u)).ToArray();
+        x = x.Zip(Multiply(T("ffn_down"), gated), (a, b) => a + b).ToArray();
+        var hidden = Norm(x, T("nextn.shared_head_norm"), eps);
+        var logits = Multiply(weights.OutputWeight, hidden);
+        var best = logits.OrderDescending().Take(10).Sum(v => Math.Exp(v));
+        return (logits.Select(v => Math.Exp(v) / best).ToArray(), hidden);
+    }
+
+    /// <summary>The normalized hidden state of the model after each token.</summary>
+    private static float[][] States(LlmEngine engine, int[] tokens)
+    {
+        using var seq = engine.CreateSequence();
+        var logits = new float[engine.Weights.Params.VocabSize];
+        return tokens.Select(token =>
+        {
+            engine.ForwardTokens(seq, [token], logits);
+            return seq.LastHidden.ToArray();
+        }).ToArray();
+    }
+
+    /// <summary>
+    /// Compare four drafts with the reference. The block of <paramref name="seq"/> must have rows from position <paramref name="first"/> on. An empty state in
+    /// <paramref name="states"/> is one that the engine cannot know.
+    /// </summary>
+    private static double Compare(LlmEngine engine, LlmSequenceState seq, int[] tokens, float[][] states, int first)
+    {
+        var weights = engine.Weights;
+        float[] Before(int position) => position > 0 && states[position - 1].Length > 0 ? states[position - 1] : new float[weights.Params.EmbeddingLength];
+        var inputs = Enumerable.Range(first, seq.TokenCount - first).Select(p => Input(weights, tokens[p], Before(p))).ToList();
+        var hidden = states[seq.TokenCount - 1];
+        var token = 5 + seq.TokenCount % 50;
+        var largest = 0.0;
+        Assert.True(engine.BeginNextn(seq, token, 4));
+        for (var step = 0; step < 4; step++)
+        {
+            inputs.Add(Input(weights, token, hidden));
+            (var expected, hidden) = Reference(weights, inputs, first);
+            token = engine.NextNextn([], 4, out var probability);
+            largest = Math.Max(largest, Math.Max(Math.Abs(probability - expected[token]), expected.Max() - expected[token]));
+        }
+        return largest;
+    }
+
+    [Theory]
+    [InlineData("qwen35-mtp", GgmlType.F32, KvCacheType.F32, true, 1e-4)]
+    [InlineData("qwen35-equal-mtp", GgmlType.F32, KvCacheType.F16, false, 1e-3)]
+    [InlineData("qwen35-mtp", GgmlType.Q8_0, KvCacheType.F32, true, 0.03)] // The kernels also quantize the input of a quantized matrix.
+    public void DraftsAreEqualToAScalarReference(string arch, GgmlType type, KvCacheType kv, bool repack, double tolerance) => WithModel(arch, type, weights =>
+    {
+        using var engine = CreateEngine(weights, kv: kv, repack: repack);
+        var tokens = RandomTokens(weights, 90, new Random(3));
+        var states = States(engine, tokens);
+        var logits = new float[weights.Params.VocabSize];
+        // The numbers of tokens of the passes. A negative number is a pass without logits.
+        foreach (var passes in (int[][])[[1], [5], [8], [40], [-40], [-40, 1], [-30, 20], [-3, -9, 3], [20, 1, 1, 7, 2], [-70, -5, 15]])
+        {
+            using var seq = engine.CreateSequence();
+            foreach (var pass in passes) engine.ForwardTokens(seq, tokens.AsSpan(seq.TokenCount, Math.Abs(pass)), logits, computeLogits: pass > 0);
+            Assert.Equal((0, seq.TokenCount), (seq.NextnStart, seq.NextnEnd));
+            var difference = Compare(engine, seq, tokens, states, 0);
+            Assert.True(difference < tolerance, $"passes {string.Join(' ', passes)}: {difference}");
+        }
+    });
+
+    [Fact]
+    public void RowsBeforeAGapAreNotUsed() => WithModel("qwen35-mtp", GgmlType.F32, weights =>
+    {
+        using var engine = CreateEngine(weights);
+        var vocab = weights.Params.VocabSize;
+        var tokens = RandomTokens(weights, 60, new Random(8));
+        var states = States(engine, tokens);
+        var logits = new float[vocab];
+        float[][] Without(int position) => [.. states.Select((s, p) => p == position ? [] : s)];
+        void Check(LlmSequenceState s, float[][] known, int first)
+        {
+            Assert.InRange(Compare(engine, s, tokens, known, first), 0, 1e-3);
+            Assert.Equal(first, s.NextnStart);
+        }
+
+        using var seq = engine.CreateSequence();
+        engine.ForwardTokens(seq, tokens.AsSpan(0, 20), logits);
+        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 0);
+
+        // A shared pass of several sequences leaves the hidden states, but it writes no rows.
+        using var other = engine.CreateSequence();
+        engine.ForwardTokens(other, tokens.AsSpan(30, 10), logits);
+        for (var i = 20; i < 23; i++) engine.ForwardBatchSingleToken([seq, other], [tokens[i], tokens[i + 20]], [logits, new float[vocab]]);
+        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 23);
+        Check(seq, states, 23);
+        engine.ForwardTokens(seq, tokens.AsSpan(23, 9), logits);
+        Check(seq, states, 23);
+        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 23);
+
+        // A snapshot has no rows and no hidden state.
+        using (var restored = LlmSequenceState.DeserializeCheckpoint(weights.Params, Context, seq.SerializeCheckpoint(seq.TokenCount)))
+        {
+            Assert.False(engine.BeginNextn(restored, 5, 1));
+            engine.ForwardTokens(restored, tokens.AsSpan(32, 8), logits);
+            Check(restored, Without(31), 32);
+        }
+
+        // The rows of removed tokens are not valid again.
+        var saved = seq.SaveRecurrentState();
+        engine.ForwardTokens(seq, tokens.AsSpan(40, 12), logits);
+        using (var fork = engine.ForkSequence(seq, saved))
+        {
+            engine.ForwardTokens(fork, tokens.AsSpan(32, 10), logits);
+            Check(fork, Without(31), 23);
+        }
+        engine.RewindSequence(seq, saved);
+        Assert.False(engine.BeginNextn(seq, 5, 1));
+        engine.ForwardTokens(seq, tokens.AsSpan(32, 10), logits);
+        Check(seq, Without(31), 23);
+        engine.RewindSequence(seq, 0);
+        engine.ForwardTokens(seq, tokens.AsSpan(0, 4), logits);
+        Check(seq, states, 0);
+    });
+
+    // =========================================================================
+    // Use in the decoder
+    // =========================================================================
+
+    [Theory]
+    [InlineData("qwen35-mtp", GgmlType.F32, KvCacheType.F32, true)]
+    [InlineData("qwen35-mtp", GgmlType.Q8_0, KvCacheType.F16, true)]
+    [InlineData("qwen35-equal-mtp", GgmlType.Q4_K, KvCacheType.F32, true)]
+    [InlineData("qwen35-equal-mtp", GgmlType.Q4_K, KvCacheType.F32, false)]
+    public void TheModelKeepsItsBitsAndTheRowsDoNotDependOnTheDrafts(string arch, GgmlType type, KvCacheType kv, bool repack) => WithModel(arch, type, weights =>
+    {
+        using var plain = CreateEngine(weights, prediction: false, kv, repack);
+        using var engine = CreateEngine(weights, kv: kv, repack: repack);
+        var vocab = weights.Params.VocabSize;
+        var rng = new Random(5);
+        int drafted = 0, accepted = 0;
+        for (var run = 0; run < 16; run++)
+        {
+            var prompt = RandomTokens(weights, rng.Next(1, 70), rng);
+            var steps = rng.Next(1, 90);
+            using var expected = plain.CreateSequence();
+            using var single = engine.CreateSequence(); // With the block, but without drafts
+            using var actual = engine.CreateSequence();
+            var (logits, unused, first) = (new float[vocab], new float[vocab], new float[vocab]);
+            var part = rng.Next(0, prompt.Length);
+            foreach (var tokens in (int[][])[prompt[..part], prompt[part..]])
+            {
+                plain.ForwardTokens(expected, tokens, logits, computeLogits: tokens.Length > prompt.Length / 2);
+                engine.ForwardTokens(single, tokens, unused, computeLogits: tokens.Length > prompt.Length / 2);
+                engine.ForwardTokens(actual, tokens, first, computeLogits: tokens.Length > prompt.Length / 2);
+            }
+            Assert.True(SameBits(logits, first), $"prompt of run {run}");
+            engine.DraftCost.Fixed = run % 2 == 0 ? 0f : 0.02f;
+            var decoder = new SpeculativeDecoder(engine, actual, prompt, first);
+            for (var step = 0; step < steps; step++)
+            {
+                // The caller accepts most of the drafts. A grammar can limit its choice.
+                var token = decoder.Pending.Length > 0 && rng.Next(5) != 0 ? decoder.Pending[0] : rng.Next(4, vocab);
+                int[] next = rng.Next(4) == 0 ? [rng.Next(4, vocab), rng.Next(4, vocab)] : [];
+                plain.ForwardTokens(expected, [token], logits);
+                engine.ForwardTokens(single, [token], unused);
+                decoder.Advance(token, steps - step, next);
+                if (next.Length == 0) Assert.True(SameBits(logits, decoder.Logits), $"run {run}, step {step}");
+                else foreach (var t in next) Assert.Equal(logits[t], decoder.Logits[t]);
+                if (rng.Next(12) != 0) continue;
+                decoder.Finish();
+                CompareSequences();
+            }
+            decoder.Finish();
+            CompareSequences();
+            drafted += decoder.DraftedTokens;
+            accepted += decoder.AcceptedTokens;
+
+            void CompareSequences()
+            {
+                SmallBatchDecodeTests.AssertSameState(expected, actual, $"run {run}");
+                Assert.Equal((0, expected.TokenCount), (actual.NextnStart, actual.NextnEnd));
+                SmallBatchDecodeTests.AssertSameRows(single.NextnKv, actual.NextnKv, expected.TokenCount, $"run {run}, rows of the block");
+                Assert.True(SameBits(single.LastHidden, actual.LastHidden));
+            }
+        }
+        Assert.InRange(accepted, 100, drafted - 100); // Both outcomes of a draft occurred.
+    });
+
+    [Theory]
+    [InlineData("nextn.eh_proj")]
+    [InlineData("nextn.enorm")]
+    [InlineData("nextn.hnorm")]
+    [InlineData("nextn.shared_head_norm")]
+    [InlineData("attn_norm")]
+    [InlineData("attn_q.")]
+    [InlineData("attn_k_norm")]
+    [InlineData("post_attention_norm")]
+    [InlineData("ffn_down")]
+    public void ABlockWithoutOneOfItsTensorsIsNotUsed(string tensor) => WithModel("qwen35-mtp", GgmlType.F32, weights =>
+    {
+        Assert.Null(weights.Nextn);
+        using var engine = CreateEngine(weights);
+        Assert.False(engine.HasDraftModel);
+        using var seq = engine.CreateSequence();
+        var logits = new float[weights.Params.VocabSize];
+        engine.ForwardTokens(seq, [5, 6, 7], logits);
+        Assert.DoesNotContain(logits, float.IsNaN);
+    }, data =>
+    {
+        var name = Encoding.ASCII.GetBytes($"blk.4.{tensor}");
+        var at = data.AsSpan().IndexOf(name);
+        Assert.True(at > 0);
+        data[at + name.Length - 1] = (byte)'x';
+    });
 }

@@ -508,17 +508,25 @@ public sealed unsafe class SmallBatchDecodeTests
         }
     }
 
+    internal static void AssertSameRows(LlmLayerKvCache expected, LlmLayerKvCache actual, int tokens, string label)
+    {
+        var layout = expected.Layout;
+        if (expected.Type == KvCacheType.F16)
+        {
+            Assert.True(layout.PlainRows(expected.K16, tokens).AsSpan().SequenceEqual(layout.PlainRows(actual.K16, tokens)), $"{label}: K rows");
+            Assert.True(layout.PlainRows(expected.V16, tokens).AsSpan().SequenceEqual(layout.PlainRows(actual.V16, tokens)), $"{label}: V rows");
+            return;
+        }
+        Assert.True(SameBits(layout.PlainRows(expected.K, tokens), layout.PlainRows(actual.K, tokens)), $"{label}: K rows");
+        Assert.True(SameBits(layout.PlainRows(expected.V, tokens), layout.PlainRows(actual.V, tokens)), $"{label}: V rows");
+    }
+
     internal static void AssertSameState(LlmSequenceState expected, LlmSequenceState actual, string label)
     {
         Assert.Equal(expected.TokenCount, actual.TokenCount);
         for (var il = 0; il < expected.KvLayers.Length; il++)
         {
-            if (expected.KvLayers[il] is { } kv)
-            {
-                var tokens = expected.TokenCount;
-                Assert.True(SameBits(kv.Layout.PlainRows(kv.K, tokens), kv.Layout.PlainRows(actual.KvLayers[il].K, tokens)), $"{label}: K rows of layer {il}");
-                Assert.True(SameBits(kv.Layout.PlainRows(kv.V, tokens), kv.Layout.PlainRows(actual.KvLayers[il].V, tokens)), $"{label}: V rows of layer {il}");
-            }
+            if (expected.KvLayers[il] != null) AssertSameRows(expected.KvLayers[il], actual.KvLayers[il], expected.TokenCount, $"{label}, layer {il}");
             if (expected.ConvStates[il] != null) Assert.True(SameBits(expected.ConvStates[il], actual.ConvStates[il]), $"{label}: convolution state of layer {il}");
             if (expected.SsmStates[il] != null) Assert.True(SameBits(expected.SsmStates[il], actual.SsmStates[il]), $"{label}: recurrent state of layer {il}");
         }

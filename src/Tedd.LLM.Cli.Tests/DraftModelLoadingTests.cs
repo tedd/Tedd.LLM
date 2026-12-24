@@ -71,17 +71,33 @@ public sealed class DraftModelLoadingTests
 
     // ---- Generations ----
 
-    [Theory]
-    [InlineData(1)]
-    [InlineData(3)] // Generations at the same time share their passes, thus they have drafts only while one of them is alone.
-    public Task TheDraftModelDoesNotChangeTheText(int count) => WithFilesAsync(async (store, dir) =>
+    /// <summary>Add a model with a draft model, or a model with its own block for multi-token prediction.</summary>
+    private static LocalModelEntry AddModel(ModelStore store, string dir, bool hasBlock)
     {
-        Pull(store, dir, "a");
-        using var plain = Load(store.Resolve("a"), new DraftModelSettings(Enabled: false));
-        using var model = Load(store.Resolve("a"), parallel: count);
-        Assert.Null(plain.Engine.DraftModel);
-        Assert.NotNull(model.Engine.DraftModel);
-        Assert.EndsWith(" + draft model", model.PlacementDescription);
+        if (!hasBlock)
+        {
+            Pull(store, dir, "a");
+            return store.Resolve("a");
+        }
+        var path = Path.Combine(dir, "mtp.gguf");
+        ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, "qwen35-mtp", GgmlType.Q8_0);
+        return store.Resolve(path);
+    }
+
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, 3)] // Generations at the same time share their passes, thus they have drafts only while one of them is alone.
+    [InlineData(true, 1)]
+    [InlineData(true, 3)]
+    public Task DraftsDoNotChangeTheText(bool hasBlock, int count) => WithFilesAsync(async (store, dir) =>
+    {
+        var entry = AddModel(store, dir, hasBlock);
+        using var plain = Load(entry, new DraftModelSettings(Enabled: false));
+        using var model = Load(entry, parallel: count);
+        Assert.False(plain.Engine.HasDraftModel);
+        Assert.True(model.Engine.HasDraftModel);
+        Assert.Equal(hasBlock, model.Engine.DraftModel == null);
+        Assert.EndsWith(hasBlock ? " + multi-token prediction" : " + draft model", model.PlacementDescription);
         int[] drafted = [0, 0], accepted = [0, 0]; // Without and with the option for the n-gram lookup, which has no effect on a draft model.
         for (var turn = 0; turn < 8; turn++)
         {
@@ -111,6 +127,13 @@ public sealed class DraftModelLoadingTests
         Assert.Null(model.Engine.DraftModel);
         using var other = Load(store.Resolve("a"), new DraftModelSettings(File: Path.Combine(dir, "draft.gguf")));
         Assert.NotNull(other.Engine.DraftModel);
+
+        AddModel(store, dir, hasBlock: true);
+        foreach (var (number, isOn) in new[] { (0, false), (2, true) })
+        {
+            using var own = Load(store.CreateFromModelfile("b", ModelfileParser.Parse($"FROM ./mtp.gguf\nPARAMETER draft_num_predict {number}\n"), dir));
+            Assert.Equal(isOn, own.Engine.HasDraftModel);
+        }
     });
 
     // ---- The model store ----

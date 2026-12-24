@@ -268,7 +268,7 @@ public static class LlamaCliHandler
               -b,  --batch-size <n>           Prefill chunk size (default: 512)
                    --lookup / --no-lookup     Decode repeated text several tokens at a time (same output, CPU only, default: on)
               -md, --model-draft <path>       Draft model for speculative decoding (same output, CPU only, Gemma 4 only; default: the one of the registered model)
-                   --no-draft                 Do not use a draft model
+                   --no-draft                 Do not use a draft model or the multi-token prediction (MTP) of a model
                    --logit-selection / --no-logit-selection
                                               Compute only the logits that the sampler can use (same output, CPU only, default: on)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)

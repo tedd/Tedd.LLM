@@ -350,7 +350,9 @@ public sealed class SpeculativeDecoderTests
         {
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
             using var weights = LlmWeights.Load(path);
-            using var engine = new LlmEngine(weights, Context, decodeThreads: 4, batchThreads: 3);
+            var options = new LlmEngineOptions { MaxContextTokens = Context, DecodeThreads = 4, BatchThreads = 3, MultiTokenPrediction = arch.EndsWith("-mtp", StringComparison.Ordinal) };
+            using var engine = new LlmEngine(weights, options);
+            Assert.Equal(options.MultiTokenPrediction, engine.HasDraftModel);
             test(engine);
         }
         finally
@@ -405,7 +407,8 @@ public sealed class SpeculativeDecoderTests
     public static TheoryData<string, GgmlType> Models() => new()
     {
         { "llama", GgmlType.F32 }, { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q4_K }, { "qwen3", GgmlType.Q6_K }, { "gemma4", GgmlType.Q4_K },
-        { "qwen35", GgmlType.F32 }, { "qwen35", GgmlType.Q4_K }, { "qwen35-equal", GgmlType.F32 }, { "qwen35-equal", GgmlType.Q4_K }, { "lfm2", GgmlType.Q8_0 }, { "lfm2", GgmlType.Q4_K }
+        { "qwen35", GgmlType.F32 }, { "qwen35", GgmlType.Q4_K }, { "qwen35-equal", GgmlType.F32 }, { "qwen35-equal", GgmlType.Q4_K }, { "lfm2", GgmlType.Q8_0 }, { "lfm2", GgmlType.Q4_K },
+        { "qwen35-mtp", GgmlType.F32 }, { "qwen35-equal-mtp", GgmlType.Q4_K }
     };
 
     [Theory]
@@ -509,6 +512,8 @@ public sealed class SpeculativeDecoderTests
     [InlineData("qwen35-equal", GgmlType.F32)]
     [InlineData("qwen35", GgmlType.Q8_0)]
     [InlineData("qwen35-equal", GgmlType.Q8_0)]
+    [InlineData("qwen35-mtp", GgmlType.F32)]
+    [InlineData("qwen35-equal-mtp", GgmlType.Q8_0)]
     [InlineData("lfm2", GgmlType.F32)]
     public void ManyWrongDraftsInSuccession(string arch, GgmlType type) => WithModel(arch, type, engine =>
     {
@@ -555,6 +560,7 @@ public sealed class SpeculativeDecoderTests
     [Theory]
     [InlineData("qwen35")]
     [InlineData("qwen35-equal")]
+    [InlineData("qwen35-equal-mtp")]
     [InlineData("lfm2")]
     public void SequencesWithDraftsDoNotShareTheirStates(string arch) => WithModel(arch, GgmlType.F32, engine =>
     {

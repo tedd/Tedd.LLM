@@ -32,6 +32,17 @@ internal sealed class DraftCost(int threads)
     /// <summary>The time that one more draft needs in the draft model and in the pass.</summary>
     public float DraftTime => Fixed ?? TokenCost + StepCost;
 
+    // A draft is useful while its probability is greater than its cost multiplied by the number of tokens per time, which is 1 to 2 with a draft model. The result changes
+    // little if this number or the cost is wrong by a factor of 1.5.
+    private const float TokenRate = 1.5f;
+    private const float NextDraft = 0.85f; // The usual probability of a draft if the one before it is right
+
+    /// <summary>A draft that a draft model has calculated is useful in the pass if its probability is not less than this value.</summary>
+    public float UseLimit => TokenRate * LookupTime;
+
+    /// <summary>The calculation of one more draft is useful if the probability of the last one is not less than this value.</summary>
+    public float StepLimit => TokenRate / NextDraft * DraftTime;
+
     /// <summary>Use this value instead of the measured ones, so that the drafts of a test do not depend on time.</summary>
     internal float? Fixed { get; set; }
 
