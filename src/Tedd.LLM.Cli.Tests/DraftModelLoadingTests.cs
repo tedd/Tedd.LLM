@@ -72,33 +72,38 @@ public sealed class DraftModelLoadingTests
 
     // ---- Generations ----
 
-    /// <summary>Add a model with a draft model, or a model with its own block for multi-token prediction.</summary>
-    private static LocalModelEntry AddModel(ModelStore store, string dir, bool hasBlock)
+    /// <summary>Add a model with its draft model, a model with its own block for multi-token prediction, or a model for which an ordinary model makes the drafts.</summary>
+    private static LocalModelEntry AddModel(ModelStore store, string dir, string source)
     {
-        if (!hasBlock)
+        if (source == "draft model")
         {
             Pull(store, dir, "a");
             return store.Resolve("a");
         }
-        var path = Path.Combine(dir, "mtp.gguf");
-        ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, "qwen35-mtp", GgmlType.Q8_0);
-        return store.Resolve(path);
+        var isOrdinary = source == "ordinary model";
+        var path = Path.Combine(dir, isOrdinary ? "qwen3.gguf" : "mtp.gguf");
+        ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, isOrdinary ? "qwen3" : "qwen35-mtp", GgmlType.Q8_0);
+        if (!isOrdinary) return store.Resolve(path);
+        ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(Path.Combine(dir, "llama.gguf"), "llama", GgmlType.Q8_0);
+        return store.CreateFromModelfile("b", ModelfileParser.Parse("FROM ./qwen3.gguf\nDRAFT ./llama.gguf\n"), dir);
     }
 
     [Theory]
-    [InlineData(false, 1)]
-    [InlineData(false, 3)] // Generations at the same time share their passes, thus they have drafts only while one of them is alone.
-    [InlineData(true, 1)]
-    [InlineData(true, 3)]
-    public Task DraftsDoNotChangeTheText(bool hasBlock, int count) => WithFilesAsync(async (store, dir) =>
+    [InlineData("draft model", 1)]
+    [InlineData("draft model", 3)] // Generations at the same time share their passes, thus they have drafts only while one of them is alone.
+    [InlineData("block", 1)]
+    [InlineData("block", 3)]
+    [InlineData("ordinary model", 1)]
+    [InlineData("ordinary model", 3)]
+    public Task DraftsDoNotChangeTheText(string source, int count) => WithFilesAsync(async (store, dir) =>
     {
-        var entry = AddModel(store, dir, hasBlock);
+        var entry = AddModel(store, dir, source);
         using var plain = Load(entry, new DraftModelSettings(Enabled: false));
         using var model = Load(entry, parallel: count);
         Assert.False(plain.Engine.HasDraftModel);
         Assert.True(model.Engine.HasDraftModel);
-        Assert.Equal(hasBlock, model.Engine.DraftModel == null);
-        Assert.EndsWith(hasBlock ? " + multi-token prediction" : " + draft model", model.PlacementDescription);
+        Assert.Equal(source == "block", model.Engine.DraftModel == null);
+        Assert.EndsWith(source == "block" ? " + multi-token prediction" : " + draft model", model.PlacementDescription);
         int[] drafted = [0, 0], accepted = [0, 0]; // Without and with the n-gram lookup
         for (var turn = 0; turn < 8; turn++)
         {
@@ -121,11 +126,12 @@ public sealed class DraftModelLoadingTests
     });
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task TheOptionForTheLookupAlsoAppliesWithADraftModel(bool hasBlock) => WithFilesAsync(async (store, dir) =>
+    [InlineData("draft model")]
+    [InlineData("block")]
+    [InlineData("ordinary model")]
+    public Task TheOptionForTheLookupAlsoAppliesWithADraftModel(string source) => WithFilesAsync(async (store, dir) =>
     {
-        using var model = Load(AddModel(store, dir, hasBlock));
+        using var model = Load(AddModel(store, dir, source));
         async Task<bool> LearnsTheText(bool lookup)
         {
             var result = await GenerateAsync(model, Letters(1, 10), LookupDecodingTests.CreateSampling("greedy", 1), lookup);
@@ -147,7 +153,7 @@ public sealed class DraftModelLoadingTests
         using var other = Load(store.Resolve("a"), new DraftModelSettings(File: Path.Combine(dir, "draft.gguf")));
         Assert.NotNull(other.Engine.DraftModel);
 
-        AddModel(store, dir, hasBlock: true);
+        AddModel(store, dir, "block");
         foreach (var (number, isOn) in new[] { (0, false), (2, true) })
         {
             using var own = Load(store.CreateFromModelfile("b", ModelfileParser.Parse($"FROM ./mtp.gguf\nPARAMETER draft_num_predict {number}\n"), dir));
@@ -214,9 +220,12 @@ public sealed class DraftModelLoadingTests
 
     [Theory]
     [InlineData("none.gguf", typeof(FileNotFoundException))]
-    [InlineData("large.gguf", typeof(InvalidDataException))]
+    [InlineData("other tokens.gguf", typeof(InvalidDataException))]
     public Task ADraftModelOfAnOptionMustBeUsable(string file, Type error) => WithFiles((store, dir) =>
     {
+        var bytes = File.ReadAllBytes(Path.Combine(dir, "large.gguf"));
+        "x40"u8.CopyTo(bytes.AsSpan(bytes.AsSpan().IndexOf("t40"u8)));
+        File.WriteAllBytes(Path.Combine(dir, "other tokens.gguf"), bytes);
         var entry = store.Resolve(Path.Combine(dir, "large.gguf"));
         Assert.Throws(error, () => Load(entry, new DraftModelSettings(File: Path.Combine(dir, file))));
         File.Delete(entry.ModelPath); // The failed load has released the files.

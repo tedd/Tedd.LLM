@@ -314,7 +314,7 @@ public sealed class MultiTokenPredictionTests
         const int part = VocabularyUse.SmallPart;
         using var engine = CreateEngine(weights);
         using var full = CreateEngine(weights);
-        full.NextnRows = weights.Params.VocabSize;
+        full.NextnSearch.Rows = weights.Params.VocabSize;
         var rng = new Random(4);
         var (logits, all) = (new float[weights.Params.VocabSize], new float[weights.Params.VocabSize]);
         int kept = 0, first = 0, wrong = 0, parts = 0;
@@ -324,7 +324,7 @@ public sealed class MultiTokenPredictionTests
             var prompt = Enumerable.Range(0, 20).Select(i => i % 2 == 0 ? 4 + i : weights.Params.VocabSize - 1 - i).ToArray();
             if (run >= 12) prompt = [.. prompt, .. RandomTokens(weights, 40, rng)];
             // The automatic number of rows is the first part only if a text does not often use other tokens for the first time.
-            engine.NextnRows = run % 2 != 0 ? null : run % 4 == 0 ? part : 2048;
+            engine.NextnSearch.Rows = run % 2 != 0 ? null : run % 4 == 0 ? part : 2048;
             if (run % 2 != 0) prompt = [.. prompt, .. Enumerable.Range(0, 96).Select(i => 4 + i % 10 * 2)];
             using var seq = engine.CreateSequence();
             using var other = full.CreateSequence();
@@ -350,8 +350,8 @@ public sealed class MultiTokenPredictionTests
                 Assert.True(engine.BeginNextn(seq, token, 1));
                 var actual = engine.NextNextn([], 4, out var probability);
                 Assert.True(SameBits(full.NextnState, engine.NextnState)); // The search has no effect on the block.
-                var rows = engine.LastNextnRows;
-                Assert.Equal(engine.NextnRows ?? (rows == all.Length ? rows : part), rows);
+                var rows = engine.NextnSearch.LastRows;
+                Assert.Equal(engine.NextnSearch.Rows ?? (rows == all.Length ? rows : part), rows);
                 if (rows < all.Length) parts++;
                 var best = Enumerable.Range(0, rows).Concat(list).OrderByDescending(t => all[t]).Take(10).ToArray();
                 var expected = 1 / best.Sum(t => Math.Exp(all[t] - all[best[0]]));

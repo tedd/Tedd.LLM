@@ -5,13 +5,17 @@ namespace Tedd.LLM.Model;
 
 /// <summary>The cost of drafts, relative to the time of a pass with one token.</summary>
 /// <param name="threads">Threads of a pass. With more threads, a pass waits longer for the weights, thus one more token costs less.</param>
-internal sealed class DraftCost(int threads)
+/// <param name="initialStepCost">The expected value of <see cref="StepCost"/>.</param>
+internal sealed class DraftCost(int threads, float initialStepCost = DraftCost.SmallStepCost)
 {
+    /// <summary>The time of a step in a draft model that is a small part of the large model.</summary>
+    public const float SmallStepCost = 0.02f;
+
     private const int MaxPasses = 64;         // The newest pass has the weight 1/64, and more after the start of the measurement.
     private const double Prior = 0.1;         // With this variance of the number of tokens, the initial cost and the passes have the same weight.
     private const float MinTokenCost = 0.01f, MaxTokenCost = 1f;
 
-    private const float InitialStepCost = 0.02f, MaxStepCost = 1f;
+    private const float MaxStepCost = 1f;
 
     // Measured: 0.65-0.9 with 1 thread, 0.2-0.45 with 4, 0.12-0.28 with 8, and 0.08-0.13 with 16.
     private readonly float _initialTokenCost = GetInitialTokenCost(threads);
@@ -24,7 +28,7 @@ internal sealed class DraftCost(int threads)
     public float TokenCost { get; private set; } = GetInitialTokenCost(threads);
 
     /// <summary>The time in which the draft model calculates one token.</summary>
-    public float StepCost { get; private set; } = InitialStepCost;
+    public float StepCost { get; private set; } = initialStepCost;
 
     /// <summary>The time that one more draft needs in the pass, if it is known without a draft model.</summary>
     public float LookupTime => Fixed ?? TokenCost;
@@ -90,7 +94,7 @@ internal sealed class DraftCost(int threads)
     public void AddSteps(int steps, double time)
     {
         // Slow first steps, for example because the file was not in the memory, must not end the use of the draft model: without steps there are no new values.
-        if (steps == 0) StepCost += (InitialStepCost - StepCost) / 256;
+        if (steps == 0) StepCost += (initialStepCost - StepCost) / 256;
         else if (SingleTime > 0) StepCost += ((float)Math.Min(time / (steps * SingleTime), MaxStepCost) - StepCost) / 16;
     }
 }

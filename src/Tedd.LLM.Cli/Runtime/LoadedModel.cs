@@ -100,7 +100,7 @@ public sealed class LoadedModel : IDisposable
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
-        Gemma4DraftModel draftModel = null;
+        DraftModel draftModel = null;
         try
         {
             var nativeCtx = weights.Params.ContextLength > 0 ? weights.Params.ContextLength : 4096;

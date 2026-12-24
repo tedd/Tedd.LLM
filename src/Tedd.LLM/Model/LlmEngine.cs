@@ -1,6 +1,7 @@
 // Purpose: unified pure-C# forward-pass engine supporting Llama, Qwen2, Qwen3, Qwen3.5, LFM2, and Gemma 4.
 // Responsibilities: execute chunked prompt prefill, single-token decode, and lockstep multi-sequence batched decode across CPU (and optional Vulkan GPU offload).
 // Design intent: exact mathematical parity with upstream llama.cpp graph builders while minimizing scratch allocations through reusable activation buffers.
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
@@ -57,7 +58,7 @@ public sealed unsafe partial class LlmEngine : IDisposable
     public bool IsGpuActive => _gpu != null && _gpu.SupportsSequenceOffload;
 
     /// <summary>The draft model of <see cref="LlmEngineOptions.DraftModel"/>. Null if there is none, or if the GPU backend is active.</summary>
-    public Gemma4DraftModel DraftModel { get; }
+    public DraftModel DraftModel { get; }
 
     /// <summary>The cost of drafts, for all decoders of this engine.</summary>
     internal DraftCost DraftCost { get; }
@@ -124,16 +125,16 @@ public sealed unsafe partial class LlmEngine : IDisposable
     {
         _kvCacheType = options.EffectiveKvCacheType;
         if (!options.ShareLookup) SharedNgrams = null;
-        if (options.MultiTokenPrediction && !IsGpuActive && weights.Nextn != null)
+        if (options.MultiTokenPrediction && options.DraftModel == null && !IsGpuActive && weights.Nextn != null)
         {
             _nextn = weights.Nextn;
-            (_nextnSmallOutput, _nextnLargeOutput) = (FirstRows(weights.OutputWeight, VocabularyUse.SmallPart), FirstRows(weights.OutputWeight, VocabularyUse.LargePart));
-            _nextnPassBytes = weights.File.Tensors.Values.Sum(t => (double)t.ByteLength);
-            if (weights.OutputWeight != weights.TokenEmbd) _nextnPassBytes -= weights.TokenEmbd.ByteLength; // A pass reads only one row of it for each token.
+            NextnSearch = new DraftSearch(weights, DraftSearch.GetPassBytes(weights));
         }
         if (options.DraftModel == null) return;
         if (!ReferenceEquals(options.DraftModel.Target, weights)) throw new ArgumentException("The draft model was loaded for other weights.", nameof(options));
-        if (!IsGpuActive) DraftModel = options.DraftModel;
+        if (IsGpuActive) return;
+        DraftModel = options.DraftModel;
+        DraftCost = new DraftCost(_decodeThreads, DraftModel.InitialStepCost);
     }
 
     /// <summary>Create a new empty sequence state (attached to a GPU slot if Vulkan full offload is active).</summary>
@@ -322,33 +323,52 @@ public sealed unsafe partial class LlmEngine : IDisposable
     /// have <see cref="HasDraftModel"/>. The last draft is the one before an end-of-generation token, or before the estimated probability that the model accepts all drafts is
     /// less than <paramref name="limit"/>. If this probability is less than <paramref name="stepLimit"/>, the next draft is not calculated. If a grammar permits only a few
     /// tokens after <paramref name="token"/>, give them in <paramref name="accepted"/>. Returns the number of drafts. <paramref name="steps"/> is the number of calculated
-    /// tokens, and <paramref name="expected"/> the estimated number of drafts that the model accepts.
+    /// tokens, and <paramref name="expected"/> the estimated number of drafts that the model accepts. <paramref name="text"/>: the tokens of the sequence, if the draft model
+    /// needs them.
     /// </summary>
-    internal int Draft(LlmSequenceState seq, int token, ReadOnlySpan<int> accepted, Span<int> drafts, float limit, float stepLimit, out int steps, out float expected)
+    internal int Draft(LlmSequenceState seq, int token, ReadOnlySpan<int> accepted, Span<int> drafts, float limit, float stepLimit, out int steps, out float expected, ReadOnlySpan<int> text = default)
     {
         steps = 0;
         expected = 0f;
-        if (drafts.IsEmpty || !(DraftModel != null ? DraftModel.Begin(seq, token) : BeginNextn(seq, token, drafts.Length))) return 0;
         var count = 0;
         var product = 1f;
         CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
         try
         {
+            if (drafts.IsEmpty || !(DraftModel?.Begin(seq, token, text, DraftCost) ?? BeginNextn(seq, token, drafts.Length)))
+            {
+                DraftCost.AddSteps(0, 0);
+                return 0;
+            }
+            var start = Stopwatch.GetTimestamp();
             do
             {
                 var permitted = count == 0 ? accepted : default;
                 var draft = DraftModel != null ? DraftModel.Next(permitted, _decodeThreads, out var probability) : NextNextn(permitted, _decodeThreads, out probability);
                 steps++;
-                // The draft model of Gemma 4 is too confident: the large model accepts a draft with the probability p in about p * p of all cases.
-                product *= DraftModel != null ? probability * probability : probability;
-                if (!(product >= limit) || _weights.Tokenizer.IsEndOfGeneration(draft)) break;
+                product *= DraftModel?.GetAcceptance(probability) ?? probability;
+                if (!(product >= limit) || (uint)draft >= (uint)_hp.VocabSize || _weights.Tokenizer.IsEndOfGeneration(draft)) break;
                 drafts[count++] = draft;
                 expected += product;
             }
             while (count < drafts.Length && product >= stepLimit);
+            DraftCost.AddSteps(steps, Stopwatch.GetTimestamp() - start);
             return count;
         }
         finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
+    /// <summary>
+    /// Process <paramref name="tokens"/> on the CPU and return the normalized hidden state after the last one, without logits. It is valid until the next pass of this engine.
+    /// </summary>
+    internal float* ForwardToHidden(LlmSequenceState seq, ReadOnlySpan<int> tokens, int threads)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(tokens.Length);
+        CpuWorkerPool.Shared.BeginBurst(threads);
+        try { ForwardCpuTokens(seq, tokens, default, tokens.Length - 1, threads); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
+        if (_weights.OutputSketches is { IsComplete: false } source) source.Add(tokens[^1], _norm.Pointer);
+        return _norm.Pointer;
     }
 
     /// <summary>Longest batch of <see cref="ForwardTokensAllLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float})"/>.</summary>
@@ -464,7 +484,8 @@ public sealed unsafe partial class LlmEngine : IDisposable
     // CPU Forward Pass (Single-Sequence Chunked Prefill / Single-Token Decode)
     // =========================================================================
 
-    // Writes the logits of the tokens from firstLogit to the last one. firstLogit = tokens.Length: no logits.
+    // Writes the logits of the tokens from firstLogit to the last one. firstLogit = tokens.Length: no logits. Without a buffer for logits, the normalized hidden states of these
+    // tokens stay in _norm.
     private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads, ReadOnlySpan<LogitSelection> selections = default)
     {
         var nTok = tokens.Length;
@@ -569,11 +590,12 @@ public sealed unsafe partial class LlmEngine : IDisposable
         if (nTok > 0)
         {
             CpuTensorOps.RmsNormBatch(xPtr, (float*)_weights.OutputNorm.DataPointer, normPtr, nTok, embd, _hp.RmsNormEps, threads);
-            fixed (float* logitsPtr = outLogits)
-                ComputeLogits(tokens[first..], normPtr, logitsPtr, threads, selections);
+            if (!outLogits.IsEmpty)
+                fixed (float* logitsPtr = outLogits)
+                    ComputeLogits(tokens[first..], normPtr, logitsPtr, threads, selections);
         }
         if (_nextn != null) AppendNextn(seq, tokens, startPos + nTok - tokens.Length, normPtr, nTok, threads);
-        else seq.KeepHidden(startPos, DraftModel != null ? new ReadOnlySpan<float>(normPtr, nTok * embd) : default);
+        else seq.KeepHidden(startPos, KeepsHidden ? new ReadOnlySpan<float>(normPtr, nTok * embd) : default);
         GC.KeepAlive(this); // Its work buffers must stay allocated until the pass is complete.
     }
 
@@ -752,7 +774,7 @@ public sealed unsafe partial class LlmEngine : IDisposable
         for (var b = 0; b < bCount; b++)
         {
             Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
-            seqs[b].KeepHidden(positions[b], HasDraftModel ? new ReadOnlySpan<float>(normPtr + (long)b * embd, embd) : default);
+            seqs[b].KeepHidden(positions[b], KeepsHidden ? new ReadOnlySpan<float>(normPtr + (long)b * embd, embd) : default);
         }
         GC.KeepAlive(this); // As in ForwardCpuTokens
     }
@@ -1371,35 +1393,6 @@ public sealed unsafe partial class LlmEngine : IDisposable
     private static void EnsureSize(ref float[] arr, int required)
     {
         if (arr.Length < required) arr = new float[required];
-    }
-
-    /// <summary>
-    /// Work memory of the passes, at the start of a cache line: the workers write parts of 64 bytes, and must not share a line. The array is in the pinned heap, thus the
-    /// address is valid while the array is reachable.
-    /// </summary>
-    private readonly struct WorkBuffer
-    {
-        private const int Alignment = 64;
-        private readonly float[] _array;
-        private readonly int _length;
-
-        private WorkBuffer(int length)
-        {
-            _length = length;
-            _array = GC.AllocateArray<float>(checked(length + Alignment / sizeof(float)), pinned: true);
-            Pointer = (float*)(((nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_array)) + Alignment - 1) & -Alignment);
-        }
-
-        /// <summary>The start of the memory. Null if the model does not need this buffer.</summary>
-        public readonly float* Pointer;
-
-        /// <summary>The array for the inputs of a dispatch: a late worker can still read it when the engine is no longer reachable.</summary>
-        public float[] Array => _array ?? [];
-
-        public static void Ensure(ref WorkBuffer buffer, int length)
-        {
-            if (buffer._length < length) buffer = new WorkBuffer(length);
-        }
     }
 
     public void Dispose()

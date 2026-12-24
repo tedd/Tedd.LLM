@@ -12,14 +12,14 @@ namespace Tedd.LLM.Cli.Runtime;
 public sealed record DraftModelSettings(bool Enabled = true, string File = null, string ModelPath = null)
 {
     /// <summary>The draft model for the weights of <paramref name="entry"/>, or null. The caller must dispose it before the weights.</summary>
-    internal Gemma4DraftModel Load(LocalModelEntry entry, LlmWeights weights, int threads, bool repackWeights)
+    internal DraftModel Load(LocalModelEntry entry, LlmWeights weights, int threads, bool repackWeights)
     {
         if (!Enabled) return null;
         if (File != null && (ModelPath == null || string.Equals(ModelPath, entry.ModelPath, StringComparison.OrdinalIgnoreCase)))
-            return Gemma4DraftModel.Load(File, weights, threads, repackWeights);
+            return DraftModel.Load(File, weights, threads, repackWeights);
 
         if (entry.DraftModelPath == null || IsOffFor(entry)) return null;
-        try { return Gemma4DraftModel.Load(entry.DraftModelPath, weights, threads, repackWeights); }
+        try { return DraftModel.Load(entry.DraftModelPath, weights, threads, repackWeights); }
         catch (Exception e)
         {
             Console.Error.WriteLine($"Warning: '{entry.Name}' runs without its draft model, which cannot be loaded: {e.Message}");

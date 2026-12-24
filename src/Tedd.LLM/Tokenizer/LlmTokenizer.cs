@@ -465,6 +465,16 @@ public sealed partial class LlmTokenizer
 
     public string GetTokenText(int tokenId) => (uint)tokenId < (uint)VocabSize ? _texts.GetText(tokenId) : string.Empty;
 
+    /// <summary>
+    /// The first normal token that has another text in <paramref name="other"/>, or -1. Models of one family can have a different number of tokens, and other special tokens.
+    /// </summary>
+    internal int FindDifferentToken(LlmTokenizer other)
+    {
+        for (var i = 0; i < Math.Min(VocabSize, other.VocabSize); i++)
+            if ((_types[i] == LlmTokenType.Normal || other._types[i] == LlmTokenType.Normal) && !_texts[i].SequenceEqual(other._texts[i])) return i;
+        return -1;
+    }
+
     /// <summary>Return the pre-decoded UTF-8 byte sequence for <paramref name="tokenId"/> (zero allocations).</summary>
     public ReadOnlySpan<byte> GetTokenBytes(int tokenId, bool includeSpecial = false)
     {

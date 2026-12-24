@@ -267,7 +267,7 @@ public static class LlamaCliHandler
               -nr, --no-repack                Do not copy the CPU weights into the decode layout (less memory, slower decode; env: LLAMA_ARG_REPACK=0)
               -b,  --batch-size <n>           Prefill chunk size (default: 512)
                    --lookup / --no-lookup     Decode repeated text several tokens at a time (same output, CPU only, default: on)
-              -md, --model-draft <path>       Draft model for speculative decoding (same output, CPU only, Gemma 4 only; default: the one of the registered model)
+              -md, --model-draft <path>       Draft model for speculative decoding (same output, CPU only): a much smaller model with the same tokenizer, or the draft model of Gemma 4. Default: the one of the registered model
                    --no-draft                 Do not use a draft model or the multi-token prediction (MTP) of a model
                    --logit-selection / --no-logit-selection
                                               Compute only the logits that the sampler can use (same output, CPU only, default: on)

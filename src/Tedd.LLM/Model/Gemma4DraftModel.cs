@@ -9,11 +9,8 @@ using Tedd.LLM.Kernels;
 
 namespace Tedd.LLM.Model;
 
-/// <summary>
-/// The draft model of a Gemma 4 model (GGUF architecture "gemma4-assistant"). Give it to the engine of that model with <see cref="LlmEngineOptions.DraftModel"/>. The work
-/// memory is a part of the object, thus only one engine can use it at a time. Dispose it before the weights of the large model.
-/// </summary>
-public sealed unsafe class Gemma4DraftModel : IDisposable
+/// <summary>The draft model of a Gemma 4 model (GGUF architecture "gemma4-assistant").</summary>
+internal sealed unsafe class Gemma4DraftModel : DraftModel
 {
     // The probability of a draft is its softmax value among this number of best tokens.
     private const int BestTokens = 10;
@@ -37,22 +34,19 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
     private bool _hasNorm; // _norm belongs to the last draft, thus the next one starts from it.
     private bool _disposed;
 
-    /// <summary>The large model that this draft model was loaded for.</summary>
-    public LlmWeights Target { get; }
+    public override LlmHyperParams Params => _hp;
 
-    public LlmHyperParams Params => _hp;
+    internal override bool NeedsHiddenStates => true;
+
+    // The draft model is too confident: the large model accepts a draft with the probability p in about p * p of all cases.
+    internal override float GetAcceptance(float probability) => probability * probability;
 
     internal GgufFile File => _file;
 
     internal OutputSketchSource OutputSketches => _sketches;
 
-    /// <summary>
-    /// Load a draft model for <paramref name="target"/>. With <paramref name="repackWeights"/>, <paramref name="threads"/> threads copy its matrices into the layout of the
-    /// decode kernels, which needs private memory of about the size of the file.
-    /// </summary>
-    /// <exception cref="InvalidDataException">The file is not a draft model, or it does not fit the large model.</exception>
-    /// <exception cref="NotSupportedException">The file has a tensor of a type that the kernels do not support.</exception>
-    public static Gemma4DraftModel Load(string path, LlmWeights target, int threads = 1, bool repackWeights = true)
+    /// <inheritdoc cref="DraftModel.Load"/>
+    public static new Gemma4DraftModel Load(string path, LlmWeights target, int threads = 1, bool repackWeights = true)
     {
         ArgumentNullException.ThrowIfNull(target);
         var file = GgufFile.Open(path);
@@ -65,10 +59,9 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
         }
     }
 
-    private Gemma4DraftModel(GgufFile file, LlmWeights target, int threads, bool repackWeights)
+    private Gemma4DraftModel(GgufFile file, LlmWeights target, int threads, bool repackWeights) : base(target)
     {
         _file = file;
-        Target = target;
         var large = target.Params;
         if (large.Architecture != LlmArchitectureKind.Gemma4) throw new InvalidDataException($"A draft model needs a Gemma 4 model, not {large.ArchitectureName}.");
         _targetEmbd = large.EmbeddingLength;
@@ -171,14 +164,10 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
         return il;
     }
 
-    /// <summary>
-    /// Prepare the drafts after <paramref name="token"/>, which comes after the tokens of <paramref name="seq"/>, but is not yet a part of it. Returns false if the last pass
-    /// of the sequence did not leave the hidden state of its last token.
-    /// </summary>
-    internal bool Begin(LlmSequenceState seq, int token)
+    internal override bool Begin(LlmSequenceState seq, int token, ReadOnlySpan<int> text = default, DraftCost cost = null)
     {
         var hidden = seq.LastHidden;
-        if (hidden.IsEmpty) return false;
+        if (hidden.IsEmpty) return false; // The last pass did not calculate it.
         hidden.CopyTo(new Span<float>(_hidden, _targetEmbd));
         _seq = seq;
         _token = token;
@@ -189,11 +178,7 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// The most probable token after the last one, and its probability in the draft model. The next call continues after this token. An empty list
-    /// <paramref name="accepted"/> permits all tokens.
-    /// </summary>
-    internal int Next(ReadOnlySpan<int> accepted, int threads, out float probability)
+    internal override int Next(ReadOnlySpan<int> accepted, int threads, out float probability)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_hasNorm) CpuTensorOps.MatMul(_postProjection, _norm, _hidden, 1, threads);
@@ -270,7 +255,7 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
         CpuTensorOps.MatMul(_tokenEmbd, _norm, _logits, 1, threads);
     }
 
-    public void Dispose()
+    public override void Dispose()
     {
         if (_disposed) return;
         _disposed = true;

@@ -168,6 +168,7 @@ public sealed class LlmSequenceState : IDisposable
         {
             _tokenCount = value;
             NextnEnd = Math.Min(NextnEnd, value); // The rows of removed tokens do not become valid again.
+            DraftSequence?.Limit(value);
         }
     }
 
@@ -195,8 +196,11 @@ public sealed class LlmSequenceState : IDisposable
     internal int NextnStart { get; set; }
     internal int NextnEnd { get; set; }
 
-    /// <summary>Statistics of the text for the drafts of this block, or null.</summary>
+    /// <summary>Statistics of the text for the drafts of this block, or null. The sequence of an ordinary draft model has them too.</summary>
     internal VocabularyUse Vocabulary { get; set; }
+
+    /// <summary>The sequence of an ordinary draft model for this text. Null before its first use, and in a copy of a sequence.</summary>
+    internal DraftSequence DraftSequence { get; set; }
 
     // Normalized hidden states of successive tokens: those whose logits the last pass calculated. A draft model starts from them.
     private float[] _hidden = [];
@@ -281,6 +285,14 @@ public sealed class LlmSequenceState : IDisposable
         var saved = new LlmRecurrentState(Params) { TokenCount = TokenCount };
         saved.CopyFrom(_recurrent);
         return saved;
+    }
+
+    /// <summary>The same in the memory of <paramref name="saved"/>, if it is not null.</summary>
+    internal void SaveRecurrentState(ref LlmRecurrentState saved)
+    {
+        saved ??= new LlmRecurrentState(Params);
+        saved.CopyFrom(_recurrent);
+        saved.TokenCount = TokenCount;
     }
 
     /// <summary>Go back to the position of <paramref name="saved"/>, which must come from the same tokens. This also works for models without recurrent layers.</summary>
@@ -588,5 +600,6 @@ public sealed class LlmSequenceState : IDisposable
         for (var il = 0; il < KvLayers.Length; il++)
             KvLayers[il]?.Dispose();
         NextnKv?.Dispose();
+        DraftSequence?.Dispose();
     }
 }

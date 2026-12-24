@@ -3,6 +3,7 @@
 // not choose.
 // Design intent: the caller always chooses the token itself from the logits, so every sampler, grammar and penalty works unchanged and a wrong draft costs time only.
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace Tedd.LLM.Model;
 
@@ -16,6 +17,7 @@ public sealed class SpeculativeDecoder
     private readonly LlmEngine _engine;
     private readonly LlmSequenceState _seq;
     private readonly NgramDrafter _drafter; // Null without lookup
+    private readonly List<int> _text;       // All tokens that the caller chose, if the draft model needs them. Else null.
     private readonly int _vocab;
     private readonly int[] _batch = new int[LlmEngine.MaxAllLogitsTokens];
     private readonly float[] _singleLogits;
@@ -43,6 +45,7 @@ public sealed class SpeculativeDecoder
         _vocab = engine.Weights.Params.VocabSize;
         _singleLogits = _logits = logits;
         if (lookup) _drafter = new NgramDrafter(context, engine.SharedNgrams);
+        if (engine.DraftModel is { NeedsText: true }) _text = [.. context];
     }
 
     /// <summary>False with GPU layers, where one more token is not cheap.</summary>
@@ -135,6 +138,7 @@ public sealed class SpeculativeDecoder
     private bool UseDraft(int token, LogitSelection selection)
     {
         _drafter?.Append(token);
+        _text?.Add(token);
         var hasLogits = _batchTop == 0 || selection.TopCount > 0 && selection.TopCount <= _batchTop;
         if (_position + 1 < _batchLength && _batch[_position + 1] == token && hasLogits)
         {
@@ -180,10 +184,9 @@ public sealed class SpeculativeDecoder
         var cost = _engine.DraftCost;
         var correction = Math.Max(1, (_expected + firstDrafts) / (_chosen + firstDrafts));
         var stepLimit = cost.StepLimit * correction;
-        var (count, steps, expected) = (0, 0, 0f);
-        var start = Stopwatch.GetTimestamp();
-        if (stepLimit < 1) count = _engine.Draft(_seq, token, accepted, drafts, cost.UseLimit * correction, stepLimit, out steps, out expected);
-        cost.AddSteps(steps, Stopwatch.GetTimestamp() - start);
+        var (count, expected) = (0, 0f);
+        if (stepLimit < 1) count = _engine.Draft(_seq, token, accepted, drafts, cost.UseLimit * correction, stepLimit, out _, out expected, CollectionsMarshal.AsSpan(_text)[..^(_text != null ? 1 : 0)]);
+        else cost.AddSteps(0, 0);
         // Old passes lose their weight. Thus the drafts also come back after some passes without them.
         var weight = count > 0 ? 1 - 1 / 32f : 1 - 1 / 64f;
         _expected = weight * _expected + expected;
