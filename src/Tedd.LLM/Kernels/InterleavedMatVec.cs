@@ -749,4 +749,25 @@ internal static unsafe class InterleavedMatVec
         }
         Avx.Store(dst, acc);
     }
+
+    /// <summary>Names the methods that the first prompt needs for weights of this format.</summary>
+    internal static void AddFirstMethods(KernelPreparation list, GgmlType type)
+    {
+        var self = typeof(InterleavedMatVec);
+        switch (type)
+        {
+            case GgmlType.Q2_K: list.Add(self, nameof(PanelLowBits), [typeof(WithMinimum)]); break;
+            case GgmlType.Q3_K: list.Add(self, nameof(PanelLowBits), [typeof(Symmetric)]); break;
+            case GgmlType.Q4_K: list.Add(self, nameof(PanelQ4K)); break;
+            case GgmlType.Q5_K: list.Add(self, nameof(PanelQ5K)); break;
+            case GgmlType.Q6_K: list.Add(self, nameof(PanelQ6K)); break;
+            case GgmlType.Q4_0: list.Add(self, nameof(PanelQ4), [typeof(Symmetric)]); break;
+            case GgmlType.Q4_1: list.Add(self, nameof(PanelQ4), [typeof(WithMinimum)]); break;
+            case GgmlType.Q5_0: list.Add(self, nameof(PanelQ5), [typeof(Symmetric)]); break;
+            case GgmlType.Q5_1: list.Add(self, nameof(PanelQ5), [typeof(WithMinimum)]); break;
+            case GgmlType.Q8_0: list.Add(self, nameof(PanelQ80)); break;
+            default: return;
+        }
+        list.Add(self, nameof(MatVecRows), nameof(Panel));
+    }
 }

@@ -164,7 +164,7 @@ internal sealed unsafe partial class CpuWorkerPool
     /// different ranges and stay there while a range has units, so that the data of a range stays in their caches.
     /// </para>
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RunUnitsOwned<TTask>(
         int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, ref TTask task, bool canRepeat,
         ReadOnlySpan<Array> inputs = default, int taskBytes = 0, long resultBytes = MaxUnitResultBytes, int maxLateMicroseconds = MaxLateMicroseconds,
@@ -172,7 +172,17 @@ internal sealed unsafe partial class CpuWorkerPool
         WeightGroup* weights = null)
         where TTask : unmanaged
     {
-        if (taskBytes == 0) taskBytes = sizeof(TTask);
+        fixed (TTask* pTask = &task)
+            RunUnitsOwned(threads, units, compute, commit, pTask, taskBytes == 0 ? sizeof(TTask) : taskBytes, canRepeat, inputs, resultBytes, maxLateMicroseconds, prepare, commitPrepared, prepareUnits, canRepeatPrepare, ranges, weights);
+    }
+
+    // Not generic, so that the start of a program compiles it once and not for each type of a task.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void RunUnitsOwned(
+        int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, void* task, int taskBytes, bool canRepeat,
+        ReadOnlySpan<Array> inputs, long resultBytes, int maxLateMicroseconds,
+        delegate*<void*, int, byte*, void> prepare, delegate*<void*, int, byte*, void> commitPrepared, int prepareUnits, bool canRepeatPrepare, int ranges, WeightGroup* weights)
+    {
         if (taskBytes > MaxUnitTaskBytes) throw new ArgumentException("The task description is too large.", nameof(task));
         if (inputs.Length > MaxUnitInputs) throw new ArgumentException("Too many input arrays.", nameof(inputs));
         if (ranges is < 1 or > MaxUnitRanges || units % ranges != 0 || prepareUnits % ranges != 0) throw new ArgumentOutOfRangeException(nameof(ranges));
@@ -180,81 +190,78 @@ internal sealed unsafe partial class CpuWorkerPool
         if (resultBytes > _unitBufferStride - UnitResultOffset) GrowUnitBuffers(Math.Max(resultBytes, _unitBufferStride * 3 / 2), n);
         else if (n > _unitBufferWorkers) GrowUnitBuffers(_unitBufferStride - UnitResultOffset, n);
         var buffer = _unitBuffers + UnitResultOffset;
-        fixed (TTask* pTask = &task)
+        if (n == 1)
         {
-            if (n == 1)
+            for (var u = 0; u < prepareUnits; u++)
             {
-                for (var u = 0; u < prepareUnits; u++)
-                {
-                    prepare(pTask, u, buffer);
-                    commitPrepared(pTask, u, buffer);
-                }
-                for (var u = 0; u < units; u++)
-                {
-                    compute(pTask, u, buffer);
-                    commit(pTask, u, buffer);
-                }
-                return;
+                prepare(task, u, buffer);
+                commitPrepared(task, u, buffer);
             }
-
-            for (var r = 0; r < ranges; r++) _unitCounters[r * CounterStride] = 0;
-            if (prepareUnits > 0)
+            for (var u = 0; u < units; u++)
             {
-                for (var r = 0; r < ranges; r++) _unitCounters[PrepareCounters + r * CounterStride] = 0;
-                _unitCounters[PreparedCounter] = 0;
+                compute(task, u, buffer);
+                commit(task, u, buffer);
             }
-            var dispatch = new UnitDispatch
-            {
-                Compute = compute, Commit = commit, Prepare = prepare, CommitPrepared = commitPrepared, Task = pTask, TaskBytes = taskBytes, Units = units, PrepareUnits = prepareUnits, Ranges = ranges,
-                Counters = _unitCounters, Lines = _workerDone, Buffers = _unitBuffers, BufferStride = _unitBufferStride, SleepEveryNthUnit = SleepEveryNthUnit,
-                Weights = weights, Ahead = _ahead, Epoch = *_aheadEpoch
-            };
-            var generation = Publish(n, &UnitWorker, &dispatch);
+            return;
+        }
 
-            Exception callerException = null;
-            var maxLate = Stopwatch.Frequency / 1_000_000 * maxLateMicroseconds;
-            var time = 0L;
-            var fastest = long.MaxValue;
+        for (var r = 0; r < ranges; r++) _unitCounters[r * CounterStride] = 0;
+        if (prepareUnits > 0)
+        {
+            for (var r = 0; r < ranges; r++) _unitCounters[PrepareCounters + r * CounterStride] = 0;
+            _unitCounters[PreparedCounter] = 0;
+        }
+        var dispatch = new UnitDispatch
+        {
+            Compute = compute, Commit = commit, Prepare = prepare, CommitPrepared = commitPrepared, Task = task, TaskBytes = taskBytes, Units = units, PrepareUnits = prepareUnits, Ranges = ranges,
+            Counters = _unitCounters, Lines = _workerDone, Buffers = _unitBuffers, BufferStride = _unitBufferStride, SleepEveryNthUnit = SleepEveryNthUnit,
+            Weights = weights, Ahead = _ahead, Epoch = *_aheadEpoch
+        };
+        var generation = Publish(n, &UnitWorker, &dispatch);
+
+        Exception callerException = null;
+        var maxLate = Stopwatch.Frequency / 1_000_000 * maxLateMicroseconds;
+        var time = 0L;
+        var fastest = long.MaxValue;
+        try
+        {
+            if (prepareUnits > 0) PrepareAsCaller(n, generation, ref dispatch, buffer, canRepeatPrepare ? maxLate : -1, inputs);
+            time = Stopwatch.GetTimestamp();
+            var claims = new UnitClaims(_unitCounters, units, ranges, 0);
+            while (claims.TryNext(out var unit))
+            {
+                compute(task, unit, buffer);
+                commit(task, unit, buffer);
+                var now = Stopwatch.GetTimestamp();
+                fastest = Math.Min(fastest, now - time);
+                time = now;
+            }
+        }
+        catch (Exception ex)
+        {
+            callerException = ex;
+            canRepeat = false;
+        }
+
+        if (weights != null) AdvanceLookAhead(_ahead, weights, 0, n, dispatch.Epoch);
+        // All units are claimed, so a worker that has not entered is not necessary, and each other worker holds one unit at most.
+        var late = canRepeat ? LateTime(time, fastest, maxLate) : long.MaxValue;
+        for (var w = 1; w < n; w++)
+        {
+            var line = _workerDone + w * WorkerDoneStrideLongs;
+            if (Volatile.Read(ref *line) == generation || TryClose(line, generation)) continue;
             try
             {
-                if (prepareUnits > 0) PrepareAsCaller(n, generation, ref dispatch, buffer, canRepeatPrepare ? maxLate : -1, inputs);
-                time = Stopwatch.GetTimestamp();
-                var claims = new UnitClaims(_unitCounters, units, ranges, 0);
-                while (claims.TryNext(out var unit))
-                {
-                    compute(pTask, unit, buffer);
-                    commit(pTask, unit, buffer);
-                    var now = Stopwatch.GetTimestamp();
-                    fastest = Math.Min(fastest, now - time);
-                    time = now;
-                }
+                FinishWorker(w, line, generation, ref dispatch, buffer, late, inputs);
             }
             catch (Exception ex)
             {
-                callerException = ex;
-                canRepeat = false;
+                // From a unit that the caller has taken. Its worker has no part in the dispatch any more, but the others have.
+                callerException ??= ex;
+                late = long.MaxValue;
             }
-
-            if (weights != null) AdvanceLookAhead(_ahead, weights, 0, n, dispatch.Epoch);
-            // All units are claimed, so a worker that has not entered is not necessary, and each other worker holds one unit at most.
-            var late = canRepeat ? LateTime(time, fastest, maxLate) : long.MaxValue;
-            for (var w = 1; w < n; w++)
-            {
-                var line = _workerDone + w * WorkerDoneStrideLongs;
-                if (Volatile.Read(ref *line) == generation || TryClose(line, generation)) continue;
-                try
-                {
-                    FinishWorker(w, line, generation, ref dispatch, buffer, late, inputs);
-                }
-                catch (Exception ex)
-                {
-                    // From a unit that the caller has taken. Its worker has no part in the dispatch any more, but the others have.
-                    callerException ??= ex;
-                    late = long.MaxValue;
-                }
-            }
-            ThrowIfFailed(callerException);
         }
+        ThrowIfFailed(callerException);
     }
 
     /// <summary>The time from which on a worker is late, if the caller has completed its last unit at <paramref name="time"/>.</summary>
@@ -262,7 +269,7 @@ internal sealed unsafe partial class CpuWorkerPool
         time + Math.Clamp(fastest == long.MaxValue ? 0 : fastest + fastest / 2, s_minLateTicks, maxLate);
 
     /// <summary>Wait until the worker has left the dispatch, or take its unit when it is late.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private void FinishWorker(int workerId, long* line, long generation, ref UnitDispatch dispatch, byte* buffer, long late, ReadOnlySpan<Array> inputs)
     {
         var spins = 0;
@@ -401,7 +408,7 @@ internal sealed unsafe partial class CpuWorkerPool
     }
 
     /// <summary>The part of the caller in the preparation. Returns when all of its units are complete. A negative <paramref name="maxLate"/>: do not take units of late workers.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private void PrepareAsCaller(int threads, long generation, ref UnitDispatch dispatch, byte* buffer, long maxLate, ReadOnlySpan<Array> inputs)
     {
         var time = Stopwatch.GetTimestamp();

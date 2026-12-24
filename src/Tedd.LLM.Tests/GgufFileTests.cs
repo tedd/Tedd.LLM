@@ -152,6 +152,9 @@ public sealed class GgufFileTests
                 Assert.Equal(file.GetStringArray("a").Select(Encoding.UTF8.GetBytes), Enumerable.Range(0, count).Select(i => utf8[i].ToArray()));
                 Assert.Null(file.GetUtf8Strings("b"));
                 Assert.Null(file.GetUtf8Strings("general.architecture"));
+                Assert.Equal(utf8.Count, file.GetStringCount("a"));
+                Assert.Null(file.GetStringCount("b"));
+                Assert.Null(file.GetStringCount("general.architecture"));
                 return 0;
             });
         }

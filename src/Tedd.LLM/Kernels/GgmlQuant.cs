@@ -3712,4 +3712,19 @@ public static unsafe class GgmlQuant
         }
         return sum;
     }
+
+    /// <summary>Names the methods that the first prompt needs for weights of this format.</summary>
+    internal static void AddFirstMethods(KernelPreparation list, GgmlType type)
+    {
+        list.Add(typeof(GgmlQuant), nameof(DequantizeRow), nameof(VecDotF32));
+        if (GgmlTypeInfo.IsKQuant(type)) list.Add(typeof(GgmlQuant), nameof(QuantizeRowQ8_K));
+        else if (GgmlTypeInfo.IsBlock32(type)) list.Add(typeof(GgmlQuant), nameof(QuantizeRowQ8_1));
+        else list.Add(typeof(GgmlQuant), nameof(VecDot));
+        switch (type)
+        {
+            case GgmlType.Q8_0: list.Add(typeof(GgmlQuant), nameof(DequantizeQ8_0)); break;
+            case GgmlType.F16: list.Add(typeof(GgmlQuant), nameof(VecDotF16), nameof(Fp16ToFp32Bulk)); break;
+            case GgmlType.BF16: list.Add(typeof(GgmlQuant), nameof(VecDotBF16)); break;
+        }
+    }
 }

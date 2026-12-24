@@ -473,4 +473,13 @@ internal static unsafe class PrefillAttention
         v[4] = Avx2.Permute2x128(u0, u4, 0x31).AsInt32(); v[5] = Avx2.Permute2x128(u1, u5, 0x31).AsInt32();
         v[6] = Avx2.Permute2x128(u2, u6, 0x31).AsInt32(); v[7] = Avx2.Permute2x128(u3, u7, 0x31).AsInt32();
     }
+
+    /// <summary>Names the methods that the first prompt needs, those with the longest compile time first.</summary>
+    internal static void AddFirstMethods(KernelPreparation list)
+    {
+        list.Add(typeof(PrefillAttention), nameof(CommitBlock), nameof(Softmax8), nameof(InterleaveQueries), nameof(Run), nameof(AttendTile), nameof(PackBlock));
+        // Each length of the prompt needs the kernel for 6 rows, and one or two others.
+        foreach (var rows in (Type[])[typeof(R6), typeof(R4), typeof(R2), typeof(R5), typeof(R3), typeof(R1)]) list.Add(typeof(PrefillAttention), nameof(Kernel), [rows]);
+        list.Add(typeof(PrefillAttention), nameof(CommitTile), nameof(MultiplyRows), nameof(WriteOutput));
+    }
 }

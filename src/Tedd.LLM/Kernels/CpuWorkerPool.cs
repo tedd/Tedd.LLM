@@ -384,4 +384,7 @@ internal sealed unsafe partial class CpuWorkerPool
             }
         }
     }
+
+    /// <summary>Names the methods that the first prompt needs.</summary>
+    internal static void AddFirstMethods(KernelPreparation list) => list.Add(typeof(CpuWorkerPool), nameof(RunUnitsOwned), nameof(UnitWorker), nameof(PrepareAsCaller), nameof(FinishWorker), nameof(TryTakeUnit));
 }

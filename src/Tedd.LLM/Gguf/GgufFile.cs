@@ -288,6 +288,9 @@ public sealed unsafe class GgufFile : IDisposable
     /// <summary>As <see cref="GetStringArray"/>, but without an object for each string.</summary>
     internal Utf8Strings GetUtf8Strings(string key) => _metadata.GetUtf8Strings(key);
 
+    /// <summary>The number of strings that <see cref="GetUtf8Strings"/> gives, or null if there is no array of strings.</summary>
+    internal int? GetStringCount(string key) => _metadata.GetStringCount(key);
+
     private static bool TryFormatScalarMetadata(object val, out string formatted)
     {
         switch (val)
@@ -422,6 +425,8 @@ public sealed unsafe class GgufFile : IDisposable
         private readonly object _gate = new();
         private string[] _values;
 
+        public int Count => _count;
+
         [MethodImpl(MethodImplOptions.AggressiveOptimization)] // The start of a program needs its final code at once.
         public StringArray(byte* ptr, long len, ref long pos, int count)
         {
@@ -518,6 +523,13 @@ public sealed unsafe class GgufFile : IDisposable
             value = Get(value);
             return found;
         }
+
+        public int? GetStringCount(string key) => values.GetValueOrDefault(key) switch
+        {
+            StringArray strings => strings.Count,
+            string[] strings => strings.Length, // An empty array
+            _ => null
+        };
 
         public Utf8Strings GetUtf8Strings(string key) => values.GetValueOrDefault(key) switch
         {

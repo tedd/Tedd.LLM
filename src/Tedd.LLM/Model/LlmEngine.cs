@@ -91,7 +91,31 @@ public sealed unsafe class LlmEngine : IDisposable
         _gpu = gpuBackend;
         DraftCost = new DraftCost(_decodeThreads);
         if (repackWeights && !IsGpuActive)
+        {
+            _ = KernelPreparation.Start(weights.File.Tensors.Values.Where(t => t.Dimensions.Length > 1).Select(t => t.Type), AddFirstMethods);
             weights.InterleaveForDecode(_decodeThreads);
+        }
+        _ = weights.Tokenizer; // It was built at the same time. An error in its data must appear before the first use of the engine.
+    }
+
+    /// <summary>Names the methods that the first prompt needs.</summary>
+    internal void AddFirstMethods(KernelPreparation list)
+    {
+        list.Add(typeof(LlmEngine), nameof(RunAttentionCpu), nameof(EnsureRopeTables), nameof(ForwardCpuTokens), nameof(ComputeLogits), nameof(EnsureScratch), nameof(ForwardTokensSelectedLogits), nameof(AddProjection));
+        switch (_hp.Architecture)
+        {
+            case LlmArchitectureKind.Qwen35:
+                list.Add(typeof(LlmEngine), nameof(RunDeltaNet));
+                CpuTensorOps.AddDeltaNetMethods(list);
+                break;
+            case LlmArchitectureKind.Lfm2:
+                list.Add(typeof(LlmEngine), nameof(RunLfm2ShortConvCpu));
+                CpuTensorOps.AddShortConvMethods(list);
+                break;
+            case LlmArchitectureKind.Gemma4:
+                CpuTensorOps.AddGemmaMethods(list);
+                break;
+        }
     }
 
     /// <summary>Create an engine from <paramref name="options"/>, including the KV cache type and the compatibility preset.</summary>

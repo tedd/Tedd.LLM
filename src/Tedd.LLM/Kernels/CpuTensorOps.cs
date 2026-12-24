@@ -3567,4 +3567,22 @@ public static unsafe partial class CpuTensorOps
             CpuWorkerPool.Shared.Run(Math.Min(threads, nVHeads), &GdnWorker, &task, workSharing: nVHeads <= 64);
         }
     }
+
+    /// <summary>Names the methods that the first prompt needs, those with the longest compile time first.</summary>
+    internal static void AddFirstMethods(KernelPreparation list) => list.Add(typeof(CpuTensorOps),
+        nameof(ComputeGateUpTokenRows), nameof(MatMulQkv), nameof(MatMulFusedGateUpAct), nameof(MatMul), nameof(ScoreKeys), nameof(ComputeAttentionUnit), nameof(ComputeMatVecRows),
+        nameof(ApplyQkNormRopeAndStoreKv), nameof(MatMulSmallBatch), nameof(SumValues), nameof(NormalizeAndRotateQk), nameof(SumRows), nameof(ExpInPlace), nameof(AddAndRmsNormBatch),
+        nameof(RmsNormBatch), nameof(ApplyRoPEWithTables), nameof(RmsNorm), nameof(GqaAttentionBatch), nameof(RunAttention), nameof(MulAddInPlace), nameof(Add), nameof(ComputeSmallBatchRows),
+        nameof(SumBlocks), nameof(ScaleInPlace), nameof(ComputeRowsUnit), nameof(CommitRowsUnit), nameof(RunSmallGateUp));
+
+    /// <summary>As <see cref="AddFirstMethods"/>, for layers with a gated DeltaNet.</summary>
+    internal static void AddDeltaNetMethods(KernelPreparation list) => list.Add(typeof(CpuTensorOps),
+        nameof(ComputeGdnAndNormHeadBatch), nameof(MatMul4), nameof(RunGdnBatch), nameof(ComputeGdnChunkAvx2), nameof(GdnSolve8), nameof(ComputeGdnBlocksAvx2), nameof(GdnUpdateAndDots8),
+        nameof(ConvSiluRows), nameof(SigmoidMulInPlace), nameof(Deinterleave4), nameof(GdnPanelDots), nameof(ComputeGdnBlockCoefs), nameof(Interleave3), nameof(Deinterleave3), nameof(GdnUpdate8));
+
+    /// <summary>As <see cref="AddFirstMethods"/>, for layers with a short convolution.</summary>
+    internal static void AddShortConvMethods(KernelPreparation list) => list.Add(typeof(CpuTensorOps), nameof(CausalConv1DStep), nameof(MulInPlace));
+
+    /// <summary>As <see cref="AddFirstMethods"/>, for Gemma 4.</summary>
+    internal static void AddGemmaMethods(KernelPreparation list) => list.Add(typeof(CpuTensorOps), nameof(SoftcapInPlace), nameof(SoftcapWorker), nameof(GeluInPlace), nameof(MulInPlace));
 }

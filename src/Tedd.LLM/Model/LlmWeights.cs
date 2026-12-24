@@ -56,7 +56,8 @@ public sealed class LlmLayerWeights
 public sealed class LlmWeights : IDisposable
 {
     public GgufFile File { get; }
-    public LlmTokenizer Tokenizer { get; }
+    /// <summary>The tokenizer of the file. <see cref="Load"/> builds it on another thread: the first use waits for it, and throws its exception if the data are damaged.</summary>
+    public LlmTokenizer Tokenizer => _tokenizer.GetAwaiter().GetResult();
     public LlmHyperParams Params { get; }
     public IReadOnlyDictionary<string, string> Metadata => File.StringMetadata;
 
@@ -69,11 +70,12 @@ public sealed class LlmWeights : IDisposable
     public GgufTensorInfo RopeFreqs { get; }
     public LlmLayerWeights[] Layers { get; }
 
+    private readonly Task<LlmTokenizer> _tokenizer;
     private bool _disposed;
 
     private LlmWeights(
         GgufFile file,
-        LlmTokenizer tokenizer,
+        Task<LlmTokenizer> tokenizer,
         LlmHyperParams hparams,
         GgufTensorInfo tokenEmbd,
         GgufTensorInfo outputNorm,
@@ -85,7 +87,7 @@ public sealed class LlmWeights : IDisposable
         LlmLayerWeights[] layers)
     {
         File = file;
-        Tokenizer = tokenizer;
+        _tokenizer = tokenizer;
         Params = hparams;
         TokenEmbd = tokenEmbd;
         OutputNorm = outputNorm;
@@ -105,8 +107,8 @@ public sealed class LlmWeights : IDisposable
         {
             if (LlmHyperParams.ReadArchitecture(gguf).Kind == LlmArchitectureKind.Gemma4Assistant)
                 throw new NotSupportedException("This file has the draft model of a Gemma 4 model. It cannot run alone: load it with Gemma4DraftModel.Load for the weights of that model.");
-            var tokenizer = LlmTokenizer.FromGguf(gguf);
-            var hparams = LlmHyperParams.FromGguf(gguf, tokenizer.VocabSize);
+            var vocabSize = gguf.GetStringCount("tokenizer.ggml.tokens") ?? throw new InvalidDataException("GGUF file is missing tokenizer.ggml.tokens.");
+            var hparams = LlmHyperParams.FromGguf(gguf, vocabSize);
 
             GgufTensorInfo Opt(string name) => gguf.TryGetTensor(name, out var t) ? t : null;
 
@@ -167,6 +169,9 @@ public sealed class LlmWeights : IDisposable
                 };
             }
 
+            var tokenizer = Task.Run(() => LlmTokenizer.FromGguf(gguf));
+            // The first text compiles the methods of the tokenizer, so that the first prompt does not wait for this.
+            _ = tokenizer.ContinueWith(static (Task<LlmTokenizer> t) => t.Result.Tokenize("Hello, world", addBos: false), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
             return new LlmWeights(gguf, tokenizer, hparams, tokenEmbd, outputNorm, outputWeight, pleTok, pleProj, pleNorm, ropeFreqs, layers);
         }
         catch
@@ -255,6 +260,8 @@ public sealed class LlmWeights : IDisposable
             CpuWorkerPool.Shared.WaitForLateWorkers(); // They read the copies or the rows of the file.
             _interleaved?.Dispose();
         }
+        try { _tokenizer.Wait(); } // It reads the file.
+        catch (AggregateException) { } // The first use of the tokenizer throws it.
         File.Dispose();
     }
 }

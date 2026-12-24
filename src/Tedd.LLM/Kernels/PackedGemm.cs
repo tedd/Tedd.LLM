@@ -1323,4 +1323,42 @@ internal static unsafe partial class PackedGemm
         Avx.Store(acc, r0);
         Avx.Store(acc + 8, r1);
     }
+
+    /// <summary>Names the methods that the first prompt needs for interleaved weights of this format.</summary>
+    internal static void AddFirstMethods(KernelPreparation list, GgmlType type)
+    {
+        var self = typeof(PackedGemm);
+        switch (type)
+        {
+            case GgmlType.Q2_K: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedQ2K), nameof(KernelK16), typeof(Q2KFormat)); break;
+            case GgmlType.Q3_K: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedQ3K), nameof(KernelK16), typeof(Q6KFormat)); break;
+            case GgmlType.Q4_K: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedQ4K), nameof(KernelK), typeof(Q4KFormat)); break;
+            case GgmlType.Q5_K: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedQ5K), nameof(KernelK), typeof(Q5KFormat)); break;
+            case GgmlType.Q6_K: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedQ6K), nameof(KernelK16), typeof(Q6KFormat)); break;
+            case GgmlType.Q4_0: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ4), nameof(KernelB), typeof(Q40Format)); break;
+            case GgmlType.Q4_1: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ4), nameof(KernelB), typeof(Q41Format)); break;
+            case GgmlType.Q5_0: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ5), nameof(KernelB), typeof(Q50Format)); break;
+            case GgmlType.Q5_1: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ5), nameof(KernelB), typeof(Q51Format)); break;
+            case GgmlType.Q8_0: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ80), nameof(KernelB), typeof(Q80Format)); break;
+            case GgmlType.F32: AddFloat(typeof(F32Weights)); break;
+            case GgmlType.F16: AddFloat(typeof(F16Weights)); break;
+            case GgmlType.BF16: AddFloat(typeof(BF16Weights)); break;
+            default: return;
+        }
+        list.Add(self, nameof(ApplyActivation), nameof(TryRun), nameof(RunGroup), nameof(CommitPrepared), nameof(PrepareUnit), nameof(CopyGroup));
+
+        // The length of a prompt decides which kernels for less than the largest number of tokens it needs.
+        void AddQuantized(string quantize, string pack, string kernel, Type format)
+        {
+            list.Add(self, quantize, pack);
+            foreach (var tokens in (Type[])[typeof(N4), typeof(N1), typeof(N2), typeof(N3)]) list.Add(self, kernel, [tokens, format]);
+        }
+
+        void AddFloat(Type format)
+        {
+            list.Add(self, nameof(PackF), [format]);
+            foreach (var tokens in (Type[])[typeof(N6), typeof(N4), typeof(N5)]) list.Add(self, nameof(KernelF), [tokens]);
+            list.Add(self, nameof(Pack));
+        }
+    }
 }
