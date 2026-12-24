@@ -1,6 +1,6 @@
 // Purpose: zero-dependency async HTTP/1.1 server supporting Content-Length, Transfer-Encoding: chunked (request & response), NDJSON, SSE, CORS, and Expect: 100-continue.
-// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, dispatch HTTP requests cleanly to ApiServer, tell errors also in a stream that has started, end the
-// requests of clients that do not read their response, and end the running requests before the owner releases the models.
+// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, limit the memory for a request, dispatch HTTP requests cleanly to ApiServer, tell errors also in a
+// stream that has started, end the requests of clients that do not read their response, and end the running requests before the owner releases the models.
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -16,9 +16,122 @@ public sealed class MiniHttpRequest
     public string Path { get; init; } = "/";
     public string Query { get; init; } = string.Empty;
     public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public byte[] Body { get; init; } = [];
+    /// <summary>The complete body. It is empty if the handler reads the body itself (see <see cref="MiniHttpServer.HandlerReadsBody"/>).</summary>
+    public byte[] Body { get; internal set; } = [];
+    internal MiniHttpBodyReader Reader { get; init; }
 
     public string BodyText => Body.Length == 0 ? string.Empty : Encoding.UTF8.GetString(Body);
+}
+
+/// <summary>An error of the client that the server finds before the handler gets the complete request.</summary>
+internal sealed class MiniHttpException(int statusCode, string message) : Exception(message)
+{
+    public int StatusCode { get; } = statusCode;
+}
+
+/// <summary>Reads the body of a request while it arrives, and removes the sizes of its chunks.</summary>
+internal sealed class MiniHttpBodyReader
+{
+    private readonly Stream _stream;
+    private readonly byte[] _buffer; // From _start to _end: bytes that arrived together with the headers or with the size of a chunk.
+    private int _start;
+    private int _end;
+    private long _left; // The rest of the body, or of the current chunk.
+    private bool _moreChunks;
+    private bool _afterChunk;
+    private bool _asksFirst;
+
+    /// <param name="asksFirst">The client sends the body only after the server has asked for it. Thus it does not send a body that the server refuses.</param>
+    public MiniHttpBodyReader(Stream stream, byte[] buffer, int start, int end, long length, bool isChunked, bool asksFirst)
+    {
+        _stream = stream;
+        _buffer = buffer;
+        _start = start;
+        _end = end;
+        _left = length;
+        _moreChunks = isChunked;
+        _asksFirst = asksFirst;
+    }
+
+    private bool AtEnd => _left == 0 && !_moreChunks;
+
+    /// <summary>Write the next bytes to a buffer. The result is their number, which is 0 at the end of the body.</summary>
+    public async ValueTask<int> ReadAsync(Memory<byte> target, CancellationToken ct)
+    {
+        if (AtEnd) return 0;
+        if (_asksFirst)
+        {
+            _asksFirst = false;
+            await _stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), ct);
+        }
+        if (_left == 0) await StartChunkAsync(ct);
+        if (_left == 0) return 0;
+        target = target[..(int)Math.Min(target.Length, _left)];
+        int count;
+        if (_start == _end) count = await _stream.ReadAsync(target, ct);
+        else
+        {
+            count = Math.Min(target.Length, _end - _start);
+            _buffer.AsMemory(_start, count).CopyTo(target);
+            _start += count;
+        }
+        if (count == 0) throw NotComplete();
+        _left -= count;
+        return count;
+    }
+
+    /// <summary>Read the complete body into memory. If the client tells the length, a body above the limit gets its answer before the client sends it.</summary>
+    public async Task<byte[]> ReadAllAsync(long limit, CancellationToken ct)
+    {
+        MiniHttpException TooLarge() => new(413, $"The request body is larger than the limit of {limit} bytes.");
+        if (_left > limit) throw TooLarge();
+        var body = new byte[_left];
+        var length = 0;
+        while (!AtEnd)
+        {
+            if (length == body.Length) Array.Resize(ref body, (int)Math.Min(Math.Max(4096, 2L * length), limit + 1)); // Chunks do not tell the length of the body.
+            length += await ReadAsync(body.AsMemory(length), ct);
+            if (length > limit) throw TooLarge();
+        }
+        Array.Resize(ref body, length);
+        return body;
+    }
+
+    /// <summary>Read the line with the size of the next chunk. After the last chunk, also read the trailers, because the connection cannot end correctly while the client sends them.</summary>
+    private async Task StartChunkAsync(CancellationToken ct)
+    {
+        if (_afterChunk && await ReadLineAsync(ct) != "") throw new MiniHttpException(400, "Invalid end of a chunk.");
+        var line = await ReadLineAsync(ct);
+        if (!long.TryParse(line.Split(';')[0].Trim(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var size) || size < 0)
+            throw new MiniHttpException(400, $"Invalid chunk size '{line}'.");
+        _afterChunk = true;
+        if (size == 0)
+        {
+            while (await ReadLineAsync(ct) != "") { }
+            _moreChunks = false;
+        }
+        _left = size;
+    }
+
+    private async Task<string> ReadLineAsync(CancellationToken ct)
+    {
+        const int maxLength = 4096;
+        var line = new StringBuilder();
+        while (line.Length < maxLength)
+        {
+            if (_start == _end)
+            {
+                _start = 0;
+                _end = await _stream.ReadAsync(_buffer, ct);
+                if (_end == 0) throw NotComplete();
+            }
+            line.Append((char)_buffer[_start++]);
+            if (line.Length >= 2 && line[^2] == '\r' && line[^1] == '\n') return line.ToString(0, line.Length - 2);
+        }
+        throw new MiniHttpException(400, "A line between the chunks of the request body is too long.");
+    }
+
+    private static MiniHttpException NotComplete() => new(400, "The request body is not complete.");
 }
 
 /// <summary>
@@ -217,6 +330,8 @@ public sealed class MiniHttpResponse
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         503 => "Service Unavailable",
@@ -242,6 +357,17 @@ public sealed class MiniHttpServer : IAsyncDisposable
     /// the client only after it has read approximately 64 KB, thus a client that reads the text aloud needs some minutes for each write.
     /// </summary>
     internal TimeSpan WriteTimeout { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>The largest body that the server keeps in memory for a handler.</summary>
+    internal long MaxBodyBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// True for a request whose handler reads the body with <see cref="MiniHttpRequest.Reader"/>. Such a body has no limit, and the handler can answer before the client sends it.
+    /// </summary>
+    internal Func<MiniHttpRequest, bool> HandlerReadsBody { get; init; } = _ => false;
+
+    /// <summary>Time in which a client can finish its request and read an answer that it got before the end of the request.</summary>
+    internal TimeSpan LingerTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     public IPEndPoint BoundEndPoint => (IPEndPoint)_listener.LocalEndpoint;
     public string BaseUrl
@@ -322,15 +448,21 @@ public sealed class MiniHttpServer : IAsyncDisposable
             using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
             var ct = reqCts.Token;
             var resp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*", WriteTimeout, serverCt); // For a request that the server cannot read.
+            var isComplete = false;
 
             try
             {
-                var req = await ReadRequestAsync(stream, ct);
+                var req = await ReadHeadAsync(stream, ct);
                 if (req == null) return;
-                _ = CancelWhenClosedAsync(stream, reqCts);
 
                 var corsOrigin = ResolveCorsOrigin(req.Headers.TryGetValue("Origin", out var orig) ? orig : null);
                 resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin, WriteTimeout, serverCt);
+                if (!HandlerReadsBody(req))
+                {
+                    req.Body = await req.Reader.ReadAllAsync(MaxBodyBytes, ct);
+                    isComplete = true;
+                    _ = CancelWhenClosedAsync(stream, reqCts);
+                }
 
                 if (string.Equals(req.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                 {
@@ -350,12 +482,30 @@ public sealed class MiniHttpServer : IAsyncDisposable
                 // Also an IOException, because it can come from a file or from the source of a pull. If this connection is broken, the write fails too, or has no effect.
                 try
                 {
-                    await resp.SendErrorAsync(500, ex.Message, ct);
+                    await resp.SendErrorAsync(ex is MiniHttpException error ? error.StatusCode : 500, ex.Message, ct);
                     await resp.EndStreamAsync(ct);
                 }
                 catch { }
             }
+            if (!isComplete) await LingerAsync(client.Client, stream, serverCt);
         }
+    }
+
+    /// <summary>
+    /// End a connection whose client can still send a part of its request. If the server closed the connection immediately, the system would answer this part with a reset, and the client would lose
+    /// the response. Thus the server first closes only its send direction, and reads until the client closes the connection or the time is over.
+    /// </summary>
+    private async Task LingerAsync(Socket client, NetworkStream stream, CancellationToken serverCt)
+    {
+        try
+        {
+            client.Shutdown(SocketShutdown.Send);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            limit.CancelAfter(LingerTimeout);
+            var buffer = new byte[64 * 1024];
+            while (await stream.ReadAsync(buffer, limit.Token) > 0) { }
+        }
+        catch { } // The connection was reset, or the time is over.
     }
 
     /// <summary>
@@ -387,7 +537,8 @@ public sealed class MiniHttpServer : IAsyncDisposable
         catch (ObjectDisposedException) { }
     }
 
-    private static async Task<MiniHttpRequest> ReadRequestAsync(NetworkStream stream, CancellationToken ct)
+    /// <summary>Read the first line and the headers. The result is null if the client sends no request.</summary>
+    private static async Task<MiniHttpRequest> ReadHeadAsync(NetworkStream stream, CancellationToken ct)
     {
         // Read until \r\n\r\n (cap headers at 64 KiB).
         const int maxHeaderBytes = 64 * 1024;
@@ -401,7 +552,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
             if (read == 0) return null;
             ms.Write(headerBuf, 0, read);
             if (ms.Length > maxHeaderBytes)
-                throw new InvalidDataException("HTTP request headers exceeded 64 KiB.");
+                throw new MiniHttpException(431, "HTTP request headers exceeded 64 KiB.");
 
             var span = ms.GetBuffer().AsSpan(0, (int)ms.Length);
             headerEnd = FindHeaderEnd(span);
@@ -410,8 +561,6 @@ public sealed class MiniHttpServer : IAsyncDisposable
         var allBytes = ms.GetBuffer();
         var totalRead = (int)ms.Length;
         var headerText = Encoding.ASCII.GetString(allBytes, 0, headerEnd);
-        var bodyStart = headerEnd + 4;
-        var initialBodyLen = totalRead - bodyStart;
 
         var lines = headerText.Split("\r\n", StringSplitOptions.None);
         if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0])) return null;
@@ -435,110 +584,19 @@ public sealed class MiniHttpServer : IAsyncDisposable
             headers[k] = headers.TryGetValue(k, out var existing) ? existing + ", " + v : v;
         }
 
-        if (headers.TryGetValue("Expect", out var expect) && expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
-        {
-            await stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), ct);
-            await stream.FlushAsync(ct);
-        }
-
-        byte[] body;
         var isChunked = headers.TryGetValue("Transfer-Encoding", out var te) && te.Contains("chunked", StringComparison.OrdinalIgnoreCase);
-        if (isChunked)
-        {
-            body = await ReadChunkedBodyAsync(stream, allBytes, bodyStart, initialBodyLen, ct);
-        }
-        else if (headers.TryGetValue("Content-Length", out var clStr) && long.TryParse(clStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var contentLength) && contentLength > 0)
-        {
-            const long maxBody = 64L * 1024 * 1024;
-            if (contentLength > maxBody)
-                throw new InvalidDataException($"Request body exceeds {maxBody} byte limit.");
-            body = new byte[contentLength];
-            var copied = Math.Min((int)contentLength, initialBodyLen);
-            if (copied > 0) Buffer.BlockCopy(allBytes, bodyStart, body, 0, copied);
-            var pos = copied;
-            while (pos < contentLength)
-            {
-                var n = await stream.ReadAsync(body.AsMemory(pos, (int)contentLength - pos), ct);
-                if (n == 0) break;
-                pos += n;
-            }
-        }
-        else
-        {
-            body = [];
-        }
-
+        var length = headers.TryGetValue("Content-Length", out var clStr) && long.TryParse(clStr, NumberStyles.None, CultureInfo.InvariantCulture, out var contentLength) ? contentLength : 0;
+        var asksFirst = headers.TryGetValue("Expect", out var expect) && expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase);
         var req = new MiniHttpRequest
         {
             Method = method,
             RawTarget = rawTarget,
             Path = path,
             Query = query,
-            Body = body
+            Reader = new MiniHttpBodyReader(stream, allBytes, headerEnd + 4, totalRead, isChunked ? 0 : length, isChunked, asksFirst)
         };
         foreach (var (k, v) in headers) req.Headers[k] = v;
         return req;
-    }
-
-    private static async Task<byte[]> ReadChunkedBodyAsync(NetworkStream stream, byte[] initialBuf, int offset, int count, CancellationToken ct)
-    {
-        var pending = new MemoryStream();
-        if (count > 0) pending.Write(initialBuf, offset, count);
-        var readPos = 0L;
-        var output = new MemoryStream();
-        var temp = new byte[4096];
-
-        async Task<bool> FillMoreAsync()
-        {
-            var n = await stream.ReadAsync(temp, ct);
-            if (n == 0) return false;
-            var cur = pending.Position;
-            pending.Position = pending.Length;
-            pending.Write(temp, 0, n);
-            pending.Position = cur;
-            return true;
-        }
-
-        async Task<string> ReadLineAsync()
-        {
-            while (true)
-            {
-                var buf = pending.GetBuffer();
-                var len = (int)pending.Length;
-                for (var i = (int)readPos; i + 1 < len; i++)
-                {
-                    if (buf[i] == '\r' && buf[i + 1] == '\n')
-                    {
-                        var line = Encoding.ASCII.GetString(buf, (int)readPos, i - (int)readPos);
-                        readPos = i + 2;
-                        return line;
-                    }
-                }
-                if (!await FillMoreAsync()) return null;
-            }
-        }
-
-        while (true)
-        {
-            var sizeLine = await ReadLineAsync();
-            if (sizeLine == null) break;
-            var semi = sizeLine.IndexOf(';');
-            var hex = (semi >= 0 ? sizeLine[..semi] : sizeLine).Trim();
-            if (!int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var chunkLen) || chunkLen < 0)
-                throw new InvalidDataException($"Invalid chunk size '{sizeLine}'.");
-            if (chunkLen == 0)
-                break;
-
-            while (pending.Length - readPos < chunkLen + 2)
-                if (!await FillMoreAsync()) break;
-
-            var avail = (int)Math.Min(chunkLen, pending.Length - readPos);
-            output.Write(pending.GetBuffer(), (int)readPos, avail);
-            readPos += avail;
-            if (pending.Length - readPos >= 2) readPos += 2; // trailing \r\n
-        }
-
-        return output.ToArray();
     }
 
     private static int FindHeaderEnd(ReadOnlySpan<byte> buf)

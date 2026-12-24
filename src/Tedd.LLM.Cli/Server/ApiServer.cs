@@ -1,7 +1,6 @@
 // Purpose: unified HTTP API server implementing Ollama (/api/*), OpenAI (/v1/*), and llama.cpp llama-server (/completion, /tokenize, /detokenize, /health, /props, /slots) endpoints.
 // Responsibilities: act as a drop-in replacement backend for OllamaSharp, Ollama CLI, OpenAI SDKs, and llama.cpp server clients on one port.
 using System.Globalization;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -50,7 +49,7 @@ public sealed class ApiServer : IAsyncDisposable
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
         _apiKey = apiKey;
         _verbose = verbose;
-        _http = new MiniHttpServer(host, port, RouteAsync);
+        _http = new MiniHttpServer(host, port, RouteAsync) { HandlerReadsBody = req => req.Method == "POST" && req.Path.StartsWith("/api/blobs/", StringComparison.Ordinal) };
     }
 
     public void Start()
@@ -721,23 +720,15 @@ public sealed class ApiServer : IAsyncDisposable
         {
             if (File.Exists(blobPath))
             {
-                await resp.SendStatusAsync(200, ct); // As in Ollama. A loaded model can use the file.
+                await resp.SendStatusAsync(200, ct); // As in Ollama. The client does not need to send the blob, and a loaded model can use the file.
                 return;
             }
-            var actual = "sha256:" + Convert.ToHexString(SHA256.HashData(req.Body)).ToLowerInvariant();
-            if (!string.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
+            try { await _manager.Store.AddBlobAsync(req.Reader.ReadAsync, digest, null, ct); }
+            catch (InvalidDataException ex)
             {
-                await resp.SendJsonAsync(400, new { error = $"digest mismatch: expected {digest}, got {actual}" }, JsonOpts, ct);
+                await resp.SendErrorAsync(400, ex.Message, ct);
                 return;
             }
-            // The file gets the name of the blob only when it is complete. If the client left during a write with the token of the request, a part of the blob would stay.
-            var tmpPath = Path.Combine(_manager.Store.BlobsDir, $"{Guid.NewGuid():N}.part");
-            try
-            {
-                await File.WriteAllBytesAsync(tmpPath, req.Body, CancellationToken.None);
-                File.Move(tmpPath, blobPath, overwrite: true);
-            }
-            finally { File.Delete(tmpPath); }
             await resp.SendStatusAsync(201, ct);
             return;
         }

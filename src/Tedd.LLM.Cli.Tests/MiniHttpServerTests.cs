@@ -1,6 +1,6 @@
 // Purpose: prove that a client gets its response in all cases in which it can still read it, and that the server notices the clients that are gone.
-// Responsibilities: clients that close only their send direction, clients that disappear without a packet, errors after the start of a stream, and errors of files and
-// other connections, which are not errors of the connection to the client.
+// Responsibilities: clients that close only their send direction, clients that disappear without a packet, errors after the start of a stream, errors of files and other
+// connections, which are not errors of the connection to the client, and the forms and the limit of a request body.
 // Design intent: raw sockets, because HttpClient hides how a connection ends and sends a request again when it gets no response.
 using System.Net;
 using System.Net.Sockets;
@@ -241,4 +241,96 @@ public sealed class MiniHttpServerTests
         Assert.Contains("{\"error\":\"The response ended prematurely", response);
         Assert.EndsWith("\"}\n\r\n0\r\n\r\n", response);
     });
+
+    // ---- Request bodies ----
+
+    /// <summary>A server that sends the body of the request back.</summary>
+    private static MiniHttpServer StartEcho(long maxBodyBytes = 1000)
+    {
+        var server = new MiniHttpServer("127.0.0.1", 0, (request, response, ct) => response.SendBytesAsync(200, request.Body, "text/plain", ct)) { MaxBodyBytes = maxBodyBytes };
+        server.Start();
+        return server;
+    }
+
+    [Theory]
+    [InlineData("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")]
+    [InlineData("5;name=value\r\nhello\r\n06\r\n world\r\n0;last\r\nTrailer: 1\r\n\r\n")]
+    [InlineData("B\r\nhello world\r\n0\r\nTrailer: 1\r\nTrailer: 2\r\n\r\n")]
+    public async Task ChunksCanArriveInAnyParts(string chunks)
+    {
+        await using var server = StartEcho();
+        var request = Encoding.ASCII.GetBytes("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks);
+        foreach (var size in new[] { 1, 7, request.Length })
+        {
+            using var client = new TcpClient { NoDelay = true };
+            await client.ConnectAsync(server.BoundEndPoint);
+            var stream = client.GetStream();
+            for (var i = 0; i < request.Length; i += size)
+            {
+                await stream.WriteAsync(request.AsMemory(i, Math.Min(size, request.Length - i)));
+                if (size == 7) await Task.Delay(1); // Without a delay, the server reads many parts at a time.
+            }
+            using var reader = new StreamReader(stream);
+            Assert.EndsWith("\r\n\r\nhello world", await reader.ReadToEndAsync().WaitAsync(Limit));
+        }
+    }
+
+    [Theory]
+    [InlineData("Transfer-Encoding: chunked", "x\r\nhello\r\n0\r\n\r\n", "Invalid chunk size")]
+    [InlineData("Transfer-Encoding: chunked", "-1\r\nhello\r\n0\r\n\r\n", "Invalid chunk size")]
+    [InlineData("Transfer-Encoding: chunked", "5\r\nhello world\r\n0\r\n\r\n", "Invalid end of a chunk")]
+    [InlineData("Transfer-Encoding: chunked", "5\r\nhello\r\n", "not complete")]
+    [InlineData("Transfer-Encoding: chunked", "5\r\nhel", "not complete")]
+    [InlineData("Content-Length: 5", "hel", "not complete")]
+    public async Task ABodyWithAnErrorDoesNotGetToTheHandler(string header, string body, string error)
+    {
+        await using var server = StartEcho();
+        var response = await SendAsync(server.BoundEndPoint, $"POST / HTTP/1.1\r\n{header}\r\n\r\n{body}", closeSend: true);
+        Assert.StartsWith("HTTP/1.1 400 Bad Request\r\n", response);
+        Assert.Contains(error, response);
+    }
+
+    [Theory]
+    [InlineData(false, 1000, "200 OK")]
+    [InlineData(true, 1000, "200 OK")]
+    [InlineData(false, 1001, "413 Content Too Large")]
+    [InlineData(true, 1001, "413 Content Too Large")]
+    [InlineData(false, 20_000_000, "413 Content Too Large")] // The client still sends when the server answers.
+    [InlineData(true, 20_000_000, "413 Content Too Large")]
+    public async Task ABodyHasOneLimitForBothForms(bool chunked, int length, string status)
+    {
+        await using var server = StartEcho();
+        var body = new string('a', length);
+        var response = await SendAsync(server.BoundEndPoint, chunked
+            ? $"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{Chunk(body[1..])}0\r\n\r\n"
+            : $"POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{body}");
+        Assert.StartsWith($"HTTP/1.1 {status}\r\n", response);
+        Assert.EndsWith(length > 1000 ? "{\"error\":\"The request body is larger than the limit of 1000 bytes.\"}" : "\r\n\r\n" + body, response);
+    }
+
+    [Theory]
+    [InlineData(1000, "HTTP/1.1 100 Continue")]
+    [InlineData(1001, "HTTP/1.1 413 Content Too Large")]
+    public async Task AClientThatAsksFirstDoesNotSendABodyThatIsTooLarge(int length, string status)
+    {
+        await using var server = StartEcho();
+        using var client = new TcpClient();
+        await client.ConnectAsync(server.BoundEndPoint);
+        var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"POST / HTTP/1.1\r\nContent-Length: {length}\r\nExpect: 100-continue\r\n\r\n"));
+        using var reader = new StreamReader(stream);
+        Assert.Equal(status, await reader.ReadLineAsync().WaitAsync(Limit));
+        if (length > 1000) return;
+        await stream.WriteAsync(new byte[length]);
+        Assert.Equal("", await reader.ReadLineAsync().WaitAsync(Limit));
+        Assert.Equal("HTTP/1.1 200 OK", await reader.ReadLineAsync().WaitAsync(Limit));
+    }
+
+    [Fact]
+    public async Task HeadersThatAreTooLargeGetAnAnswer()
+    {
+        await using var server = StartEcho();
+        var response = await SendAsync(server.BoundEndPoint, $"GET / HTTP/1.1\r\nLarge: {new string('a', 1_000_000)}\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 431 Request Header Fields Too Large\r\n", response);
+    }
 }

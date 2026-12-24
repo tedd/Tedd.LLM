@@ -1,6 +1,7 @@
 // Purpose: prove that a request to /api/blobs can only add a complete blob, never damages one that is already there, and does not reach files outside of the store.
-// Responsibilities: clients that leave, blobs that are in use, and digests that are paths.
+// Responsibilities: clients that leave, blobs that are in use, blobs that are larger than the limit of other requests, requests that get an answer before their body, and digests that are paths.
 // Design intent: raw sockets, because the tests must control when the client closes the connection.
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -67,6 +68,84 @@ public sealed class BlobUploadTests
         Assert.Contains("digest mismatch", response);
         Assert.Empty(Directory.GetFiles(store.BlobsDir));
     });
+
+    // ---- Large blobs ----
+
+    [Fact]
+    public Task ABlobCanBeLargerThanTheLimitOfOtherRequests() => MiniHttpServerTests.WithServerAsync(async (server, store, _) =>
+    {
+        const int part = 1 << 20, parts = 65; // The limit is 64 MiB.
+        var data = CreateData(part);
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        for (var i = 0; i < parts; i++) sha.AppendData(data);
+        var digest = "sha256:" + Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(server);
+        var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"POST /api/blobs/{digest} HTTP/1.1\r\nContent-Length: {(long)part * parts}\r\n\r\n"));
+        for (var i = 0; i < parts; i++) await stream.WriteAsync(data);
+        using var reader = new StreamReader(stream);
+        Assert.Equal("HTTP/1.1 201 Created", await reader.ReadLineAsync().WaitAsync(Limit));
+        Assert.Equal((long)part * parts, new FileInfo(store.GetBlobPath(store.PrimaryRoot, digest)).Length);
+    });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task AnUploadGoesToTheDiskAndLeavesNoFileIfItsClientLeaves(bool chunked) => MiniHttpServerTests.WithServerAsync(async (server, store, _) =>
+    {
+        var data = CreateData(1_000_000);
+        store.EnsureDirectories();
+        using var client = new TcpClient();
+        await client.ConnectAsync(server);
+        var stream = client.GetStream();
+        var form = chunked ? $"Transfer-Encoding: chunked\r\n\r\n{data.Length:x}\r\n" : $"Content-Length: {data.Length}\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"POST /api/blobs/{DigestOf(data)} HTTP/1.1\r\n{form}"));
+        await stream.WriteAsync(data.AsMemory(0, 600_000));
+        var time = Stopwatch.StartNew();
+        while (Directory.GetFiles(store.BlobsDir) is not [var part] || new FileInfo(part).Length == 0) // The server writes the first part before the client sends the rest.
+        {
+            Assert.True(time.Elapsed < TimeSpan.FromSeconds(5), "The server does not write the data to a file.");
+            await Task.Delay(5);
+        }
+        client.Close();
+        while (Directory.GetFiles(store.BlobsDir).Length > 0)
+        {
+            Assert.True(time.Elapsed < Limit, "The file is still there.");
+            await Task.Delay(5);
+        }
+    });
+
+    // ---- Answers before the body ----
+
+    [Theory]
+    [InlineData("no key", "HTTP/1.1 401 Unauthorized")]
+    [InlineData("no digest", "HTTP/1.1 400 Bad Request")]
+    [InlineData("known blob", "HTTP/1.1 200 OK")]
+    [InlineData("new blob", "HTTP/1.1 100 Continue")]
+    public Task AClientSendsOnlyABodyThatTheServerNeeds(string request, string status) => MiniHttpServerTests.WithServerAsync(async (server, store, _) =>
+    {
+        var data = CreateData(20_000_000);
+        var digest = DigestOf(data);
+        store.EnsureDirectories();
+        if (request == "known blob") File.WriteAllBytes(store.GetBlobPath(store.PrimaryRoot, digest), data);
+        var head = $"POST /api/blobs/{(request == "no digest" ? "a" : digest)} HTTP/1.1\r\nContent-Length: {data.Length}\r\n{(request == "no key" ? "" : "Authorization: Bearer key\r\n")}";
+
+        async Task<string> GetStatusAsync(bool ask)
+        {
+            using var client = new TcpClient();
+            await client.ConnectAsync(server);
+            var stream = client.GetStream();
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(head + (ask ? "Expect: 100-continue\r\n\r\n" : "\r\n")));
+            if (!ask) await stream.WriteAsync(data);
+            using var reader = new StreamReader(stream);
+            return await reader.ReadLineAsync().WaitAsync(Limit);
+        }
+        Assert.Equal(status, await GetStatusAsync(ask: true));
+        // Some clients read the answer only after they have sent the complete body.
+        Assert.Equal(request == "new blob" ? "HTTP/1.1 201 Created" : status, await GetStatusAsync(ask: false));
+    }, apiKey: "key");
 
     // ---- Digests that are paths ----
 
