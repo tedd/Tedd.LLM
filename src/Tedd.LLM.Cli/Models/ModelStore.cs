@@ -2,6 +2,7 @@
 // Responsibilities: resolve model names or direct .gguf paths, add verified blobs, list/create/copy/delete/inspect models, and format Ollama-compatible model metadata.
 // Design intent: a file gets its name only when it is complete, so that requests can read the store without a lock while other requests or programs change it. The changes of the manifests exclude each
 // other, because a deletion must know all models that need a blob.
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -674,14 +675,21 @@ public sealed class ModelStore
     private static string FindDigest(string name) =>
         name.Length >= 64 && name[^64..].All(char.IsAsciiHexDigit) ? "sha256:" + name[^64..].ToLowerInvariant() : null;
 
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime Written, (string, string, string) Values)> _details = new(); // Each request resolves its model.
+
     public static (string Family, string ParameterSize, string QuantizationLevel) ProbeGgufDetails(string ggufPath)
     {
         try
         {
+            var file = new FileInfo(ggufPath);
+            var (length, written) = (file.Length, file.LastWriteTimeUtc);
+            if (_details.TryGetValue(ggufPath, out var known) && known.Length == length && known.Written == written) return known.Values;
+
             using var gguf = GgufFile.Open(ggufPath);
             var family = gguf.GetString("general.architecture") ?? "llama";
             var quant = gguf.GetString("general.file_type") ?? InferQuantizationFromTensors(gguf);
             var paramSize = gguf.GetString("general.size_label") ?? EstimateParamSize(gguf);
+            _details[ggufPath] = (length, written, (family, paramSize, quant));
             return (family, paramSize, quant);
         }
         catch
@@ -696,11 +704,12 @@ public sealed class ModelStore
         try
         {
             using var gguf = GgufFile.Open(ggufPath);
-            foreach (var (k, v) in gguf.Metadata)
+            foreach (var k in gguf.Metadata.Keys)
             {
                 // Skip huge tokenizer vocabulary/merge arrays in /api/show model_info (matches Ollama behavior).
                 if (k is "tokenizer.ggml.tokens" or "tokenizer.ggml.merges" or "tokenizer.ggml.scores" or "tokenizer.ggml.token_type")
                     continue;
+                var v = gguf.Metadata[k];
                 if (v is Array arr && arr.Length > 64)
                     continue;
                 info[k] = v;

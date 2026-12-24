@@ -1,12 +1,15 @@
 // Purpose: zero-copy memory-mapped reader for GGUF v2 and v3 model files.
 // Responsibilities: parse all GGUF metadata key-value entries and tensor descriptors, and expose direct raw pointers/spans into mapped tensor bytes.
 // Design intent: avoids copying multi-gigabyte model weights onto the managed heap while enforcing strict bounds validation on every tensor slice.
+// The strings of a vocabulary are decoded only when they are used, because programs also open files for a few values.
 using System.Buffers.Binary;
+using System.Collections;
 using System.Globalization;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Tedd.LLM.Gguf;
 
@@ -98,6 +101,8 @@ public sealed unsafe class GgufFile : IDisposable
     public string FilePath { get; }
     public uint Version { get; }
     public long DataOffset { get; }
+
+    /// <summary>The metadata values. An array is a .NET array of its element type. The first use of an array of strings decodes it, thus this use must come before <see cref="Dispose"/>.</summary>
     public IReadOnlyDictionary<string, object> Metadata { get; }
     public IReadOnlyDictionary<string, string> StringMetadata { get; }
     public IReadOnlyDictionary<string, GgufTensorInfo> Tensors { get; }
@@ -111,7 +116,7 @@ public sealed unsafe class GgufFile : IDisposable
         long fileLength,
         uint version,
         long dataOffset,
-        Dictionary<string, object> metadata,
+        IReadOnlyDictionary<string, object> metadata,
         Dictionary<string, string> stringMetadata,
         Dictionary<string, GgufTensorInfo> tensors)
     {
@@ -216,7 +221,8 @@ public sealed unsafe class GgufFile : IDisposable
                 tensors[name] = new GgufTensorInfo(name, dims, type, absOffset, byteLen, rowBytes, viewPtr + absOffset);
             }
 
-            return new GgufFile(path, stream, mmf, accessor, basePtr, fileLength, version, dataOffset, metadata, stringMetadata, tensors);
+            var values = new MetadataValues(metadata, accessor.SafeMemoryMappedViewHandle, accessor.PointerOffset);
+            return new GgufFile(path, stream, mmf, accessor, basePtr, fileLength, version, dataOffset, values, stringMetadata, tensors);
         }
         catch
         {
@@ -388,26 +394,8 @@ public sealed unsafe class GgufFile : IDisposable
             {
                 if (count == 0) return Array.Empty<string>();
                 Ensure(pos, 8L * count, len); // The lengths of the strings
-                var arr = new string[count];
-                var cur = ptr + pos;
-                var end = ptr + len;
-                var utf8 = Encoding.UTF8;
-                for (var i = 0; i < count; i++)
-                {
-                    if ((nuint)(end - cur) < 8)
-                        throw new EndOfStreamException($"Unexpected end of GGUF file at offset {cur - ptr} (needed 8 bytes, file length {len}).");
-                    var ulen = BitConverter.IsLittleEndian
-                        ? Unsafe.ReadUnaligned<ulong>(cur)
-                        : BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(cur));
-                    cur += 8;
-                    var byteLen = checked((int)ulen);
-                    if ((nuint)(end - cur) < (nuint)byteLen)
-                        throw new EndOfStreamException($"Unexpected end of GGUF file at offset {cur - ptr} (needed {byteLen} bytes, file length {len}).");
-                    arr[i] = byteLen == 0 ? string.Empty : utf8.GetString(cur, byteLen);
-                    cur += byteLen;
-                }
-                pos = cur - ptr;
-                return arr;
+                var strings = new StringArray(ptr, len, ref pos, count);
+                return depth == 1 ? strings : strings.Decode(ptr);
             }
             default:
             {
@@ -417,6 +405,81 @@ public sealed unsafe class GgufFile : IDisposable
                 return arr;
             }
         }
+    }
+
+    /// <summary>An array of strings in the mapped file. The constructor checks that all strings are inside of the file.</summary>
+    private sealed class StringArray
+    {
+        private const int BlockSize = 4096; // Strings that one thread decodes at a time
+        private readonly long[] _blocks; // The position of the first string of each block
+        private readonly int _count;
+        private readonly object _gate = new();
+        private string[] _values;
+
+        public StringArray(byte* ptr, long len, ref long pos, int count)
+        {
+            _count = count;
+            _blocks = new long[(count + BlockSize - 1) / BlockSize];
+            for (var i = 0; i < count; i++)
+            {
+                if (i % BlockSize == 0) _blocks[i / BlockSize] = pos;
+                var bytes = checked((int)ReadU64(ptr, len, ref pos));
+                Ensure(pos, bytes, len);
+                pos += bytes;
+            }
+        }
+
+        public string[] GetValues(SafeMemoryMappedViewHandle view, long offset)
+        {
+            lock (_gate)
+            {
+                if (_values != null) return _values;
+                byte* start = null;
+                view.AcquirePointer(ref start); // The file stays mapped until the release. This throws an exception if the file is closed.
+                try { return _values = Decode(start + offset); }
+                finally { view.ReleasePointer(); }
+            }
+        }
+
+        public string[] Decode(byte* ptr)
+        {
+            var values = new string[_count];
+            if (_blocks.Length == 1) DecodeBlock(ptr, 0, values);
+            else Parallel.For(0, _blocks.Length, block => DecodeBlock(ptr, block, values));
+            return values;
+        }
+
+        private void DecodeBlock(byte* ptr, int block, string[] values)
+        {
+            var next = ptr + _blocks[block];
+            foreach (ref var value in values.AsSpan(block * BlockSize, Math.Min(BlockSize, _count - block * BlockSize)))
+            {
+                var bytes = (int)BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(next, 8));
+                value = Encoding.UTF8.GetString(next + 8, bytes);
+                next += 8 + bytes;
+            }
+        }
+    }
+
+    /// <summary>The metadata of an open file. It gives the strings of a <see cref="StringArray"/> instead of the object.</summary>
+    private sealed class MetadataValues(Dictionary<string, object> values, SafeMemoryMappedViewHandle view, long offset) : IReadOnlyDictionary<string, object>
+    {
+        public int Count => values.Count;
+        public IEnumerable<string> Keys => values.Keys;
+        public IEnumerable<object> Values => values.Values.Select(Get);
+        public object this[string key] => Get(values[key]);
+        public bool ContainsKey(string key) => values.ContainsKey(key);
+
+        public bool TryGetValue(string key, out object value)
+        {
+            var found = values.TryGetValue(key, out value);
+            value = Get(value);
+            return found;
+        }
+
+        public IEnumerator<KeyValuePair<string, object>> GetEnumerator() => values.Select(v => KeyValuePair.Create(v.Key, Get(v.Value))).GetEnumerator();
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        private object Get(object value) => value is StringArray strings ? strings.GetValues(view, offset) : value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -1,5 +1,5 @@
-// Purpose: prove that a damaged GGUF file gives an exception, and neither fills the memory nor stops the process.
-// Responsibilities: write files with wrong counts and with nested arrays, and load them.
+// Purpose: prove that a damaged GGUF file gives an exception, and neither fills the memory nor stops the process, and that arrays of strings are correct although their first use decodes them.
+// Responsibilities: write files with wrong counts, with nested arrays and with many strings, and load them.
 using System.Text;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Model;
@@ -73,6 +73,58 @@ public sealed class GgufFileTests
         Assert.Equal([77u], Assert.IsType<uint[]>(value));
         Assert.Throws<InvalidDataException>(() => Open("a", Nested(9), file => 0));
         Assert.Throws<InvalidDataException>(() => Open("a", Nested(100_000), file => 0)); // Without the limit, this is a stack overflow.
+    }
+
+    private static Action<BinaryWriter> Strings(string[] values, int damaged = -1) => w =>
+    {
+        w.Write(Arr);
+        w.Write(Str);
+        w.Write((ulong)values.Length);
+        for (var i = 0; i < values.Length; i++)
+        {
+            var bytes = Encoding.UTF8.GetBytes(values[i]);
+            w.Write(i == damaged ? 1ul << 30 : (ulong)bytes.Length);
+            w.Write(bytes);
+        }
+    };
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4096)]
+    [InlineData(4097)]
+    [InlineData(20_000)]
+    public void ArraysOfStringsAreDecodedAtTheirFirstUse(int count)
+    {
+        var rng = new Random(count);
+        var expected = Enumerable.Range(0, count).Select(i => string.Concat(Enumerable.Range(0, rng.Next(6)).Select(_ => rng.Next(4) switch { 0 => "\u0120", 1 => "\u4e2d", 2 => "\ud83d\ude00", _ => "a" }))).ToArray();
+        string[] late = null;
+        var closed = Open("a", Strings(expected), file =>
+        {
+            Assert.Equal(["general.architecture", "a"], file.Metadata.Keys);
+            Assert.Equal(2, file.Metadata.Count);
+            Assert.False(file.StringMetadata.ContainsKey("a"));
+            Assert.False(file.Metadata.TryGetValue("b", out var missing));
+            Assert.Null(missing);
+
+            var values = new string[8][];
+            Parallel.For(0, values.Length, new ParallelOptions { MaxDegreeOfParallelism = values.Length }, i => values[i] = file.GetStringArray("a"));
+            Assert.All(values, v => Assert.Same(values[0], v));
+            Assert.Same(values[0], file.Metadata["a"]);
+            Assert.Equal(["llama", values[0]], file.Metadata.Values);
+            Assert.Same(values[0], file.Metadata.Single(v => v.Key == "a").Value);
+            late = values[0];
+            return file;
+        });
+        Assert.Equal(expected, late);
+        Assert.Same(late, closed.Metadata["a"]);
+        Assert.Throws<ObjectDisposedException>(() => Open("a", Strings(expected), file => file).Metadata["a"]); // The file is not mapped any more.
+    }
+
+    [Fact]
+    public void ALengthOutsideOfTheFileIsFoundBeforeTheFirstUse()
+    {
+        var values = Enumerable.Repeat("abc", 5000).ToArray();
+        foreach (var damaged in new[] { 0, 4095, 4096, 4999 }) Assert.Throws<EndOfStreamException>(() => Open("a", Strings(values, damaged), file => 0));
     }
 
     [Fact]
