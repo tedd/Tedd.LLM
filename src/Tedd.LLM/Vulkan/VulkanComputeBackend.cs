@@ -203,21 +203,32 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 }
                 else
                 {
-                    // Convert rare quant types (e.g. Q2_K/Q3_K/Q4_1/Q5_1) to F16 on upload so any GGUF still runs on GPU!
+                    // The shaders do not read this type (e.g. Q2_K, Q3_K, Q4_1, Q5_1 and the IQ types), so the device gets it as F16.
+                    // Many rows go into one transfer, because each transfer waits for the device.
+                    const uint TransferBytes = 16 << 20;
                     var rowBytes = (ulong)k * 2UL;
                     var totalBytes = rowBytes * m;
                     var buf = ctx.AllocateBuffer(totalBytes, deviceLocal: true);
                     uploaded.Add(buf);
-                    var rowF32 = new float[k];
-                    var rowF16 = new ushort[k];
-                    fixed (float* pF32 = rowF32)
-                    fixed (ushort* pF16 = rowF16)
+                    var rows = (uint)Math.Clamp(TransferBytes / rowBytes, 1UL, m);
+                    var half = new ushort[(ulong)rows * k];
+                    fixed (ushort* pinned = half)
                     {
-                        for (uint r = 0; r < m; r++)
+                        var target = (nint)pinned;
+                        for (uint r = 0; r < m; r += rows)
                         {
-                            GgmlQuant.DequantizeRow(type, t.GetRowPointer(r), pF32, (int)k);
-                            for (var i = 0; i < (int)k; i++) pF16[i] = GgmlQuant.Fp32ToFp16(pF32[i]);
-                            ctx.UploadToDevice(buf, (byte*)pF16, rowBytes, r * rowBytes);
+                            var first = r;
+                            var count = Math.Min(rows, m - first);
+                            Parallel.For(0, (int)count, () => new float[k], (i, _, values) =>
+                            {
+                                fixed (float* v = values)
+                                {
+                                    GgmlQuant.DequantizeRow(type, t.GetRowPointer(first + (uint)i), v, (int)k);
+                                    GgmlQuant.Fp32ToFp16Bulk(v, (ushort*)target + (long)i * k, (int)k);
+                                }
+                                return values;
+                            }, _ => { });
+                            ctx.UploadToDevice(buf, (byte*)pinned, count * rowBytes, first * rowBytes);
                         }
                     }
                     var gt = new GpuTensor(buf, GgmlType.F16, k, m, checked((uint)rowBytes));
