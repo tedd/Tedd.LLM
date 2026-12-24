@@ -64,7 +64,9 @@ public sealed partial class ArchitectureAndVulkanParityTests
     /// </summary>
     /// <param name="repeats">Repeats the layer pattern. With 1, the only attention layer of qwen35 and lfm2 is the last layer.</param>
     /// <param name="vocab">Number of tokens. The names of the tokens from 30 are "t" and their number.</param>
-    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1, int vocab = 64)
+    /// <param name="metadata">More metadata: strings, floats and booleans. The keys must not be in the model already.</param>
+    internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1, int vocab = 64,
+        (string Key, object Value)[] metadata = null, (string Name, int Count)? extraTensor = null)
     {
         var wide = matrixType != GgmlType.F32;
         var embd = wide ? 256 : arch == "qwen35" ? 128 : 64;
@@ -115,6 +117,7 @@ public sealed partial class ArchitectureAndVulkanParityTests
 
         AddT("token_embd.weight", 0.3f, embd, vocab);
         AddT("output_norm.weight", 1.0f, embd);
+        if (extraTensor is { } extra) AddT(extra.Name, 1.0f, extra.Count);
 
         if (isDraft)
         {
@@ -264,6 +267,12 @@ public sealed partial class ArchitectureAndVulkanParityTests
             KvF32("gemma4.final_logit_softcapping", 30f);
         }
 
+        foreach (var (key, value) in metadata ?? [])
+        {
+            if (value is string text) KvStr(key, text);
+            else if (value is bool flag) KvBool(key, flag);
+            else KvF32(key, (float)value);
+        }
         KvStr("tokenizer.ggml.model", "gpt2");
         KvStr("tokenizer.ggml.pre", arch == "llama" ? "smollm" : "qwen2");
         KvU32("tokenizer.ggml.bos_token_id", 1);

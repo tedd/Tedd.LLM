@@ -42,6 +42,8 @@ public sealed class LlmHyperParams
     public float RopeFreqBaseSwa { get; init; }
     public int RopeDimCount { get; init; }
     public int RopeDimCountSwa { get; init; }
+    /// <summary>Divisors of the rotation frequencies in the layers without a sliding window, or null when all are 1.</summary>
+    internal float[] RopeFrequencyDivisors { get; init; }
     public float AttentionScale { get; init; }
     public float FinalLogitSoftcapping { get; init; }
     public int SlidingWindow { get; init; }
@@ -114,6 +116,12 @@ public sealed class LlmHyperParams
 
         var ropeMode = arch == LlmArchitectureKind.Llama ? RopeMode.Normal : RopeMode.NeoX;
         var attnScale = arch is LlmArchitectureKind.Gemma4 or LlmArchitectureKind.Gemma4Assistant ? 1.0f : 0f;
+        var ropeScaling = RopeScaling.Read(gguf, arch, archName, ropeDim, ropeFreqBase, contextLength);
+        if (ropeScaling.ScoreScale != 1f)
+        {
+            if (ropeDim != keyLen || keyLenSwa > 0) throw new NotSupportedException($"Unsupported magnitude of the RoPE scaling: {Key("rope.dimension_count")} is not {Key("attention.key_length")}.");
+            attnScale = (attnScale > 0f ? attnScale : 1f / MathF.Sqrt(keyLen)) * ropeScaling.ScoreScale;
+        }
         var softcap = gguf.GetFloat(Key("final_logit_softcapping"), 0f);
         var slidingWindow = gguf.GetInt(Key("attention.sliding_window"), 0);
 
@@ -187,6 +195,7 @@ public sealed class LlmHyperParams
             RopeFreqBaseSwa = ropeFreqBaseSwa,
             RopeDimCount = ropeDim,
             RopeDimCountSwa = ropeDimSwa,
+            RopeFrequencyDivisors = ropeScaling.FrequencyDivisors,
             AttentionScale = attnScale,
             FinalLogitSoftcapping = softcap,
             SlidingWindow = slidingWindow,

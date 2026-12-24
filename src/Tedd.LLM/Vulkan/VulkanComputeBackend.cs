@@ -230,9 +230,17 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             var outputWeight = Upload(weights.OutputWeight);
             var pleProj = Upload(weights.PerLayerModelProj);
             var pleNorm = Upload(weights.PerLayerProjNorm);
-            var ropeFreqs = Upload(weights.RopeFreqs);
 
             var hp = weights.Params;
+            GpuTensor ropeFreqs = default;
+            if (hp.RopeFrequencyDivisors is { } divisors)
+            {
+                var size = (uint)divisors.Length * sizeof(float);
+                var buf = ctx.AllocateBuffer(size, deviceLocal: true);
+                uploaded.Add(buf);
+                fixed (float* p = divisors) ctx.UploadToDevice(buf, (byte*)p, size);
+                ropeFreqs = new GpuTensor(buf, GgmlType.F32, (uint)divisors.Length, 1, size);
+            }
             var layers = new GpuLayer[hp.BlockCount];
             for (var il = 0; il < hp.BlockCount; il++)
             {
@@ -1015,7 +1023,7 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
                 var effKv = _hp.EffectiveKvLayer(il);
                 var rotDim = (uint)(isSwa ? _hp.RopeDimCountSwa : _hp.RopeDimCount);
                 var freqBase = isSwa ? _hp.RopeFreqBaseSwa : _hp.RopeFreqBase;
-                var freqFactorsAddr = (isGemma4 && !isSwa) ? _ropeFreqs.Addr : 0UL;
+                var freqFactorsAddr = isSwa ? 0UL : _ropeFreqs.Addr;
                 var attnScale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
                 var swaWindow = (uint)(isSwa ? _hp.SlidingWindow : 0);
 

@@ -79,6 +79,45 @@ public sealed class NativeParityTests
     }
 
     [Theory]
+    [InlineData("llama", "freqs")]
+    [InlineData("llama", "linear")]
+    [InlineData("llama", "scale_linear")]
+    [InlineData("llama", "none")]
+    [InlineData("llama", "yarn")]
+    [InlineData("llama", "freqs yarn")]
+    [InlineData("qwen2", "yarn attn_factor")]
+    [InlineData("qwen3", "yarn")]
+    [InlineData("qwen3", "linear attn_factor")]
+    [InlineData("qwen35", "")]
+    [InlineData("qwen35", "linear")]
+    public async Task ScaledRotationMatchesNativeLlamaCpp(string arch, string rope)
+    {
+        ConfigureNative(useVulkan: true);
+        var path = Path.Combine(AppContext.BaseDirectory, $"native-rope-{arch}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            WriteSyntheticGguf(path, arch, rope);
+            using var weights = LlmWeights.Load(path);
+            var prompt = Enumerable.Range(0, 100).Select(i => 3 + i * 7 % 61).ToArray(); // Behind the original context of YaRN
+            const int genSteps = 8;
+            var (refLogits, refToks) = await RunNativeLlamaAsync(path, prompt, genSteps, useGpu: false);
+
+            var (cpuLogits, cpuToks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: false);
+            AssertExactMatch($"{arch} {rope} CPU", refLogits, refToks, cpuLogits, cpuToks, minCos: 0.9999, maxMae: 0.01);
+
+            var gpu = VulkanComputeBackend.TryCreate(weights, weights.Params.BlockCount, out _);
+            if (gpu == null) return;
+            gpu.Dispose();
+            var (vkLogits, vkToks) = RunTedd(weights, prompt, genSteps, useGpu: true, exactF32: false);
+            AssertExactMatch($"{arch} {rope} Vulkan", refLogits, refToks, vkLogits, vkToks, minCos: 0.9999, maxMae: 0.01);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Theory]
     [InlineData(@"D:\Workspaces\AI\creature-small-llm\gguf\forcecraft-compact-v1-smollm2-360m-q4_k_m.gguf")]
     [InlineData(@"D:\Workspaces\AI\creature-small-llm\gguf\forcecraft-compact-v1-smollm2-360m-q8_0.gguf")]
     [InlineData(@"D:\Workspaces\AI\creature-small-llm\gguf\forcecraft-compact-v1-qwen25-0.5b-q4_k_m.gguf")]
@@ -247,8 +286,10 @@ public sealed class NativeParityTests
         }
     }
 
-    private static void WriteSyntheticGguf(string path, string arch)
+    /// <param name="rope">Changes of the rotation, separated by a space: the tensor "freqs", a type, a factor of the magnitude.</param>
+    private static void WriteSyntheticGguf(string path, string arch, string rope = "")
     {
+        var ropeParts = rope.Split(' ');
         const int vocab = 64;
         var embd = arch == "qwen35" ? 128 : 64;
         var ff = arch == "qwen35" ? 256 : 128;
@@ -286,6 +327,7 @@ public sealed class NativeParityTests
         AddT("token_embd.weight", 0.4f, embd, vocab);
         AddT("output_norm.weight", 1.0f, embd);
         AddT("output.weight", 0.4f, embd, vocab);
+        if (ropeParts.Contains("freqs")) tensors.Add(("rope_freqs.weight", [(ulong)headDim / 2], Enumerable.Range(0, headDim / 2).Select(i => 1f + i * 0.75f).ToArray()));
 
         for (var il = 0; il < nLayers; il++)
         {
@@ -353,6 +395,14 @@ public sealed class NativeParityTests
         KvU32($"{arch}.attention.value_length", (uint)headDim);
         KvF32($"{arch}.rope.freq_base", arch == "llama" ? 10000f : 1000000f);
         KvF32($"{arch}.attention.layer_norm_rms_epsilon", 1e-6f);
+        if (ropeParts.Contains("scale_linear")) KvF32($"{arch}.rope.scale_linear", 4f);
+        if (ropeParts.FirstOrDefault(p => p is "none" or "linear" or "yarn") is { } type)
+        {
+            KvStr($"{arch}.rope.scaling.type", type);
+            KvF32($"{arch}.rope.scaling.factor", 4f);
+            KvU32($"{arch}.rope.scaling.original_context_length", 32);
+        }
+        if (ropeParts.Contains("attn_factor")) KvF32($"{arch}.rope.scaling.attn_factor", 1.25f);
         if (arch == "qwen35")
         {
             KvU32("qwen35.rope.dimension_count", 32);

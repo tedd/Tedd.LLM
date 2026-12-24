@@ -731,7 +731,6 @@ public sealed unsafe class LlmEngine : IDisposable
         var kvLayer = seq.KvLayers[_hp.EffectiveKvLayer(il)];
         var rotDim = isSwa ? _hp.RopeDimCountSwa : _hp.RopeDimCount;
         var freqBase = isSwa ? _hp.RopeFreqBaseSwa : _hp.RopeFreqBase;
-        var freqFactors = (isGemma4 && !isSwa && _weights.RopeFreqs != null) ? (float*)_weights.RopeFreqs.DataPointer : null;
         var scale = _hp.AttentionScale > 0f ? _hp.AttentionScale : 1f / MathF.Sqrt(headDim);
         var swaWindow = isSwa ? _hp.SlidingWindow : 0;
 
@@ -802,7 +801,7 @@ public sealed unsafe class LlmEngine : IDisposable
                         qPtr, kPtr, vPtr, kCachePtr, vCachePtr, kvLayer.Type,
                         qNormW, kNormW, isGemma4,
                         nTok, startPos, nHeads, nKvHeads, headDim, rotDim,
-                        _hp.RmsNormEps, freqBase, _hp.RopeMode, freqFactors, threads,
+                        _hp.RmsNormEps, freqBase, _hp.RopeMode, null, threads,
                         cosPtr, sinPtr, kvLayer.Layout, firstOut, [_q.Array, _k.Array, _v.Array, cosArr, sinArr]);
                 }
                 else
@@ -1071,15 +1070,13 @@ public sealed unsafe class LlmEngine : IDisposable
 
         var freqBase = isSwa ? _hp.RopeFreqBaseSwa : _hp.RopeFreqBase;
         var thetaScale = MathF.Pow(freqBase, -2f / rotDim);
-        var freqFactors = (_hp.Architecture == LlmArchitectureKind.Gemma4 && !isSwa && _weights.RopeFreqs != null)
-            ? (float*)_weights.RopeFreqs.DataPointer
-            : null;
+        var divisors = isSwa ? null : _hp.RopeFrequencyDivisors;
 
         float* invFreqs = stackalloc float[half];
         var inv = 1.0f;
         for (var i = 0; i < half; i++)
         {
-            invFreqs[i] = freqFactors != null ? inv / freqFactors[i] : inv;
+            invFreqs[i] = divisors != null ? inv / divisors[i] : inv;
             inv *= thetaScale;
         }
 
