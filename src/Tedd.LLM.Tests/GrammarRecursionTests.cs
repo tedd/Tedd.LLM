@@ -211,6 +211,8 @@ public sealed class GrammarRecursionTests
     [InlineData("(\"a\"?){3,60000}", 60_000)]
     [InlineData("item{0,3000}", 3000)]
     [InlineData("(item{0,3000}){0,3000}", 9000)]
+    [InlineData("(\"a\"?){2}{0,3000}", 6000)]
+    [InlineData("(\"a\"?){1,2}{0,3000}", 6000)]
     // A minimum has no effect, because each copy can be empty.
     [InlineData("(\"a\"?){2001}", 2001)]
     [InlineData("(\"a\"?){2001,}", 2001)]

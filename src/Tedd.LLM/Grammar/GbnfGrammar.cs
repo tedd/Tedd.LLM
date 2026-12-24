@@ -116,10 +116,11 @@ public sealed class GbnfGrammar
                     }
                     if (end >= 128) hasNonAscii = true;
                 }
+                // As in llama.cpp, a text has no zero character. Thus no class accepts it.
                 if (negated)
-                    CharClasses[i] = new CharClassInfo(~lo, ~hi, idx, acceptsNonAscii: true, hasNonAsciiRanges: hasNonAscii, negated: true);
+                    CharClasses[i] = new CharClassInfo(~lo & ~1UL, ~hi, idx, acceptsNonAscii: true, hasNonAsciiRanges: hasNonAscii, negated: true);
                 else
-                    CharClasses[i] = new CharClassInfo(lo, hi, idx, acceptsNonAscii: hasNonAscii, hasNonAsciiRanges: hasNonAscii, negated: false);
+                    CharClasses[i] = new CharClassInfo(lo & ~1UL, hi, idx, acceptsNonAscii: hasNonAscii, hasNonAsciiRanges: hasNonAscii, negated: false);
             }
         }
 
@@ -244,7 +245,7 @@ public sealed class GbnfGrammar
             SkipWsInline();
             if (!Consume("::="))
                 throw new FormatException($"Expected '::=' after rule '{name}' at offset {_pos}.");
-            SkipWsInline();
+            SkipWsAndComments(allowNewline: true);
 
             var ruleId = GetSymbolId(name);
             var outRule = new List<Element>(32);
@@ -270,16 +271,8 @@ public sealed class GbnfGrammar
         {
             while (_pos < _src.Length)
             {
-                SkipWsInline();
-                if (_pos >= _src.Length) break;
                 var ch = _src[_pos];
-                if (ch == '#') { SkipComment(); break; }
-                if (ch is '\r' or '\n')
-                {
-                    if (isNested) { SkipWsAndComments(allowNewline: true); continue; }
-                    break;
-                }
-                if (ch is '|' or ')') break;
+                if (ch is '|' or ')' or '\r' or '\n') break;
 
                 var startIdx = outRule.Count;
                 if (ch == '"')
@@ -307,6 +300,11 @@ public sealed class GbnfGrammar
                     _groupDepth--;
                     outRule.Add(new Element(ElementType.RuleRef, (uint)subId));
                 }
+                else if (ch == '.')
+                {
+                    _pos++;
+                    outRule.Add(new Element(ElementType.CharNot, 0)); // Any character. A text never has the zero character.
+                }
                 else if (IsIdentStart(ch))
                 {
                     var save = _pos;
@@ -328,16 +326,17 @@ public sealed class GbnfGrammar
                     throw new FormatException($"Unexpected character '{ch}' in GBNF at offset {_pos}.");
                 }
 
-                // Parse optional postfix repetition quantifier (*, +, ?, {m}, {m,n}, {m,}).
-                ApplyQuantifier(outRule, startIdx);
+                // Parse optional postfix repetition quantifiers (*, +, ?, {m}, {m,n}, {m,}). As in llama.cpp, white space can precede each of them, and in a group also line ends.
+                do SkipWsAndComments(allowNewline: isNested);
+                while (TryApplyQuantifier(outRule, startIdx, isNested));
             }
         }
 
-        private void ApplyQuantifier(List<Element> outRule, int startIdx)
+        private bool TryApplyQuantifier(List<Element> outRule, int startIdx, bool isNested)
         {
-            if (_pos >= _src.Length) return;
+            if (_pos >= _src.Length) return false;
             var ch = _src[_pos];
-            if (ch is not ('*' or '+' or '?' or '{')) return;
+            if (ch is not ('*' or '+' or '?' or '{')) return false;
 
             var itemLen = outRule.Count - startIdx;
             var item = new Element[itemLen];
@@ -383,19 +382,20 @@ public sealed class GbnfGrammar
             else if (ch == '{')
             {
                 _pos++;
+                SkipWsAndComments(allowNewline: isNested);
                 var min = ParseInt();
                 var max = min;
                 var unbounded = false;
-                SkipWsInline();
+                SkipWsAndComments(allowNewline: isNested);
                 if (Consume(","))
                 {
-                    SkipWsInline();
+                    SkipWsAndComments(allowNewline: isNested);
                     if (_pos < _src.Length && _src[_pos] == '}')
                         unbounded = true;
                     else
                         max = ParseInt();
                 }
-                SkipWsInline();
+                SkipWsAndComments(allowNewline: isNested);
                 if (!Consume("}"))
                     throw new FormatException($"Expected '}}' in repetition quantifier at offset {_pos}.");
 
@@ -414,15 +414,6 @@ public sealed class GbnfGrammar
                     throw new FormatException($"The repetition in GBNF is too large at offset {_pos}.");
 
                 outRule.RemoveRange(startIdx, itemLen);
-                if (Math.Max(min, max) > ManyCopies && item is [{ Type: ElementType.RuleRef }])
-                {
-                    // Until the rule is complete, it can be empty in the same cases as the repetition.
-                    var largeId = AllocateSyntheticRule();
-                    _rules[largeId] = min > 0 ? [item[0], new Element(ElementType.End, 0)] : [item[0], new Element(ElementType.Alt, 0), new Element(ElementType.End, 0)];
-                    _largeRepetitions.Add((largeId, item[0], min, (int)optional, unbounded));
-                    outRule.Add(new Element(ElementType.RuleRef, (uint)largeId));
-                    return;
-                }
                 if (itemLen > 1)
                 {
                     // A copy is a reference to the item, thus a character class with many ranges needs no more memory than one character.
@@ -430,8 +421,18 @@ public sealed class GbnfGrammar
                     _rules[itemId] = [.. item, new Element(ElementType.End, 0)];
                     item = [new Element(ElementType.RuleRef, (uint)itemId)];
                 }
+                if (Math.Max(min, max) > ManyCopies && item is [{ Type: ElementType.RuleRef }])
+                {
+                    // Until the rule is complete, it can be empty in the same cases as the repetition.
+                    var largeId = AllocateSyntheticRule();
+                    _rules[largeId] = min > 0 ? [item[0], new Element(ElementType.End, 0)] : [item[0], new Element(ElementType.Alt, 0), new Element(ElementType.End, 0)];
+                    _largeRepetitions.Add((largeId, item[0], min, (int)optional, unbounded));
+                    outRule.Add(new Element(ElementType.RuleRef, (uint)largeId));
+                    return true;
+                }
                 AddCopies(outRule, item, min, (int)optional, unbounded);
             }
+            return true;
         }
 
         private void AddCopies(List<Element> outRule, Element[] item, int min, int optional, bool unbounded)
@@ -566,7 +567,7 @@ public sealed class GbnfGrammar
 
         private void SkipComment()
         {
-            while (_pos < _src.Length && _src[_pos] != '\n') _pos++;
+            while (_pos < _src.Length && _src[_pos] is not ('\r' or '\n')) _pos++;
         }
 
         private void SkipWsAndComments(bool allowNewline)
@@ -988,7 +989,7 @@ public sealed partial class GbnfState
             needed--;
         }
         else if (b < 0x80) cp = b;
-        else if ((b & 0xE0) == 0xC0) { cp = (uint)(b & 0x1F); needed = 1; }
+        else if (b is >= 0xC2 and < 0xE0) { cp = (uint)(b & 0x1F); needed = 1; } // C0 and C1 could only start an ASCII character, which has one byte.
         else if ((b & 0xF0) == 0xE0) { cp = (uint)(b & 0x0F); needed = 2; }
         else if ((b & 0xF8) == 0xF0) { cp = (uint)(b & 0x07); needed = 3; }
         else return false;
