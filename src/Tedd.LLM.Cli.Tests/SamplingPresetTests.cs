@@ -476,7 +476,7 @@ public sealed class SamplingPresetTests
         }
     }
 
-    private static Task WithServersAsync(string[][] options, Func<string, HttpClient[], Task> test) => WithModelsAsync(async path =>
+    internal static Task WithServersAsync(string[][] options, Func<string, HttpClient[], Task> test) => WithModelsAsync(async path =>
     {
         using var stop = new CancellationTokenSource();
         var servers = new List<(HttpClient Client, Task<int> Server)>();

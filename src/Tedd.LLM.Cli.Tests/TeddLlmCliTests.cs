@@ -310,7 +310,7 @@ public sealed class TeddLlmCliTests
             WriteSyntheticTinyLlamaGguf(ggufPath);
 
             var store = new ModelStore(storeDir, discoverOllamaStore: false);
-            using var manager = new ModelManager(store, defaultCtx: 64, defaultGpuLayers: 0, defaultThreads: 2, defaultBatchThreads: 2);
+            using var manager = new ModelManager(store, defaultCtx: 128, defaultGpuLayers: 0, defaultThreads: 2, defaultBatchThreads: 2);
             await using var server = new ApiServer(manager, "127.0.0.1", 0);
             server.Start();
 

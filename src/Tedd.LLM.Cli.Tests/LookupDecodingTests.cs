@@ -119,6 +119,7 @@ public sealed class LookupDecodingTests
                 accepted += actual.DraftAcceptedCount;
                 if (actual.MatchedStop != null && actual.DraftAcceptedCount > 0) stopped++;
                 conversation += actual.FullText + " abc";
+                conversation = conversation[^Math.Min(conversation.Length, 60)..]; // It must fit in the context.
             }
         }
         if (sampler != "short") Assert.True(accepted > 0);

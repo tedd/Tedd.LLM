@@ -12,6 +12,7 @@ namespace Tedd.LLM.Cli.Runtime;
 public sealed class GenerationRequest
 {
     public string Prompt { get; init; } = string.Empty;
+    /// <summary>Tokens before <see cref="Prompt"/>, or the complete prompt.</summary>
     public int[] PreTokenizedContext { get; init; }
     public bool? AddBos { get; init; }
     public bool ParseSpecial { get; init; } = true;
@@ -60,6 +61,7 @@ public static class GenerationRunner
         var totalSw = Stopwatch.StartNew();
         using var use = model.Use();
         var promptTokens = TokenizePrompt(model, request);
+        if (promptTokens.Length >= model.Engine.MaxContextTokens) throw new PromptTooLongException(promptTokens.Length, model.Engine.MaxContextTokens);
         await model.Slots.EnterAsync(ct);
         SequenceSlot slot = null;
         try
@@ -79,10 +81,10 @@ public static class GenerationRunner
         }
     }
 
-    private static int[] TokenizePrompt(LoadedModel model, GenerationRequest request)
+    /// <summary>The tokens of the prompt, of any length. <see cref="PromptLimit"/> has the rules for a prompt that is too long.</summary>
+    internal static int[] TokenizePrompt(LoadedModel model, GenerationRequest request)
     {
         var tokenizer = model.Weights.Tokenizer;
-        var maxCtx = model.Engine.MaxContextTokens;
 
         // 1. Tokenize prompt (or prepend Ollama legacy context token IDs).
         var addBos = request.AddBos ?? tokenizer.AddBosDefault;
@@ -106,15 +108,6 @@ public static class GenerationRunner
         {
             var bos = tokenizer.BosTokenId >= 0 ? tokenizer.BosTokenId : 0;
             promptTokens = [bos];
-        }
-
-        // Truncate prompt from the left if it exceeds context window (leaving room for at least 1 generated token).
-        if (promptTokens.Length >= maxCtx)
-        {
-            var keep = Math.Max(1, maxCtx - 1);
-            var trimmed = new int[keep];
-            Array.Copy(promptTokens, promptTokens.Length - keep, trimmed, 0, keep);
-            promptTokens = trimmed;
         }
         return promptTokens;
     }

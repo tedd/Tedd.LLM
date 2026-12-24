@@ -197,6 +197,11 @@ public sealed class ApiServer : IAsyncDisposable
         {
             await resp.SendErrorAsync(400, $"invalid JSON: {jex.Message}", ct);
         }
+        catch (PromptTooLongException ptl) when (!path.StartsWith("/api/", StringComparison.Ordinal))
+        {
+            // As llama-server. Clients read the two numbers. The endpoints of Ollama have the same text without them.
+            await resp.SendJsonAsync(400, new { error = new { code = 400, message = ptl.Message, type = "exceed_context_size_error", n_prompt_tokens = ptl.PromptTokens, n_ctx = ptl.ContextLength } }, JsonOpts, ct);
+        }
         catch (ArgumentException aex)
         {
             await resp.SendErrorAsync(400, aex.Message, ct);
@@ -349,7 +354,6 @@ public sealed class ApiServer : IAsyncDisposable
         }
 
         string formattedPrompt;
-        bool? addBos = null;
         if (raw || contextIds is { Length: > 0 })
         {
             formattedPrompt = string.IsNullOrEmpty(suffix) ? prompt : prompt + suffix;
@@ -364,11 +368,11 @@ public sealed class ApiServer : IAsyncDisposable
                 effectiveSampling.StopSequences.Add(s);
         }
 
+        var fitted = PromptLimit.FitPrompt(loaded, formattedPrompt, contextIds, CanChangePrompt(root));
+        Report(fitted);
         var genReq = new GenerationRequest
         {
-            Prompt = formattedPrompt,
-            PreTokenizedContext = contextIds,
-            AddBos = addBos,
+            PreTokenizedContext = fitted.Tokens,
             ParseSpecial = true,
             BatchSize = numBatch ?? 512,
             Lookup = Lookup,
@@ -493,13 +497,14 @@ public sealed class ApiServer : IAsyncDisposable
             ? toolsEl.GetRawText()
             : null;
 
-        var formattedPrompt = ChatTemplateEngine.FormatChat(
+        var fitted = PromptLimit.FitChat(loaded, allMessages, m => ChatTemplateEngine.FormatChat(
             loaded.Weights,
-            allMessages,
+            m,
             systemPrompt: loaded.Entry.SystemPrompt,
             customTemplate: loaded.Entry.Template,
             think: think,
-            toolsPromptJson: toolsJson);
+            toolsPromptJson: toolsJson), effectiveSampling.MaxTokens, CanChangePrompt(root));
+        Report(fitted);
 
         var detected = ChatTemplateEngine.Detect(loaded.Weights);
         foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(detected))
@@ -507,7 +512,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var genReq = new GenerationRequest
         {
-            Prompt = formattedPrompt,
+            PreTokenizedContext = fitted.Tokens,
             ParseSpecial = true,
             BatchSize = numBatch ?? 512,
             Lookup = Lookup,
@@ -794,7 +799,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
+        var genReq = new GenerationRequest { PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt), ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
 
         if (stream)
         {
@@ -893,7 +898,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
+        var genReq = new GenerationRequest { PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt), ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
 
         if (stream)
         {
@@ -1015,7 +1020,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var genReq = new GenerationRequest
         {
-            Prompt = prompt,
+            PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt),
             ParseSpecial = true,
             CachePrompt = cachePrompt,
             Lookup = Lookup,
@@ -1084,8 +1089,8 @@ public sealed class ApiServer : IAsyncDisposable
         var (loaded, freshlyLoaded) = use;
         var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
-        var prompt = $"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>";
-        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling }, null, freshlyLoaded, ct);
+        var tokens = PromptLimit.FitInfill(loaded, prefix, suffix);
+        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { PreTokenizedContext = tokens, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling }, null, freshlyLoaded, ct);
         await resp.SendJsonAsync(200, new
         {
             content = result.FullText,
@@ -1177,6 +1182,15 @@ public sealed class ApiServer : IAsyncDisposable
 
     /// <summary>Sampling values of a request that contains none.</summary>
     private SamplingParams CreateDefaultSampling(LoadedModel loaded) => SamplingPreset.CreateFor(loaded);
+
+    /// <summary>The fields truncate and shift of Ollama: with the value false, a prompt that is too long is an error.</summary>
+    private static bool CanChangePrompt(JsonElement root) => GetBool(root, "truncate", true) && GetBool(root, "shift", true);
+
+    private void Report(FittedPrompt prompt)
+    {
+        if (prompt.CutTokens > 0) Console.Error.WriteLine(prompt.CutWarning);
+        else if (prompt.RemovedMessages > 0 && _verbose) Console.Error.WriteLine(prompt.RemovalNote);
+    }
 
     /// <summary>
     /// The token limit for a request with this <paramref name="limit"/>. A negative number asks for no limit. It replaces the limit of the Modelfile, as in Ollama, but not the option -n of the server,

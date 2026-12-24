@@ -238,10 +238,11 @@ public static class OllamaCommandHandler
         {
             var combined = string.IsNullOrEmpty(pipedStdin)
                 ? cliPrompt
-                : string.IsNullOrEmpty(cliPrompt) ? pipedStdin : $"{cliPrompt}\n{pipedStdin}";
+                : string.IsNullOrEmpty(cliPrompt) ? pipedStdin : $"{pipedStdin} {cliPrompt}"; // The order of Ollama. If the prompt is too long, its end stays.
 
-            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, sampling, raw, lookup, selectLogits, think, hideThinking, ct);
+            var (res, _) = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, sampling, raw, lookup, selectLogits, think, hideThinking, false, ct);
             Console.WriteLine();
+            ReportFullContext(res, sampling);
             if (verbose) PrintOllamaVerboseStats(res);
             return 0;
         }
@@ -254,9 +255,12 @@ public static class OllamaCommandHandler
         var activeSampling = sampling;
         var keepHistory = !string.Equals(Environment.GetEnvironmentVariable("OLLAMA_NOHISTORY"), "1", StringComparison.Ordinal);
 
+        var removalReported = false;
+
         // The messages of the model are a part of each chat.
         void ClearHistory()
         {
+            removalReported = false;
             history.Clear();
             history.AddRange(activeModel.Entry.Messages);
         }
@@ -383,9 +387,11 @@ public static class OllamaCommandHandler
                 }
 
                 history.Add(new ChatMessage("user", input));
-                var res = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, lookup, selectLogits, think, hideThinking, ct);
+                var (res, removed) = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, lookup, selectLogits, think, hideThinking, !removalReported, ct);
+                removalReported |= removed;
                 Console.WriteLine();
                 Console.WriteLine();
+                ReportFullContext(res, activeSampling);
                 if (verbose) PrintOllamaVerboseStats(res);
 
                 if (keepHistory)
@@ -402,7 +408,13 @@ public static class OllamaCommandHandler
         return 0;
     }
 
-    private static async Task<GenerationResult> RunSingleTurnAsync(
+    private static void ReportFullContext(GenerationResult result, SamplingParams sampling)
+    {
+        if (result.DoneReason == "length" && sampling.MaxTokens < 0) Console.Error.WriteLine("The context is full, thus the reply is not complete. Use a larger context (-c or /set parameter num_ctx).");
+    }
+
+    /// <summary>Generate the reply. The second value is true if the oldest messages are not in the prompt.</summary>
+    private static async Task<(GenerationResult Result, bool HasRemovedMessages)> RunSingleTurnAsync(
         LoadedModel loaded,
         IReadOnlyList<ChatMessage> messages,
         string systemPrompt,
@@ -413,27 +425,31 @@ public static class OllamaCommandHandler
         bool selectLogits,
         bool? think,
         bool hideThinking,
+        bool reportRemoval,
         CancellationToken ct)
     {
         var turnSampling = sampling.Clone();
-        string prompt;
+        FittedPrompt prompt;
         if (raw)
         {
-            prompt = messages.Count > 0 ? messages[^1].Content : string.Empty;
+            prompt = PromptLimit.FitPrompt(loaded, messages.Count > 0 ? messages[^1].Content : string.Empty, null, cut: true);
         }
         else
         {
-            prompt = ChatTemplateEngine.FormatChat(loaded.Weights, messages, systemPrompt, customTemplate, think: think);
+            prompt = PromptLimit.FitChat(loaded, messages, m => ChatTemplateEngine.FormatChat(loaded.Weights, m, systemPrompt, customTemplate, think: think), sampling.MaxTokens);
             var kind = ChatTemplateEngine.Detect(loaded.Weights);
             foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(kind))
                 turnSampling.StopSequences.Add(s);
         }
 
+        if (prompt.CutTokens > 0) Console.Error.WriteLine(prompt.CutWarning);
+        else if (prompt.RemovedMessages > 0 && reportRemoval) Console.Error.WriteLine($"{prompt.RemovalNote} A larger context (-c or /set parameter num_ctx) prevents this.");
+
         var inThink = false;
         var pending = string.Empty;
         var res = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest
         {
-            Prompt = prompt,
+            PreTokenizedContext = prompt.Tokens,
             ParseSpecial = true,
             Lookup = lookup,
             SelectLogits = selectLogits,
@@ -483,7 +499,7 @@ public static class OllamaCommandHandler
         if (hideThinking && !inThink && pending.Length > 0)
             Console.Write(pending);
 
-        return res;
+        return (res, prompt.RemovedMessages > 0);
     }
 
     private static async Task<int> RunPullAsync(string[] args, CancellationToken ct)

@@ -97,17 +97,17 @@ public static class LlamaCliHandler
         }
 
         // Single-shot completion or single-turn chat.
-        string formattedPrompt;
+        int[] promptTokens;
         if (useConversation)
         {
             var msgs = new List<ChatMessage> { new("user", opts.Prompt) };
-            formattedPrompt = ChatTemplateEngine.FormatChat(
+            promptTokens = PromptLimit.Tokenize(loaded, ChatTemplateEngine.FormatChat(
                 loaded.Weights,
                 msgs,
                 systemPrompt: opts.SystemPrompt ?? entry.SystemPrompt,
                 customTemplate: entry.Template,
                 templateOverride: opts.ChatTemplate,
-                think: opts.Think);
+                think: opts.Think), opts.AddBos);
 
             var detected = ChatTemplateEngine.Detect(loaded.Weights, opts.ChatTemplate);
             foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(detected))
@@ -115,15 +115,14 @@ public static class LlamaCliHandler
         }
         else
         {
-            formattedPrompt = opts.Prompt;
+            promptTokens = PromptLimit.Tokenize(loaded, opts.Prompt, opts.AddBos); // before the output, because the prompt can be too long
             if (!opts.NoDisplayPrompt)
                 Console.Write(opts.Prompt);
         }
 
         var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest
         {
-            Prompt = formattedPrompt,
-            AddBos = opts.AddBos,
+            PreTokenizedContext = promptTokens,
             ParseSpecial = true,
             IncludeSpecialInOutput = opts.PrintSpecial,
             BatchSize = opts.BatchSize,
@@ -153,9 +152,7 @@ public static class LlamaCliHandler
 
         if (!string.IsNullOrEmpty(opts.Prompt))
         {
-            history.Add(new ChatMessage("user", opts.Prompt));
-            var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, sampling, useConversation, ct);
-            history.Add(new ChatMessage("assistant", r.Content));
+            await TurnAsync(opts.Prompt);
         }
 
         while (!ct.IsCancellationRequested)
@@ -173,11 +170,24 @@ public static class LlamaCliHandler
                 continue;
             }
 
-            history.Add(new ChatMessage("user", line));
-            var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, sampling, useConversation, ct);
-            history.Add(new ChatMessage("assistant", r.Content));
+            await TurnAsync(line);
         }
         return 0;
+
+        async Task TurnAsync(string text)
+        {
+            history.Add(new ChatMessage("user", text));
+            try
+            {
+                var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, sampling, useConversation, ct);
+                history.Add(new ChatMessage("assistant", r.Content));
+            }
+            catch (PromptTooLongException ex)
+            {
+                history.RemoveAt(history.Count - 1);
+                Console.Error.WriteLine($"Error: {ex.Message}. Type /clear to reset the context, or use a larger one (-c).");
+            }
+        }
     }
 
     private static async Task<GenerationResult> RunReplTurnAsync(

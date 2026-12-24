@@ -167,7 +167,7 @@ public sealed class ChatCommandTests
     {
         var store = new ModelStore();
         store.CreateFromModelfile("taught", ModelfileParser.Parse($"FROM {path}\nMESSAGE user one\nMESSAGE assistant two"));
-        string[] common = ["-s", "14", "-n", "20", .. Engine];
+        string[] common = ["-s", "14", "-n", "20", .. Engine, "-c", "512"]; // With 128 tokens, the chat would lose these messages.
         var expected = (await ChatAsync([Prompt], ["taught", .. common])).Text;
         Assert.NotEqual(expected, (await ChatAsync([Prompt], [path, .. common])).Text);
         Assert.Equal(expected, (await ChatAsync(["/clear", Prompt], ["taught", .. common])).Text.Replace(">>> >>> ", ">>> "));

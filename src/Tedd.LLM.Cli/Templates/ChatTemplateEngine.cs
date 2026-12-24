@@ -194,7 +194,7 @@ public static class ChatTemplateEngine
                     var role = NormalizeRole(m.Role);
                     if (role == "system")
                     {
-                        pendingSys = m.Content;
+                        pendingSys = JoinSystem(pendingSys, m.Content);
                         continue;
                     }
                     var gemmaRole = role == "assistant" ? "model" : "user";
@@ -217,7 +217,7 @@ public static class ChatTemplateEngine
                 foreach (var m in effectiveMessages)
                 {
                     var role = NormalizeRole(m.Role);
-                    if (role == "system") { pendingSys = m.Content; continue; }
+                    if (role == "system") { pendingSys = JoinSystem(pendingSys, m.Content); continue; }
                     if (role == "user")
                     {
                         var content = string.IsNullOrEmpty(pendingSys) ? m.Content : pendingSys + "\n\n" + m.Content;
@@ -314,6 +314,9 @@ public static class ChatTemplateEngine
         var toks = tokenizer.Tokenize(literal, addBos: false, parseSpecial: true);
         return toks.Length == 1 && string.Equals(tokenizer.GetTokenText(toks[0]), literal, StringComparison.Ordinal);
     }
+
+    // Two system messages can follow each other, also because the messages between them were removed from a long chat.
+    private static string JoinSystem(string first, string second) => string.IsNullOrEmpty(first) ? second : string.IsNullOrEmpty(second) ? first : first + "\n\n" + second;
 
     private static string NormalizeRole(string role) => (role ?? "user").Trim().ToLowerInvariant() switch
     {
