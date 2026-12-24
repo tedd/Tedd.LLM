@@ -625,9 +625,9 @@ public sealed class ApiServer : IAsyncDisposable
                 foreach (var p in paramsEl.EnumerateObject())
                 {
                     if (p.Value.ValueKind == JsonValueKind.Array)
-                        foreach (var v in p.Value.EnumerateArray()) mf.AddParameter(p.Name, v.ToString());
+                        foreach (var v in p.Value.EnumerateArray()) mf.AddParameter(p.Name, ToParameter(v));
                     else
-                        mf.AddParameter(p.Name, p.Value.ToString());
+                        mf.AddParameter(p.Name, ToParameter(p.Value));
                 }
             }
 
@@ -775,7 +775,7 @@ public sealed class ApiServer : IAsyncDisposable
         var (loaded, freshlyLoaded) = use;
         var sampling = CreateDefaultSampling(loaded);
         ApplyOpenAiResponseFormat(root, sampling); // before the grammar of the request, which has priority
-        ParseOpenAiSampling(root, sampling);
+        ParseLlamaServerSampling(root, sampling);
 
         string toolsJson = root.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array
             ? toolsEl.GetRawText()
@@ -889,7 +889,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
         var (loaded, freshlyLoaded) = use;
-        var sampling = ParseOpenAiSampling(root, CreateDefaultSampling(loaded));
+        var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1145,7 +1145,7 @@ public sealed class ApiServer : IAsyncDisposable
         return ids;
     }
 
-    private static (SamplingParams Sampling, int? NumCtx, int? NumGpu, int? NumThread, int? NumBatch) ParseOllamaOptions(JsonElement root, SamplingParams baseParams)
+    private (SamplingParams Sampling, int? NumCtx, int? NumGpu, int? NumThread, int? NumBatch) ParseOllamaOptions(JsonElement root, SamplingParams baseParams)
     {
         var s = baseParams?.Clone() ?? new SamplingParams();
         int? numCtx = null, numGpu = null, numThread = null, numBatch = null;
@@ -1166,7 +1166,7 @@ public sealed class ApiServer : IAsyncDisposable
         if (TryGetFloat(opts, "mirostat_tau", out var tau)) s.MirostatTau = tau;
         if (TryGetFloat(opts, "mirostat_eta", out var eta)) s.MirostatEta = eta;
         if (TryGetLong(opts, "seed", out var seed)) s.Seed = seed;
-        if (TryGetInt(opts, "num_predict", out var np)) s.MaxTokens = np;
+        if (TryGetInt(opts, "num_predict", out var np)) s.MaxTokens = GetLimit(np);
         if (TryGetInt(opts, "num_ctx", out var nc)) numCtx = nc;
         if (TryGetInt(opts, "num_gpu", out var ng)) numGpu = ng;
         if (TryGetInt(opts, "num_thread", out var nt)) numThread = nt;
@@ -1177,6 +1177,12 @@ public sealed class ApiServer : IAsyncDisposable
 
     /// <summary>Sampling values of a request that contains none.</summary>
     private SamplingParams CreateDefaultSampling(LoadedModel loaded) => SamplingPreset.CreateFor(loaded);
+
+    /// <summary>
+    /// The token limit for a request with this <paramref name="limit"/>. A negative number asks for no limit. It replaces the limit of the Modelfile, as in Ollama, but not the option -n of the server,
+    /// as in llama-server.
+    /// </summary>
+    private int GetLimit(int limit) => limit >= 0 ? limit : SamplingPreset.OptionLimit;
 
     /// <summary>Set the output format of a request: a JSON schema, or any JSON. It replaces the grammar and the format of the server options. A grammar in the same request has priority, so read it after this.</summary>
     private static void SetOutputFormat(SamplingParams s, string schema, bool anyJson = false) =>
@@ -1189,14 +1195,6 @@ public sealed class ApiServer : IAsyncDisposable
             SetOutputFormat(s, null, anyJson: true);
         else if (fmt.ValueKind == JsonValueKind.Object)
             SetOutputFormat(s, fmt.GetRawText());
-    }
-
-    // The options and the Modelfile can set each value, so a request must be able to replace each value, also those that the OpenAI API does not have. llama-server does the same.
-    private static SamplingParams ParseOpenAiSampling(JsonElement root, SamplingParams s)
-    {
-        ParseLlamaServerSampling(root, s);
-        if (TryGetInt(root, "max_completion_tokens", out var limit)) s.MaxTokens = limit;
-        return s;
     }
 
     private static void ApplyOpenAiResponseFormat(JsonElement root, SamplingParams s)
@@ -1223,7 +1221,8 @@ public sealed class ApiServer : IAsyncDisposable
         }
     }
 
-    private static SamplingParams ParseLlamaServerSampling(JsonElement root, SamplingParams s)
+    // The options and the Modelfile can set each value, so a request must be able to replace each value, also those that the OpenAI API does not have. llama-server does the same.
+    private SamplingParams ParseLlamaServerSampling(JsonElement root, SamplingParams s)
     {
         if (TryGetFloat(root, "temperature", out var temp)) s.Temperature = temp;
         if (TryGetInt(root, "top_k", out var topK)) s.TopK = topK;
@@ -1238,8 +1237,8 @@ public sealed class ApiServer : IAsyncDisposable
         if (TryGetFloat(root, "mirostat_tau", out var tau)) s.MirostatTau = tau;
         if (TryGetFloat(root, "mirostat_eta", out var eta)) s.MirostatEta = eta;
         if (TryGetLong(root, "seed", out var seed)) s.Seed = seed;
-        if (TryGetInt(root, "n_predict", out var np)) s.MaxTokens = np;
-        else if (TryGetInt(root, "max_tokens", out var mt)) s.MaxTokens = mt;
+        // The first of these names that is in the request, as in llama-server.
+        if (TryGetInt(root, "n_predict", out var limit) || TryGetInt(root, "max_completion_tokens", out limit) || TryGetInt(root, "max_tokens", out limit)) s.MaxTokens = GetLimit(limit);
 
         if (root.TryGetProperty("json_schema", out var jsEl))
         {
@@ -1308,7 +1307,7 @@ public sealed class ApiServer : IAsyncDisposable
         if (el.ValueKind == JsonValueKind.String)
             return LoadedModel.ParseKeepAlive(el.GetString(), LoadedModel.GetDefaultKeepAlive());
         if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var secs))
-            return secs < 0 ? TimeSpan.FromMilliseconds(-1) : TimeSpan.FromSeconds(secs);
+            return LoadedModel.ToKeepAlive(secs);
         return null;
     }
 
@@ -1341,20 +1340,28 @@ public sealed class ApiServer : IAsyncDisposable
             ? el.GetBoolean()
             : fallback;
 
+    /// <summary>The text of a value in a Modelfile: 8192 also for 8192.0, because an integer parameter has no other form.</summary>
+    private static string ToParameter(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Number && !value.TryGetInt64(out _) && value.GetDouble() is var number && Math.Abs(number) < 1e15 && number == Math.Truncate(number)
+            ? ((long)number).ToString(CultureInfo.InvariantCulture)
+            : value.ToString();
+
     private static bool TryGetInt(JsonElement obj, string prop, out int value)
     {
-        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out value))
-            return true;
-        value = 0;
-        return false;
+        var isNumber = TryGetLong(obj, prop, out var number);
+        value = int.CreateSaturating(number);
+        return isNumber;
     }
 
+    /// <summary>
+    /// Read an integer field. As in Ollama and llama-server, 5.0 and 1e1 are integers and 5.7 loses its fraction. A number outside the range gives the nearest limit.
+    /// </summary>
     private static bool TryGetLong(JsonElement obj, string prop, out long value)
     {
-        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out value))
-            return true;
         value = 0;
-        return false;
+        if (!obj.TryGetProperty(prop, out var el) || el.ValueKind != JsonValueKind.Number) return false;
+        if (!el.TryGetInt64(out value)) value = long.CreateSaturating(el.GetDouble()); // Only here, because a double does not contain each integer above 2^53.
+        return true;
     }
 
     private static bool TryGetFloat(JsonElement obj, string prop, out float value)

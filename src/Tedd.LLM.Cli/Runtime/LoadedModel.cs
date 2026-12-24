@@ -325,7 +325,7 @@ public sealed class LoadedModel : IDisposable
         if (s is "0" or "0s" or "0m") return TimeSpan.Zero;
 
         if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var secs))
-            return secs < 0 ? TimeSpan.FromMilliseconds(-1) : TimeSpan.FromSeconds(secs);
+            return ToKeepAlive(secs);
 
         // Parse Go-style duration like "5m", "30s", "2h", "1h30m", "500ms".
         double totalSec = 0;
@@ -352,8 +352,11 @@ public sealed class LoadedModel : IDisposable
             parsedAny = true;
         }
         if (!parsedAny) return fallback;
-        return totalSec < 0 ? TimeSpan.FromMilliseconds(-1) : TimeSpan.FromSeconds(totalSec);
+        return ToKeepAlive(totalSec);
     }
+
+    /// <summary>A negative number of seconds, or one that is too large for a timer, is forever.</summary>
+    internal static TimeSpan ToKeepAlive(double seconds) => seconds is >= 0 and <= int.MaxValue ? TimeSpan.FromSeconds(seconds) : Timeout.InfiniteTimeSpan;
 
     public static TimeSpan GetDefaultKeepAlive()
     {

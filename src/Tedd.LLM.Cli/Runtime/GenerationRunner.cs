@@ -206,7 +206,7 @@ public static class GenerationRunner
         var charBuf = new char[512];
         var generatedTokens = new List<int>(Math.Min(maxGen, 256));
         var fullOutput = new StringBuilder(256);
-        var doneReason = "stop";
+        var doneReason = maxGen == 0 ? "length" : "stop";
         var decoder = (request.Lookup || engine.DraftModel != null) && maxGen > 1 && SpeculativeDecoder.IsSupported(engine)
             ? new SpeculativeDecoder(engine, seq, promptTokens, logits)
             : null;

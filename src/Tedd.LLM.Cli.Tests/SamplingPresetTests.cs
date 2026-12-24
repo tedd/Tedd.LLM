@@ -64,6 +64,21 @@ public sealed class SamplingPresetTests
         Assert.Equal(0.8f, Create(["--compat", "ollama"], new() { ["general.sampling.temp"] = value }).Temperature);
     }
 
+    [Fact]
+    public void InvalidGgufValuesAreIgnored()
+    {
+        Assert.Equal(0.8f, Create([], new() { ["general.sampling.temp"] = 1e39 }).Temperature); // too large for a float
+        Assert.Equal(1.1f, Create([], new() { ["general.sampling.penalty_repeat"] = 0f }).RepeatPenalty);
+    }
+
+    // In llama.cpp, a negative window in the file is no window. In Ollama, it is the complete context.
+    [Theory]
+    [InlineData("none", -1)]
+    [InlineData("ollama", -1)]
+    [InlineData("llama.cpp", 0)]
+    public void ANegativeWindowInTheGgufFileDependsOnTheTool(string compat, int expected) =>
+        Assert.Equal(expected, Create(["--compat", compat], new() { ["general.sampling.penalty_last_n"] = -1 }).RepeatLastN);
+
     [Theory]
     [InlineData("none")]
     [InlineData("ollama")]
@@ -235,6 +250,14 @@ public sealed class SamplingPresetTests
             Assert.Equal("ab", await PostAsync(servers[0], endpoint, "limited", null));
             Assert.Equal("abc", await PostAsync(servers[1], endpoint, "limited", null));
             Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", [("limit", "", 4)]));
+
+            // A negative limit replaces the limit of the Modelfile, but not that of the option.
+            foreach (var none in new[] { -1, -2 })
+            {
+                Assert.Equal("abcde", await PostAsync(servers[0], endpoint, "limited", [("limit", "", none)]));
+                Assert.Equal("abc", await PostAsync(servers[1], endpoint, "limited", [("limit", "", none)]));
+            }
+            Assert.Equal("", await PostAsync(servers[1], endpoint, "limited", [("limit", "", 0)]));
             if (endpoint.StartsWith("/v1/", StringComparison.Ordinal))
             {
                 // As in llama-server, these two fields have priority over max_tokens, and null is the same as no field.
@@ -244,6 +267,7 @@ public sealed class SamplingPresetTests
                     Assert.Equal("abcde", await PostAsync(servers[1], endpoint, "limited", null, (field, null), ("max_tokens", 5)));
                 }
                 Assert.Equal("abc", await PostAsync(servers[1], endpoint, "limited", null, ("max_tokens", null)));
+                Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", null, ("n_predict", 4), ("max_completion_tokens", 5)));
             }
 
             // A stop sequence in the request does not replace those of the other sources.
@@ -261,6 +285,37 @@ public sealed class SamplingPresetTests
     });
 
     private const string Letters = "root ::= \"abcdefgh\"";
+
+    // Clients in languages without integers write 5 as 5.0 or 5e0.
+    [Fact]
+    public Task AnIntegerFieldCanHaveAnyFormOfANumber() => WithServersAsync([["--grammar", Letters], []], async (path, servers) =>
+    {
+        static JsonElement Number(string text) => JsonDocument.Parse(text).RootElement;
+        new ModelStore().CreateFromModelfile("limited", ModelfileParser.Parse($"FROM {path}\nPARAMETER num_predict 2"));
+        foreach (var endpoint in Endpoints)
+        {
+            var field = endpoint.StartsWith("/api/", StringComparison.Ordinal) ? "options" : endpoint.StartsWith("/v1/", StringComparison.Ordinal) ? "max_tokens" : "n_predict";
+            object Limit(string text) => field == "options" ? new { num_predict = Number(text) } : Number(text);
+            foreach (var (text, expected) in new[] { ("5", "abcde"), ("5.0", "abcde"), ("5.7", "abcde"), ("0.5e1", "abcde"), ("1e300", "abcdefgh"), ("-1.0", "abcdefgh"), ("99999999999", "abcdefgh") })
+                Assert.True(expected == await PostAsync(servers[0], endpoint, "limited", null, (field, Limit(text))), $"{endpoint}: {text}");
+
+            // The window of the penalty: the complete context for a negative number.
+            Task<string> WindowAsync(double window) => PostAsync(servers[1], endpoint, path, [("repeat_penalty", "", 1.5), ("repeat_last_n", "", window)]);
+            var complete = await WindowAsync(128); // the context of the server
+            Assert.Equal(complete, await WindowAsync(-1));
+            Assert.Equal(complete, await WindowAsync(1e300));
+            Assert.NotEqual(complete, await WindowAsync(0));
+        }
+
+        // /api/create stores the text of a Modelfile.
+        using var created = await servers[0].PostAsJsonAsync("/api/create", new { model = "made", from = "limited", parameters = new { num_predict = Number("3.0"), temperature = Number("0.5") }, stream = false });
+        created.EnsureSuccessStatusCode();
+        var parameters = new ModelStore().Resolve("made").Parameters;
+        Assert.Equal(("3", "0.5"), (parameters["num_predict"].Single(), parameters["temperature"].Single()));
+
+        // A timer cannot have this length.
+        foreach (var keepAlive in new object[] { Number("1e300"), "1e300", "99999999999h", -1 }) await PostAsync(servers[0], "/api/generate", path, null, ("keep_alive", keepAlive));
+    });
 
     // The tiny model has only letters and a space, thus the text shows which grammar is active. For any JSON it has no valid token, and the sampler then takes the most probable one.
     [Theory]
