@@ -198,6 +198,33 @@ public sealed class ModelStoreTests
     });
 
     [Fact]
+    public void AModelWhoseDeletionIsNotCompleteIsNotFound() => WithStore((store, dir) =>
+    {
+        if (!OperatingSystem.IsWindows()) return; // Other systems remove the name at once.
+        Pull(store, dir, "a");
+        var manifest = ManifestOf(store, "a");
+        using var reader = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose).Dispose();
+        Assert.Throws<UnauthorizedAccessException>(() => File.OpenRead(manifest));
+        Assert.True(File.Exists(manifest));
+        var end = new Thread(() => { Thread.Sleep(30); reader.Dispose(); });
+        end.Start();
+        Assert.Null(store.Resolve("a"));
+        end.Join();
+    });
+
+    [Fact]
+    public void AManifestWithoutReadPermissionIsAnErrorAfterTheTimeLimit() => WithStore((store, dir) =>
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Pull(store, dir, "a");
+        var manifest = ManifestOf(store, "a");
+        using var reader = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose).Dispose();
+        Assert.Throws<UnauthorizedAccessException>(() => store.Resolve("a")); // Windows gives the same answer as for a file that this user must not read.
+    }, inUseTimeoutMs: 100);
+
+    [Fact]
     public void ACopyHasTheBytesOfItsSource() => WithStore((store, dir) =>
     {
         Pull(store, dir, "a");

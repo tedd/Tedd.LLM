@@ -237,15 +237,19 @@ public sealed class ModelStore
     /// Read a small file of the store. The result is null if the file is not there, for example because another request has deleted it. Windows needs the sharing mode: without it, the read fails
     /// while another request replaces the file, and a deletion fails during the read.
     /// </summary>
-    private static string ReadText(string path)
+    private string ReadText(string path)
     {
-        try
+        for (var time = Stopwatch.StartNew(); ;)
         {
-            using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8);
-            return reader.ReadToEnd();
+            try
+            {
+                using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8);
+                return reader.ReadToEnd();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
+            // The answer of Windows while the deletion runs. After it, the file is not there, or it is a new one. File.Exists would still find the old one.
+            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows() && time.Elapsed < InUseTimeout) { Thread.Sleep(1); }
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
-        catch (UnauthorizedAccessException) when (!File.Exists(path)) { return null; } // The answer of Windows while the deletion runs.
     }
 
     /// <summary>
