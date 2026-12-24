@@ -344,11 +344,10 @@ public sealed class MiniHttpServer : IAsyncDisposable
                 else
                     await resp.EndStreamAsync(ct);
             }
-            catch (OperationCanceledException) { }
-            catch (IOException) { }
-            catch (SocketException) { }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { } // The client is gone, or the server stops.
             catch (Exception ex)
             {
+                // Also an IOException, because it can come from a file or from the source of a pull. If this connection is broken, the write fails too, or has no effect.
                 try
                 {
                     await resp.SendErrorAsync(500, ex.Message, ct);

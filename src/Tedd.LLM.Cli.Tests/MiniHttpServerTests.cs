@@ -1,5 +1,6 @@
 // Purpose: prove that a client gets its response in all cases in which it can still read it, and that the server notices the clients that are gone.
-// Responsibilities: clients that close only their send direction, clients that disappear without a packet, and errors after the start of a stream.
+// Responsibilities: clients that close only their send direction, clients that disappear without a packet, errors after the start of a stream, and errors of files and
+// other connections, which are not errors of the connection to the client.
 // Design intent: raw sockets, because HttpClient hides how a connection ends and sends a request again when it gets no response.
 using System.Net;
 using System.Net.Sockets;
@@ -195,4 +196,49 @@ public sealed class MiniHttpServerTests
         await response.EndStreamAsync(CancellationToken.None);
         Assert.EndsWith("\r\n\r\n5\r\n", connection.Text);
     }
+
+    // ---- Errors of files and other connections ----
+
+    [Theory]
+    [InlineData(typeof(IOException))]
+    [InlineData(typeof(SocketException))]
+    [InlineData(typeof(TaskCanceledException))] // The type for the time limit of an HTTP request, for example of a pull.
+    public async Task AnErrorOfTheHandlerGetsAResponse(Type type)
+    {
+        await using var server = new MiniHttpServer("127.0.0.1", 0, (_, _, _) => throw (Exception)Activator.CreateInstance(type));
+        server.Start();
+        var response = await SendAsync(server.BoundEndPoint, "GET / HTTP/1.1\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 500 Internal Server Error\r\n", response);
+        Assert.Contains("\r\n\r\n{\"error\":\"", response);
+    }
+
+    [Fact]
+    public Task AModelFileThatAnotherProgramWritesGivesAnError() => WithServerAsync(async (server, _, dir) =>
+    {
+        var path = Path.Combine(dir, "a.gguf");
+        TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path);
+        using var writer = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var body = JsonSerializer.Serialize(new { model = path, prompt = "a" });
+        var response = await SendAsync(server, $"POST /api/generate HTTP/1.1\r\nContent-Length: {body.Length}\r\n\r\n{body}");
+        Assert.StartsWith("HTTP/1.1 500 Internal Server Error\r\n", response);
+        Assert.Contains("a.gguf", response);
+    });
+
+    [Fact]
+    public Task APullWhoseSourceIsLostTellsTheReason() => WithServerAsync(async (server, _, _) =>
+    {
+        using var source = new TcpListener(IPAddress.Loopback, 0);
+        source.Start();
+        var download = Task.Run(async () =>
+        {
+            using var client = await source.AcceptTcpClientAsync();
+            await client.GetStream().ReadAsync(new byte[1000]);
+            await client.GetStream().WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nonly a part"u8.ToArray());
+        });
+        var body = $"{{\"model\":\"http://{source.LocalEndpoint}/test.gguf\"}}";
+        var response = await SendAsync(server, $"POST /api/pull HTTP/1.1\r\nContent-Length: {body.Length}\r\n\r\n{body}");
+        await download.WaitAsync(Limit);
+        Assert.Contains("{\"error\":\"The response ended prematurely", response);
+        Assert.EndsWith("\"}\n\r\n0\r\n\r\n", response);
+    });
 }
