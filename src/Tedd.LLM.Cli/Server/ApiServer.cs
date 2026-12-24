@@ -2,6 +2,7 @@
 // Responsibilities: act as a drop-in replacement backend for OllamaSharp, Ollama CLI, OpenAI SDKs, and llama.cpp server clients on one port.
 using System.Globalization;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Tedd.LLM.Cli.Models;
@@ -19,7 +20,8 @@ public sealed class ApiServer : IAsyncDisposable
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping // The Ollama program cannot read a time whose "+" is an escape sequence. The only unsafe use is in HTML.
     };
 
     private static readonly JsonSerializerOptions CamelJsonOpts = new()
@@ -260,7 +262,7 @@ public sealed class ApiServer : IAsyncDisposable
     {
         using var doc = JsonDocument.Parse(req.Body);
         var root = doc.RootElement;
-        var name = GetString(root, "model") ?? GetString(root, "name");
+        var name = GetModelName(root);
         var entry = _manager.Store.Resolve(name)
             ?? throw new FileNotFoundException($"model '{name}' not found");
 
@@ -581,7 +583,7 @@ public sealed class ApiServer : IAsyncDisposable
         using var doc = JsonDocument.Parse(req.Body);
         var root = doc.RootElement;
 
-        var name = GetString(root, "model") ?? GetString(root, "name")
+        var name = GetModelName(root)
             ?? throw new ArgumentException("Missing 'model' or 'name' field.");
         var stream = GetBool(root, "stream", true);
 
@@ -668,7 +670,7 @@ public sealed class ApiServer : IAsyncDisposable
     private async Task HandleOllamaDeleteAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
     {
         using var doc = JsonDocument.Parse(req.Body);
-        var name = GetString(doc.RootElement, "model") ?? GetString(doc.RootElement, "name");
+        var name = GetModelName(doc.RootElement);
         if (!await _manager.DeleteAsync(name, ct))
             throw new FileNotFoundException($"model '{name}' not found");
         await resp.SendStatusAsync(200, ct);
@@ -677,7 +679,7 @@ public sealed class ApiServer : IAsyncDisposable
     private async Task HandleOllamaPullAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
     {
         using var doc = JsonDocument.Parse(req.Body);
-        var name = GetString(doc.RootElement, "model") ?? GetString(doc.RootElement, "name")
+        var name = GetModelName(doc.RootElement)
             ?? throw new ArgumentException("Missing 'model' field.");
         var insecure = GetBool(doc.RootElement, "insecure", false);
         var stream = GetBool(doc.RootElement, "stream", true);
@@ -1329,6 +1331,9 @@ public sealed class ApiServer : IAsyncDisposable
                     target.Add(item.GetString());
         }
     }
+
+    /// <summary>The model of a request. The Ollama program sends the name of a model to delete, to pull or to show in "name", together with an empty "model".</summary>
+    private static string GetModelName(JsonElement request) => GetString(request, "model") is { Length: > 0 } model ? model : GetString(request, "name");
 
     private static string GetString(JsonElement obj, string prop)
         => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String
