@@ -91,7 +91,7 @@ The server runs up to 4 generations of one model at the same time on the CPU (1 
 
 You can also rename or symlink `tedd-llm` to `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to match their default entry points directly.
 
-For CPU inference, the engine copies the projection weights into a layout that decodes faster. The copy needs private memory of about the size of the model file, or up to twice that size for the 2-bit `IQ` types. `--no-repack` (or `LLAMA_ARG_REPACK=0`) turns it off, as in llama.cpp.
+For CPU inference, the engine copies the projection weights into a layout that decodes faster. The copy needs private memory of about the size of the model file, or up to twice that size for the 2-bit `IQ` types. The engine makes no copy that is larger than three quarters of the physical memory. `--no-repack` (or `LLAMA_ARG_REPACK=0`) turns it off, as in llama.cpp.
 
 ## Library Quick Start
 

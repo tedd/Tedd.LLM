@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Kernels;
+using Tedd.LLM.Model;
 using Xunit;
 
 namespace Tedd.LLM.Tests;
@@ -125,6 +126,61 @@ public sealed unsafe class InterleavedMatVecTests
                 Assert.All(Run(type, raw, 24, new float[k], k), v => Assert.Equal(0f, v));
             }
         }
+    }
+
+    /// <summary>A matrix without a copy: the bits of a row do not depend on the range, and the kernel writes only the rows of the range.</summary>
+    [Fact]
+    public void RowsWithoutACopyDoNotDependOnTheRange()
+    {
+        const int rows = 21;
+        foreach (var type in Types)
+        {
+            foreach (var k in Widths(type))
+            {
+                if (!InterleavedMatVec.Supports(type, k, 8)) return;
+                var raw = PackedGemmTests.RandomRows(type, rows, k, 31 + k);
+                var x = PackedGemmTests.RandomActivations(2, k, 6).AsSpan(0, k).ToArray();
+                var whole = RunGgufRows(type, raw, rows, x, k, 0, rows);
+                PackedGemmTests.AssertClose(Expected(type, raw, rows, x, k), whole, $"{type} k={k}");
+                foreach (var (r0, r1) in new[] { (0, 1), (3, 12), (8, 16), (13, 21), (20, 21) })
+                {
+                    var part = RunGgufRows(type, raw, rows, x, k, r0, r1);
+                    for (var r = 0; r < rows; r++)
+                        Assert.Equal(r >= r0 && r < r1 ? whole[r] : float.NaN, part[r]);
+                }
+            }
+        }
+    }
+
+    private static float[] RunGgufRows(GgmlType type, byte[] raw, int rows, float[] x, int k, int r0, int r1)
+    {
+        var output = new float[rows];
+        Array.Fill(output, float.NaN);
+        var q8k = new BlockQ8_K[Math.Max(1, k / 256)];
+        var q81 = new BlockQ8_1[k / 32];
+        fixed (byte* w = raw)
+        fixed (float* px = x, po = output)
+        fixed (BlockQ8_K* pk = q8k)
+        fixed (BlockQ8_1* p1 = q81)
+        {
+            if (IsK(type)) GgmlQuant.QuantizeRowQ8_K(px, pk, k);
+            else GgmlQuant.QuantizeRowQ8_1(px, p1, k);
+            InterleavedMatVec.GgufRows(type, w, GgmlTypeInfo.RowBytes(type, k), p1, pk, k, po, r0, r1);
+        }
+        return output;
+    }
+
+    [Fact]
+    public void CopiesMustFitInThePhysicalMemory()
+    {
+        using var w = new SmallBatchDecodeTests.Matrix(GgmlType.Q4_K, 64, 512, 1);
+        if (!InterleavedMatVec.Supports(GgmlType.Q4_K, 512, 64)) return;
+        var bytes = 8 * InterleavedMatVec.PanelBytes(GgmlType.Q4_K, 512);
+        Assert.Null(InterleavedWeights.TryCreate([w.Info], 2, physicalMemory: bytes));
+        Assert.True(w.Info.Interleaved == null);
+        using var copies = InterleavedWeights.TryCreate([w.Info], 2, physicalMemory: 2 * bytes);
+        Assert.NotNull(copies);
+        Assert.True(w.Info.Interleaved != null);
     }
 
     [Fact]

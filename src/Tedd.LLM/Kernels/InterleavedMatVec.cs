@@ -239,6 +239,46 @@ internal static unsafe class InterleavedMatVec
                 output[r] += bias[r];
     }
 
+    /// <summary>
+    /// Rows [r0, r1) of a matrix that has no copy. Groups of 8 GGUF rows go through a temporary panel, 1024 columns at a time, so that it stays in L1.
+    /// A row gets the same bits in each group of rows.
+    /// </summary>
+    [SkipLocalsInit]
+    internal static void GgufRows(GgmlType type, byte* w, long rowBytes, BlockQ8_1* q81, BlockQ8_K* q8k, int k, float* output, int r0, int r1)
+    {
+        const int Columns = 1024;
+        var panelBytes = (int)PanelBytes(type, Columns);
+        var partBytes = GgmlTypeInfo.RowBytes(type, Columns);
+        byte* memory = stackalloc byte[panelBytes + 63 + Rows * (int)partBytes];
+        var panel = (byte*)(((nint)memory + 63) & ~63);
+        var copy = panel + panelBytes;
+        float* part = stackalloc float[Rows];
+        for (var r = r0; r < r1; r += Rows)
+        {
+            var rows = Math.Min(Rows, r1 - r);
+            var sums = Vector256<float>.Zero;
+            for (var c = 0; c < k; c += Columns)
+            {
+                var columns = Math.Min(Columns, k - c);
+                var source = w + r * rowBytes + GgmlTypeInfo.RowBytes(type, c);
+                var stride = rowBytes;
+                if (rows < Rows)
+                {
+                    // Repeat the last row, because a panel always has 8.
+                    stride = GgmlTypeInfo.RowBytes(type, columns);
+                    for (var i = 0; i < Rows; i++)
+                        Unsafe.CopyBlockUnaligned(copy + i * stride, source + Math.Min(i, rows - 1) * rowBytes, (uint)stride);
+                    source = copy;
+                }
+                Interleave(type, source, stride, columns, panel);
+                Panel(type, panel, panel + panelBytes - 64, q81 + c / 32, q8k + c / 256, columns, part);
+                sums = Avx.Add(sums, Avx.LoadVector256(part));
+            }
+            Avx.Store(part, sums);
+            for (var i = 0; i < rows; i++) output[r + i] = part[i];
+        }
+    }
+
     /// <summary>The last cache line of the panels before row <paramref name="end"/>.</summary>
     internal static byte* LastLine(byte* w, long rowBytes, int end) => w + (end + Rows - 1) / Rows * (Rows * rowBytes) - 64;
 

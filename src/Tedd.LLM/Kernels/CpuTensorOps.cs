@@ -126,6 +126,9 @@ public static unsafe partial class CpuTensorOps
                     for (var r = r0; r < r1; r++)
                         output[r] = GgmlQuant.VecDotF16((ushort*)(wPtr + r * rowBytes), x, k);
                     return;
+                case var _ when (GgmlTypeInfo.IsKQuant(type) ? q8k != null : q81 != null) && InterleavedMatVec.Supports(type, k, InterleavedMatVec.Rows):
+                    InterleavedMatVec.GgufRows(type, wPtr, rowBytes, q81, q8k, k, output, r0, r1);
+                    return;
                 default:
                     for (var r = r0; r < r1; r++)
                         output[r] = GgmlQuant.VecDot(type, wPtr + r * rowBytes, x, null, q8k, k);
@@ -1363,11 +1366,12 @@ public static unsafe partial class CpuTensorOps
             }
         }
 
-        for (var r = r0; r < r1; r++)
+        for (var r = r0; r < r1; r += 8)
         {
-            var g = GgmlQuant.VecDot(s.TGate, wGate + r * rbGate, x, null, q8k, k);
-            var u = GgmlQuant.VecDot(s.TUp, wUp + r * rbUp, x, null, q8k, k);
-            outAct[r] = ApplyAct(g, u, isGelu);
+            var end = Math.Min(r1, r + 8);
+            ComputeMatVecRows(s.TGate, wGate, rbGate, x, q81, q8k, gBuf - r, null, k, r, end, prefetchEnd);
+            ComputeMatVecRows(s.TUp, wUp, rbUp, x, q81, q8k, uBuf - r, null, k, r, end, prefetchEnd);
+            for (var i = r; i < end; i++) outAct[i] = ApplyAct(gBuf[i - r], uBuf[i - r], isGelu);
         }
     }
 

@@ -25,8 +25,11 @@ internal sealed unsafe class InterleavedWeights : IDisposable
         Bytes = bytes;
     }
 
-    /// <summary>Copy the matrices of <paramref name="candidates"/> that the kernels support. Null entries are permitted. Returns null if there is no such matrix or not sufficient memory.</summary>
-    public static InterleavedWeights TryCreate(IEnumerable<GgufTensorInfo> candidates, int threads)
+    /// <summary>
+    /// Copy the matrices of <paramref name="candidates"/> that the kernels support. Null entries are permitted. Returns null if there is no such matrix or not sufficient memory.
+    /// <paramref name="physicalMemory"/> is the memory of the computer in bytes, or 0 to ask the runtime.
+    /// </summary>
+    public static InterleavedWeights TryCreate(IEnumerable<GgufTensorInfo> candidates, int threads, long physicalMemory = 0)
     {
         List<GgufTensorInfo> tensors = [];
         foreach (var t in candidates)
@@ -52,6 +55,10 @@ internal sealed unsafe class InterleavedWeights : IDisposable
             units += (panels + unitPanels - 1) / unitPanels;
             bytes += (panels * panelBytes + 4095) & ~4095L;
         }
+
+        // A decode step reads all copies. If they do not stay in physical memory, the page file limits the speed, and the rows of the mapped file are the better source.
+        if (physicalMemory <= 0) physicalMemory = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        if (bytes > physicalMemory / 4 * 3) return null;
 
         byte* memory;
         try { memory = (byte*)NativeMemory.AlignedAlloc(checked((nuint)bytes), 4096); }
