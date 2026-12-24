@@ -57,6 +57,7 @@ public sealed class ModelLifetimeTests
         public TimeSpan Step { get; init; }
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Interlocked.Add(ref _now, Step.Ticks);
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(Volatile.Read(ref _now));
         public void Advance(TimeSpan time) => Interlocked.Add(ref _now, time.Ticks);
     }
 
@@ -503,18 +504,20 @@ public sealed class ModelLifetimeTests
         await PostAsync("/api/generate", Normal);
         var model = Assert.Single(manager.GetRunningModels());
 
-        // The use is another client with a long reply. The normal request starts later than the unload request, thus its keep-alive time counts.
+        // The use is another client with a long reply. The second request starts later than the unload request, thus its keep-alive time counts.
         using (model.Use())
         {
             await PostAsync(url, body + ",\"keep_alive\":0");
-            await PostAsync("/api/generate", Normal);
+            await PostAsync("/api/generate", Normal + ",\"keep_alive\":\"5m\"");
         }
         await PostAsync("/api/generate", Normal);
         Assert.Same(model, Assert.Single(manager.GetRunningModels()));
 
+        // A request without a keep-alive time can use the model too, but does not keep it.
         using (model.Use())
         {
             await PostAsync(url, body + ",\"keep_alive\":0");
+            await PostAsync("/api/generate", Normal);
             Assert.Same(model, Assert.Single(manager.GetRunningModels()));
         }
         // The timer unloads the model after 15 s at the latest, thus the test must wait for less. It counts steps and not the time, because the computer can stall.
@@ -537,6 +540,50 @@ public sealed class ModelLifetimeTests
         Assert.Empty(manager.GetRunningModels());
         return Task.CompletedTask;
     });
+
+    [Fact]
+    public Task TheKeepAliveTimeStartsAtTheEndOfTheLastUse()
+    {
+        var clock = new TestClock();
+        return WithManagerAsync((manager, dir) =>
+        {
+            TimeSpan keepAlive = TimeSpan.FromMinutes(5), step = TimeSpan.FromTicks(1);
+            var path = Path.Combine(dir, "a.gguf");
+            Lease first = Get(manager, path, keepAlive: keepAlive), second = Get(manager, path);
+            foreach (var lease in new[] { first, second })
+            {
+                clock.Advance(2 * keepAlive); // A long reply.
+                Assert.Equal(clock.GetUtcNow() + keepAlive, first.Model.ExpiresAtUtc);
+                lease.Use.Dispose();
+            }
+
+            clock.Advance(keepAlive - step);
+            manager.EvictExpired();
+            Assert.Same(first.Model, Assert.Single(manager.GetRunningModels()));
+            clock.Advance(step);
+            manager.EvictExpired();
+            Assert.Empty(manager.GetRunningModels());
+            return Task.CompletedTask;
+        }, time: clock);
+    }
+
+    [Fact]
+    public Task ARequestWithoutAKeepAliveTimeDoesNotChangeIt()
+    {
+        var clock = new TestClock();
+        return WithManagerAsync((manager, dir) =>
+        {
+            var path = Path.Combine(dir, "a.gguf");
+            // The first value has no end, and the last one is too large for a date.
+            foreach (var keepAlive in new[] { TimeSpan.FromMilliseconds(-1), TimeSpan.FromHours(1), TimeSpan.MaxValue })
+            {
+                Get(manager, path, keepAlive: keepAlive).Use.Dispose();
+                Get(manager, path).Use.Dispose();
+                Assert.Equal(keepAlive == TimeSpan.FromHours(1) ? clock.GetUtcNow() + keepAlive : DateTimeOffset.MaxValue, Assert.Single(manager.GetRunningModels()).ExpiresAtUtc);
+            }
+            return Task.CompletedTask;
+        }, time: clock);
+    }
 
     [Fact]
     public Task AStoppedServerEndsTheRequestsThatWaitForAModel() => WithManagerAsync(async (manager, dir) =>

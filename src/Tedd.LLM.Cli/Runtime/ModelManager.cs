@@ -50,7 +50,7 @@ public sealed class ModelManager : IDisposable
     /// </summary>
     internal TimeSpan Patience { get; init; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>The clock of the queue, for tests.</summary>
+    /// <summary>The clock of the queue and of the keep-alive times, for tests.</summary>
     internal TimeProvider Time { get; init; } = TimeProvider.System;
 
     /// <summary>Called before each load, for tests.</summary>
@@ -175,7 +175,7 @@ public sealed class ModelManager : IDisposable
     {
         var demand = request.Demand;
         Loading?.Invoke(demand.Entry);
-        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, request.KeepAlive, _kvCache, _repackWeights, _parallel);
+        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, request.KeepAlive, _kvCache, _repackWeights, _parallel, Time);
         var use = model.Use(freshlyLoaded: true);
         lock (_gate)
         {
@@ -297,7 +297,7 @@ public sealed class ModelManager : IDisposable
                     if (request.Demand.IsMetBy(own.Model))
                     {
                         if (closed.Contains(own)) continue;
-                        own.Model.Touch(request.KeepAlive);
+                        own.Model.SetKeepAlive(request.KeepAlive);
                         GiveTurn(request, new(own.Model.Use(), null));
                         continue;
                     }
@@ -322,7 +322,7 @@ public sealed class ModelManager : IDisposable
                 else TryUnload(_places.Where(p => p.IsReady), request);
             }
             foreach (var place in _places)
-                if (place.IsReady && place.Model.ExpiresAtUtc <= DateTimeOffset.UtcNow) TryRelease(place);
+                if (place.IsReady && place.Model.ExpiresAtUtc <= Time.GetUtcNow()) TryRelease(place);
 
             // Unload the first of these models that nothing uses. If all are in use, the request waits for the first one that becomes unused, and after its patience, new uses must not delay this.
             bool TryUnload(IEnumerable<Place> places, Request request)
@@ -374,14 +374,13 @@ public sealed class ModelManager : IDisposable
         lock (_gate)
         {
             var file = _places.Find(p => p.IsReady && IsSameKey(p.Key, path));
-            foreach (var model in file != null ? [file.Model] : FindByName(modelName)) model.Touch(TimeSpan.Zero);
+            foreach (var model in file != null ? [file.Model] : FindByName(modelName)) model.SetKeepAlive(TimeSpan.Zero);
             GiveTurns();
         }
     }
 
     /// <summary>
-    /// Unload a model as soon as nothing uses it, which can be now, and not at the next timer event. This does not wait, because the end of the last use unloads a model in use. The model stays loaded
-    /// if a later request has extended its keep-alive time.
+    /// Unload a model without keep-alive time as soon as nothing uses it, which can be now, and not at the next timer event. This does not wait, because the end of the last use unloads a model in use.
     /// </summary>
     public void EvictWhenUnused(LoadedModel model)
     {

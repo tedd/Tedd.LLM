@@ -20,7 +20,19 @@ public sealed class LoadedModel : IDisposable
     public string GpuDiagnostic { get; }
     public long LoadDurationNs { get; }
     public long SizeVramBytes => Engine.IsGpuActive ? Entry.Size : 0;
-    public DateTimeOffset ExpiresAtUtc { get; set; }
+
+    /// <summary>End of the keep-alive time, which starts at the end of the last use. While something uses the model, this is the complete time from now on.</summary>
+    public DateTimeOffset ExpiresAtUtc
+    {
+        get
+        {
+            lock (_useGate)
+            {
+                var start = _users > 0 ? _time.GetUtcNow() : _unusedSince;
+                return _keepAlive < TimeSpan.Zero || _keepAlive > DateTimeOffset.MaxValue - start ? DateTimeOffset.MaxValue : start + _keepAlive;
+            }
+        }
+    }
 
     /// <summary>Generations that can run at the same time. Each one can use the complete <see cref="ContextLength"/>.</summary>
     public int Parallel => Slots.Count;
@@ -33,6 +45,9 @@ public sealed class LoadedModel : IDisposable
 
     private readonly object _useGate = new();
     private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TimeProvider _time;
+    private TimeSpan _keepAlive; // Without end if it is negative.
+    private DateTimeOffset _unusedSince;
     private int _users;
     private bool _trimming;
     private bool _closing; // The last use releases the model.
@@ -48,8 +63,9 @@ public sealed class LoadedModel : IDisposable
         int requestedGpuLayers,
         string gpuDiagnostic,
         long loadDurationNs,
-        DateTimeOffset expiresAtUtc,
-        int parallel)
+        TimeSpan keepAlive,
+        int parallel,
+        TimeProvider time)
     {
         Entry = entry;
         Weights = weights;
@@ -60,7 +76,9 @@ public sealed class LoadedModel : IDisposable
         RequestedGpuLayers = requestedGpuLayers;
         GpuDiagnostic = gpuDiagnostic;
         LoadDurationNs = loadDurationNs;
-        ExpiresAtUtc = expiresAtUtc;
+        _time = time;
+        _keepAlive = keepAlive;
+        _unusedSince = time.GetUtcNow();
         Slots = new SequenceSlots(engine, parallel, maxIdleTokens: contextLength);
         Scheduler = new EngineScheduler(engine);
     }
@@ -74,7 +92,8 @@ public sealed class LoadedModel : IDisposable
         TimeSpan? keepAlive = null,
         KvCacheSettings kvCache = null,
         bool? repackWeights = null,
-        int? parallel = null)
+        int? parallel = null,
+        TimeProvider time = null)
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
@@ -126,8 +145,7 @@ public sealed class LoadedModel : IDisposable
             if (kvNote != null)
                 Console.Error.WriteLine(kvNote);
 
-            var expiry = ComputeExpiry(keepAlive ?? GetDefaultKeepAlive());
-            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, expiry, ResolveParallel(parallel, engine.IsGpuActive));
+            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, keepAlive ?? GetDefaultKeepAlive(), ResolveParallel(parallel, engine.IsGpuActive), time ?? TimeProvider.System);
         }
         catch
         {
@@ -180,7 +198,11 @@ public sealed class LoadedModel : IDisposable
     private void EndUse()
     {
         bool unused;
-        lock (_useGate) unused = --_users == 0;
+        lock (_useGate)
+        {
+            unused = --_users == 0;
+            if (unused) _unusedSince = _time.GetUtcNow();
+        }
         ReleaseIfUnused();
         if (unused) Unused?.Invoke();
     }
@@ -277,18 +299,11 @@ public sealed class LoadedModel : IDisposable
         return true;
     }
 
-    public void Touch(TimeSpan? keepAlive)
+    /// <summary>Change the time that the model stays loaded after its last use. A request without a value keeps the value of the others, as in Ollama.</summary>
+    public void SetKeepAlive(TimeSpan? keepAlive)
     {
-        ExpiresAtUtc = ComputeExpiry(keepAlive ?? GetDefaultKeepAlive());
-    }
-
-    public static DateTimeOffset ComputeExpiry(TimeSpan keepAlive)
-    {
-        if (keepAlive < TimeSpan.Zero)
-            return DateTimeOffset.MaxValue;
-        if (keepAlive == TimeSpan.Zero)
-            return DateTimeOffset.UtcNow;
-        return DateTimeOffset.UtcNow + keepAlive;
+        if (keepAlive is { } value)
+            lock (_useGate) _keepAlive = value;
     }
 
     public static TimeSpan ParseKeepAlive(string raw, TimeSpan fallback)
