@@ -42,9 +42,7 @@ public sealed class LlamaCliOptions
     public string Host { get; set; }
     public int? Port { get; set; }
     public string ApiKey { get; set; }
-    /// <summary>The defaults of Tedd.LLM with <see cref="SamplingArguments"/>. A command with a <see cref="SamplingPreset"/> replaces them after it loads the model.</summary>
-    public SamplingParams Sampling { get; set; } = new();
-    /// <summary>The sampling options of the command line without any defaults.</summary>
+    /// <summary>The sampling options of the command line. The defaults depend on the model, thus <see cref="SamplingPreset"/> adds them after the load.</summary>
     public SamplingArguments SamplingArguments { get; } = new();
     public KvCacheArguments KvCache { get; } = new();
 
@@ -226,7 +224,6 @@ public sealed class LlamaCliOptions
                     break;
             }
         }
-        opt.SamplingArguments.ApplyTo(opt.Sampling);
         _ = opt.KvCache.GetExplicitType(); // reject different K and V types
         return opt;
     }

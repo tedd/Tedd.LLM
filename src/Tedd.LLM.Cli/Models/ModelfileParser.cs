@@ -31,16 +31,7 @@ public sealed class ParsedModelfile
     /// <summary>Set the sampling values of a stored model. Its other parameters, such as num_ctx, have no effect here.</summary>
     public static void ApplySampling(Dictionary<string, List<string>> parameters, SamplingParams sampling)
     {
-        var modelfile = new ParsedModelfile();
         foreach (var (key, values) in parameters)
-            foreach (var value in values) modelfile.AddParameter(key, value);
-        int? numCtx = null, numGpu = null, numThread = null, numBatch = null;
-        modelfile.ApplyParametersTo(sampling, ref numCtx, ref numGpu, ref numThread, ref numBatch);
-    }
-
-    public void ApplyParametersTo(SamplingParams sampling, ref int? numCtx, ref int? numGpu, ref int? numThread, ref int? numBatch)
-    {
-        foreach (var (key, values) in Parameters)
         {
             if (values.Count == 0) continue;
             var last = values[^1];
@@ -87,18 +78,6 @@ public sealed class ParsedModelfile
                     break;
                 case "num_predict":
                     if (int.TryParse(last, NumberStyles.Integer, CultureInfo.InvariantCulture, out var np)) sampling.MaxTokens = np;
-                    break;
-                case "num_ctx":
-                    if (int.TryParse(last, NumberStyles.Integer, CultureInfo.InvariantCulture, out var nc)) numCtx = nc;
-                    break;
-                case "num_gpu":
-                    if (int.TryParse(last, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ng)) numGpu = ng;
-                    break;
-                case "num_thread":
-                    if (int.TryParse(last, NumberStyles.Integer, CultureInfo.InvariantCulture, out var nt)) numThread = nt;
-                    break;
-                case "num_batch":
-                    if (int.TryParse(last, NumberStyles.Integer, CultureInfo.InvariantCulture, out var nb)) numBatch = nb;
                     break;
                 case "stop":
                     foreach (var s in values)

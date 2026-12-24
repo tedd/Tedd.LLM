@@ -85,20 +85,17 @@ public static class LlamaCliHandler
                 $"{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}) in {loaded.LoadDurationNs / 1e6:F1} ms");
         }
 
-        if (SamplingPreset.Create(opts.KvCache.Compatibility, opts.SamplingArguments) is { } preset)
-            opts.Sampling = preset.CreateFor(loaded);
-
+        var sampling = new SamplingPreset(opts.KvCache.Compatibility, opts.SamplingArguments).CreateFor(loaded);
         var useConversation = opts.Conversation ?? (opts.Prompt == null || opts.SingleTurn || !string.IsNullOrEmpty(opts.SystemPrompt) || !string.IsNullOrEmpty(opts.ChatTemplate));
         if (opts.Raw) useConversation = false;
 
         // Interactive chat REPL when no prompt given or -i/--interactive requested.
         if (opts.Interactive || opts.Prompt == null)
         {
-            return await RunInteractiveReplAsync(loaded, opts, useConversation, ct);
+            return await RunInteractiveReplAsync(loaded, opts, sampling, useConversation, ct);
         }
 
         // Single-shot completion or single-turn chat.
-        var sampling = opts.Sampling.Clone();
         string formattedPrompt;
         if (useConversation)
         {
@@ -144,7 +141,7 @@ public static class LlamaCliHandler
         return 0;
     }
 
-    private static async Task<int> RunInteractiveReplAsync(LoadedModel loaded, LlamaCliOptions opts, bool useConversation, CancellationToken ct)
+    private static async Task<int> RunInteractiveReplAsync(LoadedModel loaded, LlamaCliOptions opts, SamplingParams sampling, bool useConversation, CancellationToken ct)
     {
         var history = new List<ChatMessage>();
         var systemPrompt = opts.SystemPrompt ?? loaded.Entry.SystemPrompt;
@@ -155,7 +152,7 @@ public static class LlamaCliHandler
         if (!string.IsNullOrEmpty(opts.Prompt))
         {
             history.Add(new ChatMessage("user", opts.Prompt));
-            var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, useConversation, ct);
+            var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, sampling, useConversation, ct);
             history.Add(new ChatMessage("assistant", r.Content));
         }
 
@@ -175,7 +172,7 @@ public static class LlamaCliHandler
             }
 
             history.Add(new ChatMessage("user", line));
-            var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, useConversation, ct);
+            var r = await RunReplTurnAsync(loaded, history, systemPrompt, opts, sampling, useConversation, ct);
             history.Add(new ChatMessage("assistant", r.Content));
         }
         return 0;
@@ -186,10 +183,11 @@ public static class LlamaCliHandler
         List<ChatMessage> history,
         string systemPrompt,
         LlamaCliOptions opts,
+        SamplingParams sampling,
         bool useConversation,
         CancellationToken ct)
     {
-        var sampling = opts.Sampling.Clone();
+        var turnSampling = sampling.Clone();
         string prompt;
         if (useConversation)
         {
@@ -203,7 +201,7 @@ public static class LlamaCliHandler
 
             var detected = ChatTemplateEngine.Detect(loaded.Weights, opts.ChatTemplate);
             foreach (var s in ChatTemplateEngine.GetDefaultStopSequences(detected))
-                sampling.StopSequences.Add(s);
+                turnSampling.StopSequences.Add(s);
         }
         else
         {
@@ -218,7 +216,7 @@ public static class LlamaCliHandler
             IncludeSpecialInOutput = opts.PrintSpecial,
             BatchSize = opts.BatchSize,
             Lookup = opts.Lookup,
-            Sampling = sampling
+            Sampling = turnSampling
         }, chunk =>
         {
             Console.Write(chunk);
@@ -276,8 +274,8 @@ public static class LlamaCliHandler
                    --no-display-prompt        Do not echo raw prompt before completion
                    --think / --no-think       Toggle reasoning mode for Qwen3 / Qwen3.5 / Gemma 4
 
-            Sampling & Structured Output (--compat changes the default of --repeat-penalty to 1.0, and with ollama of --top-p to 0.9 and of --min-p to 0;
-            with --compat, sampling values of the model have priority over all defaults):
+            Sampling & Structured Output (values in the Modelfile of a stored model replace these defaults. --compat changes the default of --repeat-penalty to 1.0,
+            and with ollama of --top-p to 0.9 and of --min-p to 0. It also uses the sampling values in the GGUF file):
               -n,  --n-predict <n>            Max tokens to generate (-1 = until EOG/ctx)
               -s,  --seed <n>                 RNG seed (-1 = random)
                    --temp <f>                 Sampling temperature (0 = greedy AVX2 fast path, default: 0.8)

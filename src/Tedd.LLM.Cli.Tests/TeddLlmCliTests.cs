@@ -50,14 +50,13 @@ public sealed class TeddLlmCliTests
         Assert.Equal("Hello!", mf.Messages[1].Content);
 
         var sp = new SamplingParams();
-        int? ctx = null, gpu = null, th = null, batch = null;
-        mf.ApplyParametersTo(sp, ref ctx, ref gpu, ref th, ref batch);
+        ParsedModelfile.ApplySampling(mf.Parameters, sp);
         Assert.Equal(0.35f, sp.Temperature, precision: 4);
         Assert.Equal(20, sp.TopK);
         Assert.Equal(0.85f, sp.TopP, precision: 4);
         Assert.Equal(0.02f, sp.MinP, precision: 4);
         Assert.Equal(128, sp.MaxTokens);
-        Assert.Equal(2048, ctx);
+        Assert.Equal(["2048"], mf.Parameters["num_ctx"]);
         Assert.Contains("END", sp.StopSequences);
         Assert.Contains("<|im_end|>", sp.StopSequences);
     }
@@ -225,20 +224,22 @@ public sealed class TeddLlmCliTests
             "--host", "0.0.0.0"
         ]);
 
+        var sampling = new SamplingParams();
+        opts.SamplingArguments.ApplyTo(sampling);
         Assert.Equal("model.gguf", opts.Model);
         Assert.Equal("Hello\\nworld", opts.Prompt);
-        Assert.Equal(64, opts.Sampling.MaxTokens);
+        Assert.Equal(64, sampling.MaxTokens);
         Assert.Equal(2048, opts.ContextSize);
         Assert.Equal(6, opts.Threads);
         Assert.Equal(12, opts.ThreadsBatch);
         Assert.Equal(-1, opts.GpuLayers);
-        Assert.Equal(0.4f, opts.Sampling.Temperature, precision: 4);
-        Assert.Equal(30, opts.Sampling.TopK);
-        Assert.Equal(0.9f, opts.Sampling.TopP, precision: 4);
-        Assert.Equal(0.05f, opts.Sampling.MinP, precision: 4);
-        Assert.Equal(1.15f, opts.Sampling.RepeatPenalty, precision: 4);
-        Assert.Equal(99, opts.Sampling.Seed);
-        Assert.Contains("STOP\n", opts.Sampling.StopSequences);
+        Assert.Equal(0.4f, sampling.Temperature, precision: 4);
+        Assert.Equal(30, sampling.TopK);
+        Assert.Equal(0.9f, sampling.TopP, precision: 4);
+        Assert.Equal(0.05f, sampling.MinP, precision: 4);
+        Assert.Equal(1.15f, sampling.RepeatPenalty, precision: 4);
+        Assert.Equal(99, sampling.Seed);
+        Assert.Contains("STOP\n", sampling.StopSequences);
         Assert.True(opts.Conversation);
         Assert.Equal(8081, opts.Port);
         Assert.Equal("0.0.0.0", opts.Host);

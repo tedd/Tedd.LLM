@@ -1,11 +1,12 @@
-// Purpose: tests for the sampling defaults that --compat selects.
-// Responsibilities: verify the values of each preset, the keys that it reads from a GGUF file, the priority of the sources, and that run, llama-cli mode and every server endpoint use them.
+// Purpose: tests for the sources of the sampling values, with and without --compat.
+// Responsibilities: verify the defaults of each preset, the keys that it reads from a GGUF file and a Modelfile, the priority of the sources, and that run, llama-cli mode and every server endpoint use them.
 // Design intent: the tests of the commands compare generated text with the text for the same values given directly. -ctk f32 keeps the logits equal, because --compat also selects the KV cache type.
 using System.Net.Http.Json;
 using System.Text.Json;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Sampling;
 using Xunit;
+using SamplingValue = (string Field, string Option, double Value);
 
 namespace Tedd.LLM.Cli.Tests;
 
@@ -14,26 +15,17 @@ namespace Tedd.LLM.Cli.Tests;
 public sealed class SamplingPresetTests
 {
     [Theory]
-    [InlineData("ollama", 0.9f, 0f)]
-    [InlineData("llama.cpp", 0.95f, 0.05f)]
-    public void PresetHasTheDefaultsOfTheOtherTool(string compat, float topP, float minP)
+    [InlineData(0.95f, 0.05f, 1.1f)]
+    [InlineData(0.95f, 0.05f, 1.1f, "--compat", "none")]
+    [InlineData(0.95f, 0.05f, 1.1f, "--compat", "ollama", "--compat", "none")]
+    [InlineData(0.9f, 0f, 1f, "--compat", "ollama")]
+    [InlineData(0.95f, 0.05f, 1f, "--compat", "llama.cpp")]
+    public void EachPresetHasItsDefaults(float topP, float minP, float repeatPenalty, params string[] args)
     {
-        var s = Create(["--compat", compat]);
+        var s = Create(args);
         Assert.Equal((0.8f, 40, topP, minP, 1f), (s.Temperature, s.TopK, s.TopP, s.MinP, s.TypicalP));
-        Assert.Equal((1f, 64, 0f, 0f), (s.RepeatPenalty, s.RepeatLastN, s.PresencePenalty, s.FrequencyPenalty));
-        Assert.Equal((0, -1L, -1), (s.Mirostat, s.Seed, s.MaxTokens));
-    }
-
-    [Theory]
-    [InlineData]
-    [InlineData("--compat", "none")]
-    [InlineData("--compat", "ollama", "--compat", "none")]
-    public void WithoutAPresetTheDefaultsStay(params string[] args)
-    {
-        var opts = LlamaCliOptions.Parse(args);
-        Assert.Null(SamplingPreset.Create(opts.KvCache.Compatibility, opts.SamplingArguments));
-        var s = opts.Sampling;
-        Assert.Equal((0.8f, 40, 0.95f, 0.05f, 1.1f), (s.Temperature, s.TopK, s.TopP, s.MinP, s.RepeatPenalty));
+        Assert.Equal((repeatPenalty, 64, 0f, 0f), (s.RepeatPenalty, s.RepeatLastN, s.PresencePenalty, s.FrequencyPenalty));
+        Assert.Equal((0, 5f, 0.1f, -1L, -1), (s.Mirostat, s.MirostatTau, s.MirostatEta, s.Seed, s.MaxTokens));
     }
 
     [Theory]
@@ -71,23 +63,68 @@ public sealed class SamplingPresetTests
         Assert.Equal(0.8f, Create(["--compat", "ollama"], new() { ["general.sampling.temp"] = value }).Temperature);
     }
 
-    [Fact]
-    public void PriorityIsOptionThenModelfileThenGgufFileThenPreset()
+    [Theory]
+    [InlineData("none", 40)] // does not use the values in the GGUF file
+    [InlineData("ollama", 30)]
+    [InlineData("llama.cpp", 30)]
+    public void PriorityIsOptionThenModelfileThenGgufFileThenDefault(string compat, int withGguf)
     {
         Dictionary<string, object> gguf = new() { ["general.sampling.top_k"] = 30 };
         Dictionary<string, List<string>> modelfile = new() { ["top_k"] = ["20"] };
-        Assert.Equal(40, Create(["--compat", "ollama"]).TopK);
-        Assert.Equal(30, Create(["--compat", "ollama"], gguf).TopK);
-        Assert.Equal(20, Create(["--compat", "ollama"], gguf, modelfile).TopK);
-        Assert.Equal(10, Create(["--compat", "ollama", "--top-k", "10"], gguf, modelfile).TopK);
+        Assert.Equal(40, Create(["--compat", compat]).TopK);
+        Assert.Equal(withGguf, Create(["--compat", compat], gguf).TopK);
+        Assert.Equal(20, Create(["--compat", compat], gguf, modelfile).TopK);
+        Assert.Equal(10, Create(["--compat", compat, "--top-k", "10"], gguf, modelfile).TopK);
+    }
 
-        // An option can repeat a default of Tedd.LLM, and it can come before --compat.
+    [Fact]
+    public void AnOptionCanRepeatADefaultOfTeddLlm()
+    {
         Assert.Equal(0.95f, Create(["--compat", "ollama", "--top-p", "0.95"]).TopP);
         Assert.Equal(0.95f, Create(["--top-p", "0.95", "--compat", "ollama"]).TopP);
     }
 
     [Fact]
-    public void EverySamplingOptionHasPriorityOverThePreset()
+    public void StopSequencesOfAllSourcesApplyTogether()
+    {
+        Assert.Equal(["one", "two", "three", "four"], Create(["-r", "three", "-r", "four"], null, new() { ["stop"] = ["one", "two"] }).StopSequences);
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("ollama")]
+    public void EveryValueOfTheModelfileReplacesTheDefault(string compat)
+    {
+        var modelfile = ModelfileParser.Parse("""
+            PARAMETER num_predict 7
+            PARAMETER seed 3
+            PARAMETER temperature 0.5
+            PARAMETER top_k 5
+            PARAMETER top_p 0.6
+            PARAMETER min_p 0.07
+            PARAMETER typical_p 0.8
+            PARAMETER repeat_penalty 1.3
+            PARAMETER repeat_last_n 9
+            PARAMETER presence_penalty 0.1
+            PARAMETER frequency_penalty 0.2
+            PARAMETER mirostat 2
+            PARAMETER mirostat_tau 4
+            PARAMETER mirostat_eta 0.3
+            PARAMETER stop one
+            PARAMETER stop two
+            """);
+        var expected = new SamplingParams
+        {
+            MaxTokens = 7, Seed = 3, Temperature = 0.5f, TopK = 5, TopP = 0.6f, MinP = 0.07f, TypicalP = 0.8f, RepeatPenalty = 1.3f, RepeatLastN = 9,
+            PresencePenalty = 0.1f, FrequencyPenalty = 0.2f, Mirostat = 2, MirostatTau = 4f, MirostatEta = 0.3f, StopSequences = ["one", "two"]
+        };
+        Assert.Equal(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(Create(["--compat", compat], null, modelfile.Parameters)));
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("ollama")]
+    public void EverySamplingOptionHasPriority(string compat)
     {
         string[] args =
         [
@@ -101,73 +138,127 @@ public sealed class SamplingPresetTests
             PresencePenalty = 0.1f, FrequencyPenalty = 0.2f, Mirostat = 2, MirostatTau = 4f, MirostatEta = 0.3f, StopSequences = ["stop\n"], GrammarText = "root ::= \"a\"",
             JsonSchemaText = "{}", JsonFormat = true
         });
-        Assert.Equal(expected, JsonSerializer.Serialize(LlamaCliOptions.Parse(args).Sampling));
-        Assert.Equal(expected, JsonSerializer.Serialize(Create(["--compat", "ollama", .. args], new() { ["general.sampling.temp"] = 0.9f }, new() { ["top_k"] = ["20"], ["num_predict"] = ["8"] })));
+        Assert.Equal(expected, JsonSerializer.Serialize(Create(["--compat", compat, .. args], new() { ["general.sampling.temp"] = 0.9f }, new() { ["top_k"] = ["20"], ["num_predict"] = ["8"] })));
     }
 
-    // The model "layered" gets temperature from the GGUF file, top_k from the Modelfile, min_p from an option (the Modelfile has another value), and the other values from the preset.
-    private static readonly string[] Layered = ["--compat", "ollama", "--min-p", "0.1"];
-    private static readonly (string Field, string Option, double Value)[] Direct =
-        [("temperature", "--temp", 0.5), ("top_k", "--top-k", 12), ("min_p", "--min-p", 0.1), ("top_p", "--top-p", 0.9), ("repeat_penalty", "--repeat-penalty", 1.0)];
-    private static readonly (string Field, string Option, double Value)[] TeddLlm =
-        [("temperature", "--temp", 0.8), ("top_k", "--top-k", 40), ("min_p", "--min-p", 0.05), ("top_p", "--top-p", 0.95), ("repeat_penalty", "--repeat-penalty", 1.1)];
+    // The model "layered" has top_k 12 and min_p 0.05 in its Modelfile, and temperature 0.5 in its GGUF file. The options replace min_p and set the seed and the limit. The other values are defaults.
+    private static string[] Layered(string compat) => ["--compat", compat, "--min-p", MinP(compat), "-s", $"{Seed}", "-n", $"{Tokens}"];
+    private static string MinP(string compat) => compat == "none" ? "0.2" : "0.1";
+    private static SamplingValue[] Expected(string compat) => compat == "none" ? Values(0.8, 12, 0.2, 0.95, 1.1) : Values(0.5, 12, 0.1, 0.9, 1.0);
+
+    // For each field, the value of a source that must not win, or of the other preset.
+    private static SamplingValue[] Wrong(string compat) => compat == "none" ? Values(0.5, 40, 0.05, 0.9, 1.0) : TeddLlm;
+    private static readonly SamplingValue[] TeddLlm = Values(0.8, 40, 0.05, 0.95, 1.1);
+
+    // The Modelfile of the model "complete" sets all of these values.
+    private static readonly SamplingValue[] Complete = [.. Values(0.4, 10, 0.1, 0.8, 1.2), ("seed", "-s", 3), ("limit", "-n", Tokens)];
+
+    private static SamplingValue[] Values(double temperature, double topK, double minP, double topP, double repeatPenalty) =>
+        [("temperature", "--temp", temperature), ("top_k", "--top-k", topK), ("min_p", "--min-p", minP), ("top_p", "--top-p", topP), ("repeat_penalty", "--repeat-penalty", repeatPenalty)];
 
     private const string Prompt = "abc";
     private const int Tokens = 90;
-    private const int Seed = 13; // each of the five values changes the text of every command with this seed
+    private const int Seed = 14; // with this seed, and with that of "complete", each value changes the text of every command
 
     private static readonly string[] Endpoints = ["/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/completion", "/infill"];
+    private static readonly string[] Engine = ["-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32"];
 
-    [Fact]
-    public Task ServerUsesThePresetInEveryEndpoint() => WithServersAsync([[], Layered], async (path, servers) =>
+    [Theory]
+    [InlineData("none")]
+    [InlineData("ollama")]
+    public Task ServerUsesAllSourcesInEveryEndpoint(string compat) => WithServersAsync([[], Layered(compat), ["--compat", compat]], async (path, servers) =>
     {
-        var (plain, preset) = (servers[0], servers[1]);
         foreach (var endpoint in Endpoints)
         {
-            await CheckAsync(endpoint, values => PostAsync(plain, endpoint, path, values), () => PostAsync(preset, endpoint, "layered", []));
+            Task<string> PlainAsync(SamplingValue[] values) => PostAsync(servers[0], endpoint, path, values);
+            var text = await CheckAsync(endpoint, Expected(compat), Wrong(compat), PlainAsync, () => PostAsync(servers[1], endpoint, "layered", null));
+
+            // The next model does not get the values of this Modelfile.
+            Assert.Equal(await PlainAsync([.. Expected(compat).Where(v => v.Field != "top_k")]), await PostAsync(servers[1], endpoint, path, null));
 
             // A field of the request has priority over the option.
-            Assert.Equal(await PostAsync(plain, endpoint, path, [.. Direct.Where(v => v.Field != "min_p"), ("min_p", "", 0.3)]), await PostAsync(preset, endpoint, "layered", [("min_p", "", 0.3)]));
+            var withField = await PostAsync(servers[1], endpoint, "layered", [("min_p", "", 0)]);
+            Assert.NotEqual(text, withField);
+            Assert.Equal(await PlainAsync([.. Expected(compat).Where(v => v.Field != "min_p"), ("min_p", "", 0)]), withField);
 
-            // Without a preset, only /api/* uses the values of the Modelfile. CheckAsync shows that the text depends on top_k.
-            var withoutTopK = Direct.Where(v => v.Field != "top_k").ToArray();
-            Assert.Equal(await PostAsync(plain, endpoint, path, endpoint.StartsWith("/api/", StringComparison.Ordinal) ? Direct : withoutTopK), await PostAsync(plain, endpoint, "layered", withoutTopK));
-
-            // Without a preset, /v1/* does not read the fields that the OpenAI API does not have.
-            Assert.Equal(endpoint.StartsWith("/v1/", StringComparison.Ordinal), await PostAsync(plain, endpoint, path, Direct) == await PostAsync(plain, endpoint, path, [.. Direct, ("mirostat", "", 2)]));
+            await CheckAsync(endpoint, Complete, TeddLlm, PlainAsync, () => PostAsync(servers[2], endpoint, "complete", null));
         }
     });
 
-    [Fact]
-    public Task ARequestReplacesEverySamplingOptionOfTheServer() => WithServersAsync(
-        [["--compat", "llama.cpp"], ["--compat", "llama.cpp", "-n", "5", "--typical", "0.5", "--repeat-last-n", "1", "--mirostat", "2", "--mirostat-ent", "3", "--mirostat-lr", "0.9"]], async (path, servers) =>
+    private static readonly SamplingValue[] ServerOptions =
+    [
+        ("typical_p", "--typical", 0.5), ("repeat_last_n", "--repeat-last-n", 1), ("presence_penalty", "--presence-penalty", 1.5), ("frequency_penalty", "--frequency-penalty", 1),
+        ("mirostat", "--mirostat", 2), ("mirostat_tau", "--mirostat-ent", 3), ("mirostat_eta", "--mirostat-lr", 0.9)
+    ];
+
+    // The temperature is that of the GGUF file, thus the text is the same with and without a preset.
+    private static readonly SamplingValue[] Typical =
+        [("temperature", "", 0.5), ("repeat_penalty", "", 1.5), ("mirostat", "", 0), ("typical_p", "", 0.8), ("repeat_last_n", "", 20), ("presence_penalty", "", 0.3), ("frequency_penalty", "", 0.2)];
+    private static readonly SamplingValue[] Mirostat = [("temperature", "", 0.5), ("repeat_penalty", "", 1), ("mirostat", "", 2), ("mirostat_tau", "", 4), ("mirostat_eta", "", 0.3)];
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("llama.cpp")]
+    public Task ARequestReplacesEverySamplingOptionOfTheServer(string compat) => WithServersAsync(
+        [["--compat", compat], ["--compat", compat, .. ServerOptions.SelectMany(ToOption)]], async (path, servers) =>
     {
-        (string, string, double)[] typical = [("mirostat", "", 0), ("typical_p", "", 0.8), ("repeat_last_n", "", 20), ("repeat_penalty", "", 1.5)];
-        (string, string, double)[] mirostat = [("mirostat", "", 2), ("mirostat_tau", "", 4), ("mirostat_eta", "", 0.3)];
         foreach (var endpoint in Endpoints)
         {
-            foreach (var values in new[] { typical, mirostat })
+            // The first server has no options. It gets the values of the options that the request does not replace as fields.
+            async Task<string> CheckRequestAsync(SamplingValue[] fields)
             {
-                var expected = await PostAsync(servers[0], endpoint, path, values);
-                Assert.Equal(expected, await PostAsync(servers[1], endpoint, path, values));
+                var text = await PostAsync(servers[1], endpoint, path, fields);
+                Assert.Equal(await PostAsync(servers[0], endpoint, path, [.. fields, .. ServerOptions.Where(o => fields.All(f => f.Field != o.Field))]), text);
+                return text;
             }
 
-            // Each option acts if the request does not contain its field.
-            foreach (var (values, field) in new[] { (typical, "mirostat"), (typical, "typical_p"), (typical, "repeat_last_n"), (mirostat, "mirostat_tau"), (mirostat, "mirostat_eta") })
-                Assert.NotEqual(await PostAsync(servers[1], endpoint, path, values), await PostAsync(servers[1], endpoint, path, [.. values.Where(v => v.Item1 != field)]));
-
-            // As in llama-server, /v1/* also reads n_predict.
-            if (!endpoint.StartsWith("/v1/", StringComparison.Ordinal)) continue;
-            var limited = await PostAsync(servers[0], endpoint, path, typical, ("max_completion_tokens", 20));
-            Assert.Equal(limited, await PostAsync(servers[1], endpoint, path, typical, ("max_completion_tokens", 20)));
-            Assert.Equal(limited, await PostAsync(servers[1], endpoint, path, typical, ("max_tokens", null), ("n_predict", 20)));
+            foreach (var fields in new[] { Typical, Mirostat })
+            {
+                var text = await CheckRequestAsync(fields);
+                foreach (var field in fields.Where(f => ServerOptions.Any(o => o.Field == f.Field && o.Value != f.Value)))
+                    Assert.True(text != await CheckRequestAsync([.. fields.Where(f => f != field)]), $"{endpoint}: the text does not depend on {field.Field}.");
+            }
         }
     });
 
-    // The tiny model has only letters and a space, thus the text shows which grammar is active. For any JSON it has no valid token, and the sampler then takes the most probable one.
+    // The grammar permits only one text, with one token for each letter. Thus the end of the text shows the active limit and stop sequences.
     [Fact]
-    public Task ARequestReplacesTheOutputFormatOfTheServer() => WithServersAsync(
-        [["--compat", "llama.cpp", "--grammar", "root ::= \"option\""], ["--compat", "llama.cpp", "-j", "{\"type\":\"null\"}"], ["--compat", "llama.cpp", "--format", "json"]], async (path, servers) =>
+    public Task LimitAndStopSequencesComeFromAllSources() => WithServersAsync([["--grammar", Letters, "-r", "f"], ["--grammar", Letters, "-n", "3"]], async (path, servers) =>
+    {
+        new ModelStore().CreateFromModelfile("ends", ModelfileParser.Parse($"FROM {path}\nPARAMETER stop d"));
+        new ModelStore().CreateFromModelfile("limited", ModelfileParser.Parse($"FROM {path}\nPARAMETER num_predict 2"));
+        foreach (var endpoint in Endpoints)
+        {
+            Assert.Equal("abcde", await PostAsync(servers[0], endpoint, path, null));
+            Assert.Equal("abc", await PostAsync(servers[0], endpoint, "ends", null));
+            Assert.Equal("ab", await PostAsync(servers[0], endpoint, "limited", null));
+            Assert.Equal("abc", await PostAsync(servers[1], endpoint, "limited", null));
+            Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", [("limit", "", 4)]));
+            if (endpoint.StartsWith("/v1/", StringComparison.Ordinal))
+                foreach (var field in new[] { "max_completion_tokens", "n_predict" }) Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", null, (field, 4)));
+
+            // A stop sequence in the request does not replace those of the other sources.
+            Assert.Equal("a", await PostAsync(servers[0], endpoint, "ends", null, ("stop", new[] { "h", "b" })));
+            Assert.Equal("abc", await PostAsync(servers[0], endpoint, "ends", null, ("stop", "h")));
+            Assert.Equal("abcde", await PostAsync(servers[0], endpoint, path, null, ("stop", "h")));
+        }
+
+        foreach (var (model, text) in new[] { (path, "abcdefgh"), ("ends", "abc"), ("limited", "ab") })
+        {
+            string[] common = ["--raw", "--grammar", Letters, .. Engine];
+            Assert.Equal(text, (await DispatchAsync([], ["run", model, Prompt, .. common])).Trim());
+            Assert.Equal(text, (await DispatchAsync([], ["-m", model, "-p", Prompt, "--no-display-prompt", "--quiet", .. common])).Trim());
+        }
+    });
+
+    private const string Letters = "root ::= \"abcdefgh\"";
+
+    // The tiny model has only letters and a space, thus the text shows which grammar is active. For any JSON it has no valid token, and the sampler then takes the most probable one.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("llama.cpp")]
+    public Task ARequestReplacesTheOutputFormatOfTheServer(string compat) => WithServersAsync(
+        [["--compat", compat, "--grammar", "root ::= \"option\""], ["--compat", compat, "-j", "{\"type\":\"null\"}"], ["--compat", compat, "--format", "json"]], async (path, servers) =>
     {
         const string grammar = "root ::= \"request\"", isBoolean = "^(true|false)$";
         object schema = new { type = "boolean" };
@@ -206,24 +297,56 @@ public sealed class SamplingPresetTests
         }
     });
 
-    [Fact]
-    public Task RunUsesThePreset() => WithModelsAsync(path =>
+    [Theory]
+    [InlineData("none")]
+    [InlineData("ollama")]
+    public Task RunUsesAllSources(string compat) => WithModelsAsync(async path =>
     {
-        string[] common = ["--raw", "-s", $"{Seed}", "-n", $"{Tokens}", "-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32"];
-        return CheckAsync("run", values => DispatchAsync([], ["run", path, Prompt, .. common, .. ToOptions(values)]), () => DispatchAsync([], ["run", "layered", Prompt, .. common, .. Layered]));
+        Task<string> RunAsync(string model, params string[] options) => DispatchAsync([], ["run", model, Prompt, "--raw", .. Engine, .. options]);
+        await CheckAsync("run", Expected(compat), Wrong(compat), values => RunAsync(path, ToOptions(values)), () => RunAsync("layered", Layered(compat)));
+        await CheckAsync("run", Complete, TeddLlm, values => RunAsync(path, ToOptions(values)), () => RunAsync("complete", "--compat", compat));
+    });
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("ollama")]
+    public Task LlamaCliModeUsesAllSources(string compat) => WithModelsAsync(async path =>
+    {
+        string[] common = ["--raw", "--no-display-prompt", "--quiet", .. Engine];
+        Task<string> CompleteAsync(string model, params string[] options) => DispatchAsync([], ["-m", model, "-p", Prompt, .. common, .. options]);
+        var text = await CheckAsync("-m", Expected(compat), Wrong(compat), values => CompleteAsync(path, ToOptions(values)), () => CompleteAsync("layered", Layered(compat)));
+        Assert.Contains("\n> " + text, await DispatchAsync([Prompt, "/exit"], ["-m", "layered", "-i", .. common, .. Layered(compat)]));
+        await CheckAsync("-m", Complete, TeddLlm, values => CompleteAsync(path, ToOptions(values)), () => CompleteAsync("complete", "--compat", compat));
     });
 
     [Fact]
-    public Task LlamaCliModeUsesThePreset() => WithModelsAsync(path =>
+    public Task RunUsesTheEngineParametersOfTheModelfile() => WithModelsAsync(async path =>
     {
-        string[] common = ["-p", Prompt, "--no-display-prompt", "--quiet", "-s", $"{Seed}", "-n", $"{Tokens}", "-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32"];
-        return CheckAsync("-m", values => DispatchAsync([], ["-m", path, .. common, .. ToOptions(values)]), () => DispatchAsync([], ["-m", "layered", .. common, .. Layered]));
+        new ModelStore().CreateFromModelfile("short", ModelfileParser.Parse($"FROM {path}\nPARAMETER num_ctx 64\nPARAMETER num_thread 3\nPARAMETER num_gpu 0"));
+        string[] common = [Prompt, "--raw", "-s", $"{Seed}", "--grammar", "root ::= [a-z]{100}"];
+        var (at64, at128) = (await DispatchAsync([], ["run", path, .. common, "-ngl", "0", "-t", "3", "-c", "64"]), await DispatchAsync([], ["run", path, .. common, "-ngl", "0", "-t", "3", "-c", "128"]));
+        Assert.NotEqual(at64, at128);
+        Assert.Equal(at64, await DispatchAsync([], ["run", "short", .. common]));
+        Assert.Equal(at128, await DispatchAsync([], ["run", "short", .. common, "-c", "128"]));
+
+        var stderr = Console.Error;
+        using var messages = new StringWriter();
+        Console.SetError(messages);
+        try
+        {
+            await DispatchAsync([], ["run", "short", .. common, "--verbose"]);
+        }
+        finally
+        {
+            Console.SetError(stderr);
+        }
+        Assert.Contains("[CPU (3d/", messages.ToString());
     });
 
     [Fact]
     public Task SetChangesTheCurrentChat() => WithModelsAsync(async path =>
     {
-        string[] common = ["--raw", "-s", $"{Seed}", "-n", $"{Tokens}", "-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32"];
+        string[] common = ["--raw", "-s", $"{Seed}", "-n", $"{Tokens}", .. Engine];
         var texts = new HashSet<string>();
         foreach (var (set, options) in new (string[], string[])[]
         {
@@ -238,32 +361,36 @@ public sealed class SamplingPresetTests
         }
     });
 
-    // /load takes the values of the new model and keeps those of /set.
-    [Fact]
-    public Task LoadInAChatUsesTheValuesOfTheNewModel() => WithModelsAsync(async path =>
+    // /load takes the values of the new model and keeps those of /set, which replace the options.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("ollama")]
+    public Task LoadInAChatUsesTheValuesOfTheNewModel(string compat) => WithModelsAsync(async path =>
     {
         new ModelStore().CreateFromModelfile("other", ModelfileParser.Parse($"FROM {path}\nPARAMETER top_k 2\nPARAMETER temperature 1.5"));
-        string[] common = ["--raw", "-s", $"{Seed}", "-n", $"{Tokens}", "-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32", "--compat", "ollama"];
-        var expected = await DispatchAsync([], ["run", "layered", Prompt, .. common, "--min-p", "0.1"]);
-        var chat = await DispatchAsync(["/set parameter min_p 0.1", "/load layered", Prompt, "/bye"], ["run", "other", .. common]);
-        Assert.Contains(">>> " + expected, chat);
+        string[] common = ["--raw", .. Engine, .. Layered(compat)], otherMinP = [.. common, "--min-p", "0.4"];
+        var expected = await DispatchAsync([], ["run", "layered", Prompt, .. common]);
+        Assert.NotEqual(expected, await DispatchAsync([], ["run", "layered", Prompt, .. otherMinP]));
+        Assert.Contains(">>> " + expected, await DispatchAsync([$"/set parameter min_p {MinP(compat)}", "/load layered", Prompt, "/bye"], ["run", "other", .. otherMinP]));
     });
 
-    /// <summary>Compare the text of a command with a preset and the text of the same command with direct values.</summary>
-    private static async Task CheckAsync(string name, Func<(string Field, string Option, double Value)[], Task<string>> plain, Func<Task<string>> preset)
+    /// <summary>Compare the text of a command that gets its values from several sources with the text for the same values given directly. Returns this text.</summary>
+    private static async Task<string> CheckAsync(string name, SamplingValue[] expected, SamplingValue[] wrong, Func<SamplingValue[], Task<string>> plain, Func<Task<string>> command)
     {
-        var expected = await plain(Direct);
-        Assert.True(expected == await preset(), $"{name}: the preset gives other text than the same values.");
+        var text = await plain(expected);
+        Assert.True(text == await command(), $"{name}: the sources give other text than the same values.");
 
         // The text shows each of the values, thus equal text is a proof.
-        foreach (var value in Direct)
-            Assert.True(expected != await plain([.. Direct.Where(v => v != value)]), $"{name}: the text does not depend on {value.Field}.");
+        foreach (var value in wrong)
+            Assert.True(text != await plain([.. expected.Where(v => v.Field != value.Field), value]), $"{name}: the text does not depend on {value.Field}.");
 
         // Without a preset, the values in the GGUF file have no effect.
         Assert.True(await plain(TeddLlm) == await plain([]), $"{name}: the defaults without a preset changed.");
+        return text;
     }
 
-    private static string[] ToOptions((string Field, string Option, double Value)[] values) => [.. values.SelectMany(v => new[] { v.Option, FormattableString.Invariant($"{v.Value}") })];
+    private static string[] ToOptions(SamplingValue[] values) => ["-s", $"{Seed}", "-n", $"{Tokens}", .. values.SelectMany(ToOption)];
+    private static string[] ToOption(SamplingValue value) => [value.Option, FormattableString.Invariant($"{value.Value}")];
 
     private static async Task WithModelsAsync(Func<string, Task> test)
     {
@@ -275,6 +402,8 @@ public sealed class SamplingPresetTests
             var path = Path.Combine(dir, "tiny.gguf");
             TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path, ("temp", 0.5f), ("penalty_last_n", 1e10f)); // a window that is larger than the context
             new ModelStore().CreateFromModelfile("layered", ModelfileParser.Parse($"FROM {path}\nPARAMETER top_k 12\nPARAMETER min_p 0.05"));
+            var parameters = Complete.Select(v => FormattableString.Invariant($"\nPARAMETER {(v.Field == "limit" ? "num_predict" : v.Field)} {v.Value}"));
+            new ModelStore().CreateFromModelfile("complete", ModelfileParser.Parse($"FROM {path}{string.Concat(parameters)}\nPARAMETER repeat_last_n 64")); // the default, because a preset reads another value from the GGUF file
             await test(path);
         }
         finally
@@ -310,7 +439,7 @@ public sealed class SamplingPresetTests
         try
         {
             // The server listens and writes its address before the call returns the task.
-            server = Program.DispatchAsync(["serve", "--host", "127.0.0.1", "--port", "0", "-c", "128", "-ngl", "0", "-t", "2", "-tb", "2", "-ctk", "f32", .. options], "tedd-llm", stop);
+            server = Program.DispatchAsync(["serve", "--host", "127.0.0.1", "--port", "0", "-tb", "2", .. Engine, .. options], "tedd-llm", stop);
         }
         finally
         {
@@ -321,18 +450,22 @@ public sealed class SamplingPresetTests
         return (new HttpClient(new HttpClientHandler { UseProxy = false }) { BaseAddress = new Uri(address) }, server);
     }
 
-    private static async Task<string> PostAsync(HttpClient http, string endpoint, string model, (string Field, string Option, double Value)[] values, params (string Field, object Value)[] more)
+    /// <summary>Send a request with a seed, a limit and <paramref name="values"/>, or without sampling fields if <paramref name="values"/> is null.</summary>
+    private static async Task<string> PostAsync(HttpClient http, string endpoint, string model, SamplingValue[] values, params (string Field, object Value)[] more)
     {
         var isOllama = endpoint.StartsWith("/api/", StringComparison.Ordinal);
-        var fields = values.ToDictionary(v => v.Field, v => (object)v.Value);
-        fields["seed"] = Seed;
-        fields[isOllama ? "num_predict" : endpoint.StartsWith("/v1/", StringComparison.Ordinal) ? "max_tokens" : "n_predict"] = Tokens;
-        var body = isOllama ? new() { ["options"] = fields } : fields;
-        body["model"] = model;
-        body["stream"] = false;
-        body[endpoint == "/infill" ? "input_prefix" : "prompt"] = Prompt;
-        body["messages"] = new[] { new { role = "user", content = Prompt } };
-        foreach (var (field, value) in more) body[field] = value;
+        var body = new Dictionary<string, object> { ["model"] = model, ["stream"] = false, [endpoint == "/infill" ? "input_prefix" : "prompt"] = Prompt, ["messages"] = new[] { new { role = "user", content = Prompt } } };
+        void SetSampling(string field, object value)
+        {
+            var fields = isOllama ? (Dictionary<string, object>)(body.TryGetValue("options", out var options) ? options : body["options"] = new Dictionary<string, object>()) : body;
+            fields[field != "limit" ? field : isOllama ? "num_predict" : endpoint.StartsWith("/v1/", StringComparison.Ordinal) ? "max_tokens" : "n_predict"] = value;
+        }
+
+        if (values != null)
+            foreach (var (field, _, value) in new SamplingValue[] { ("seed", "", Seed), ("limit", "", Tokens) }.Concat(values)) SetSampling(field, value);
+        foreach (var (field, value) in more)
+            if (field == "stop") SetSampling(field, value);
+            else body[field] = value;
 
         using var response = await http.PostAsJsonAsync(endpoint, body);
         response.EnsureSuccessStatusCode();
@@ -377,6 +510,6 @@ public sealed class SamplingPresetTests
     private static SamplingParams Create(string[] args, Dictionary<string, object> gguf = null, Dictionary<string, List<string>> modelfile = null)
     {
         var opts = LlamaCliOptions.Parse(args);
-        return SamplingPreset.Create(opts.KvCache.Compatibility, opts.SamplingArguments).CreateFor(gguf ?? [], modelfile ?? []);
+        return new SamplingPreset(opts.KvCache.Compatibility, opts.SamplingArguments).CreateFor(gguf ?? [], modelfile ?? []);
     }
 }

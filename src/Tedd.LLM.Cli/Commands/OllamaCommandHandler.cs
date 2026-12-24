@@ -74,7 +74,7 @@ public static class OllamaCommandHandler
         await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose)
         {
             Lookup = opts.Lookup,
-            SamplingPreset = SamplingPreset.Create(opts.KvCache.Compatibility, opts.SamplingArguments)
+            SamplingPreset = new SamplingPreset(opts.KvCache.Compatibility, opts.SamplingArguments)
         };
         server.Start();
 
@@ -107,7 +107,7 @@ public static class OllamaCommandHandler
             Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, --repeat-penalty <f>, -n <n>, --seed <n>, --system <msg>,");
             Console.WriteLine("         -ctk/--cache-type-k <f32|f16>, -ctv/--cache-type-v <f32|f16>, --compat <none|ollama|llama.cpp>");
             PrintKvCacheHelp();
-            PrintSamplingPresetHelp("option");
+            PrintSamplingHelp("option");
             return args.Length == 0 ? 1 : 0;
         }
 
@@ -179,7 +179,7 @@ public static class OllamaCommandHandler
         }
 
         var kvCache = KvCacheSettings.ResolveFromEnvironment(kvArgs);
-        var samplingPreset = SamplingPreset.Create(kvArgs.Compatibility, samplingArgs);
+        var samplingPreset = new SamplingPreset(kvArgs.Compatibility, samplingArgs);
         var store = new ModelStore();
         var entry = store.Resolve(modelRef);
         if (entry == null)
@@ -196,39 +196,16 @@ public static class OllamaCommandHandler
             Console.Error.WriteLine();
         }
 
-        // Apply Modelfile defaults underneath CLI overrides.
-        var effectiveSampling = new SamplingParams();
-        int? mfCtx = null, mfGpu = null, mfTh = null, mfBatch = null;
-        if (entry.Parameters.Count > 0)
-        {
-            var mf = new ParsedModelfile();
-            foreach (var (k, vals) in entry.Parameters)
-                foreach (var v in vals) mf.AddParameter(k, v);
-            mf.ApplyParametersTo(effectiveSampling, ref mfCtx, ref mfGpu, ref mfTh, ref mfBatch);
-        }
-        // Copy explicit CLI values onto defaults.
-        var sampling = new SamplingParams();
-        samplingArgs.ApplyTo(sampling);
-        effectiveSampling.Temperature = sampling.Temperature;
-        effectiveSampling.TopK = sampling.TopK;
-        effectiveSampling.TopP = sampling.TopP;
-        effectiveSampling.MinP = sampling.MinP;
-        effectiveSampling.RepeatPenalty = sampling.RepeatPenalty;
-        effectiveSampling.Seed = sampling.Seed;
-        effectiveSampling.MaxTokens = sampling.MaxTokens;
-        effectiveSampling.GrammarText = sampling.GrammarText;
-        effectiveSampling.JsonSchemaText = sampling.JsonSchemaText;
-        effectiveSampling.JsonFormat = sampling.JsonFormat;
-        effectiveSampling.StopSequences.AddRange(sampling.StopSequences);
-
-        ctxSize ??= mfCtx;
-        gpuLayers ??= mfGpu;
-        threads ??= mfTh;
+        // The Modelfile supplies the values that the options do not set. The sampling values follow after the load.
+        int? FromModelfile(string parameter) =>
+            entry.Parameters.TryGetValue(parameter, out var values) && int.TryParse(values.LastOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
+        ctxSize ??= FromModelfile("num_ctx");
+        gpuLayers ??= FromModelfile("num_gpu");
+        threads ??= FromModelfile("num_thread");
         systemPrompt ??= entry.SystemPrompt;
 
         using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache);
-        if (samplingPreset != null)
-            effectiveSampling = samplingPreset.CreateFor(loaded);
+        var sampling = samplingPreset.CreateFor(loaded);
         if (verbose)
             Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
 
@@ -244,7 +221,7 @@ public static class OllamaCommandHandler
                 ? cliPrompt
                 : string.IsNullOrEmpty(cliPrompt) ? pipedStdin : $"{cliPrompt}\n{pipedStdin}";
 
-            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, effectiveSampling, raw, lookup, think, hideThinking, ct);
+            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, sampling, raw, lookup, think, hideThinking, ct);
             Console.WriteLine();
             if (verbose) PrintOllamaVerboseStats(res);
             return 0;
@@ -255,7 +232,7 @@ public static class OllamaCommandHandler
         var activeModel = loaded;
         var activeSystem = systemPrompt;
         var activeTemplate = entry.Template;
-        var activeSampling = effectiveSampling;
+        var activeSampling = sampling;
         var keepHistory = !string.Equals(Environment.GetEnvironmentVariable("OLLAMA_NOHISTORY"), "1", StringComparison.Ordinal);
 
         Console.Error.WriteLine($"Running {activeModel.Entry.Name} ({activeModel.Engine.PlacementDescription}, ctx={activeModel.ContextLength})");
@@ -323,8 +300,7 @@ public static class OllamaCommandHandler
                         history.Clear();
                         activeSystem = newEntry.SystemPrompt;
                         activeTemplate = newEntry.Template;
-                        if (samplingPreset != null)
-                            activeSampling = samplingPreset.CreateFor(activeModel);
+                        activeSampling = samplingPreset.CreateFor(activeModel);
                         Console.Error.WriteLine($"Loaded model '{newEntry.Name}' ({activeModel.Engine.PlacementDescription})");
                         continue;
                     }
@@ -817,7 +793,7 @@ public static class OllamaCommandHandler
         var parts = arg.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return;
 
-        // Record the value too: with --compat, /load makes new sampling values for the new model.
+        // Record the value too, because /load makes new sampling values for the new model.
         void Set<T>(T value, Action<SamplingParams, T> assign)
         {
             assign(sampling, value);
@@ -890,8 +866,7 @@ public static class OllamaCommandHandler
         Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
         PrintKvCacheHelp();
-        PrintSamplingPresetHelp("request, option such as --temp");
-        Console.WriteLine("          Without --compat, sampling options have no effect here: set the values in each request.");
+        PrintSamplingHelp("field of the request, option such as --temp");
         Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_NUM_PARALLEL, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE, OLLAMA_ORIGINS");
     }
 
@@ -902,11 +877,12 @@ public static class OllamaCommandHandler
         Console.WriteLine("          Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat. The Vulkan backend always uses f32.");
     }
 
-    /// <summary>Explain the sampling defaults of --compat in the short help of run and serve/server.</summary>
-    private static void PrintSamplingPresetHelp(string firstSources)
+    /// <summary>Explain the sources of the sampling values in the short help of run and serve/server.</summary>
+    private static void PrintSamplingHelp(string firstSources)
     {
-        Console.WriteLine("Sampling: --compat also selects the defaults of the other tool: repeat penalty 1.0, and for ollama top_p 0.9 and min_p 0.");
-        Console.WriteLine($"          With --compat, the priority is: {firstSources}, Modelfile, GGUF file, then these defaults.");
+        Console.WriteLine($"Sampling: the priority is: {firstSources}, Modelfile, then the defaults: temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat penalty 1.1.");
+        Console.WriteLine("          --compat selects the defaults of the other tool: repeat penalty 1.0, and for ollama top_p 0.9 and min_p 0.");
+        Console.WriteLine("          It also uses the sampling values in the GGUF file. They have priority over the defaults, but not over the Modelfile.");
     }
 
     internal static void PrintCliPullProgress(PullProgress p)

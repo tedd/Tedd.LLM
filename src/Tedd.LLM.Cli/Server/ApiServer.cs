@@ -9,6 +9,7 @@ using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
 using Tedd.LLM.Cli.Templates;
+using Tedd.LLM.Model;
 
 namespace Tedd.LLM.Cli.Server;
 
@@ -39,8 +40,8 @@ public sealed class ApiServer : IAsyncDisposable
     /// <summary>Draft repeated text by n-gram lookup (see <see cref="GenerationRequest.Lookup"/>).</summary>
     public bool Lookup { get; init; } = true;
 
-    /// <summary>Sampling defaults of --compat for the values that a request does not contain, or null for the defaults of Tedd.LLM.</summary>
-    public SamplingPreset SamplingPreset { get; init; }
+    /// <summary>Supplies the sampling values that a request does not contain.</summary>
+    public SamplingPreset SamplingPreset { get; init; } = new(LlmCompatibility.None, new SamplingArguments());
 
     public ApiServer(ModelManager manager, string host, int port, string apiKey = null, bool verbose = false)
     {
@@ -320,11 +321,10 @@ public sealed class ApiServer : IAsyncDisposable
             return;
         }
 
-        var (sampling, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
+        var (_, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
 
-        // Apply Modelfile defaults underneath request options.
-        var effectiveSampling = MergeModelDefaults(loaded, root, sampling);
+        var effectiveSampling = ParseOllamaOptions(root, CreateDefaultSampling(loaded)).Sampling;
         ApplyOllamaFormat(root, effectiveSampling);
 
         // Preload-only request: empty prompt.
@@ -454,7 +454,7 @@ public sealed class ApiServer : IAsyncDisposable
             return;
         }
 
-        var (sampling, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
+        var (_, numCtx, numGpu, numThread, numBatch) = ParseOllamaOptions(root, null);
         var loaded = _manager.GetOrLoad(modelName, out var freshlyLoaded, numCtx, numGpu, numThread, keepAlive);
 
         if (messages.Count == 0)
@@ -471,7 +471,7 @@ public sealed class ApiServer : IAsyncDisposable
             return;
         }
 
-        var effectiveSampling = MergeModelDefaults(loaded, root, sampling);
+        var effectiveSampling = ParseOllamaOptions(root, CreateDefaultSampling(loaded)).Sampling;
         ApplyOllamaFormat(root, effectiveSampling);
 
         var allMessages = new List<ChatMessage>(loaded.Entry.Messages.Count + messages.Count);
@@ -1145,22 +1145,8 @@ public sealed class ApiServer : IAsyncDisposable
         return (s, numCtx, numGpu, numThread, numBatch);
     }
 
-    private SamplingParams MergeModelDefaults(LoadedModel loaded, JsonElement requestRoot, SamplingParams requestSampling)
-    {
-        if (SamplingPreset == null && loaded.Entry.Parameters.Count == 0)
-            return requestSampling;
-
-        var merged = CreateDefaultSampling(loaded);
-        if (SamplingPreset == null)
-            ParsedModelfile.ApplySampling(loaded.Entry.Parameters, merged);
-
-        // Re-apply explicit request options over Modelfile defaults.
-        var (finalSampling, _, _, _, _) = ParseOllamaOptions(requestRoot, merged);
-        return finalSampling;
-    }
-
-    /// <summary>Sampling values of a request that contains none. Without a preset, they do not include the values of the Modelfile.</summary>
-    private SamplingParams CreateDefaultSampling(LoadedModel loaded) => SamplingPreset?.CreateFor(loaded) ?? new SamplingParams();
+    /// <summary>Sampling values of a request that contains none.</summary>
+    private SamplingParams CreateDefaultSampling(LoadedModel loaded) => SamplingPreset.CreateFor(loaded);
 
     /// <summary>Set the output format of a request: a JSON schema, or any JSON. It replaces the grammar and the format of the server options. A grammar in the same request has priority, so read it after this.</summary>
     private static void SetOutputFormat(SamplingParams s, string schema, bool anyJson = false) =>
@@ -1175,29 +1161,11 @@ public sealed class ApiServer : IAsyncDisposable
             SetOutputFormat(s, fmt.GetRawText());
     }
 
-    private SamplingParams ParseOpenAiSampling(JsonElement root, SamplingParams s)
+    // The options and the Modelfile can set each value, so a request must be able to replace each value, also those that the OpenAI API does not have. llama-server does the same.
+    private static SamplingParams ParseOpenAiSampling(JsonElement root, SamplingParams s)
     {
-        if (SamplingPreset != null)
-        {
-            // The options, the Modelfile and the GGUF file can set each value, so a request must be able to replace each value, as in llama-server.
-            ParseLlamaServerSampling(root, s);
-            if (TryGetInt(root, "max_completion_tokens", out var limit)) s.MaxTokens = limit;
-            return s;
-        }
-
-        if (TryGetFloat(root, "temperature", out var temp)) s.Temperature = temp;
-        if (TryGetFloat(root, "top_p", out var topP)) s.TopP = topP;
-        if (TryGetInt(root, "top_k", out var topK)) s.TopK = topK;
-        if (TryGetFloat(root, "min_p", out var minP)) s.MinP = minP;
-        if (TryGetFloat(root, "presence_penalty", out var pp)) s.PresencePenalty = pp;
-        if (TryGetFloat(root, "frequency_penalty", out var fp)) s.FrequencyPenalty = fp;
-        if (TryGetFloat(root, "repeat_penalty", out var rp)) s.RepeatPenalty = rp;
-        if (TryGetLong(root, "seed", out var seed)) s.Seed = seed;
-        if (TryGetInt(root, "max_completion_tokens", out var mct)) s.MaxTokens = mct;
-        else if (TryGetInt(root, "max_tokens", out var mt)) s.MaxTokens = mt;
-        var grammar = GetString(root, "grammar");
-        if (!string.IsNullOrWhiteSpace(grammar)) s.GrammarText = grammar;
-        ReadStopSequences(root, "stop", s.StopSequences);
+        ParseLlamaServerSampling(root, s);
+        if (TryGetInt(root, "max_completion_tokens", out var limit)) s.MaxTokens = limit;
         return s;
     }
 

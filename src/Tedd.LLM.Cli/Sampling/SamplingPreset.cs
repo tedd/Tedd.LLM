@@ -1,6 +1,6 @@
-// Purpose: sampling defaults of --compat for the commands that generate text (llama-cli mode, run, serve/server).
-// Responsibilities: hold the default values of Ollama and llama.cpp, read the sampling values in a GGUF file, and apply the priority option > Modelfile > GGUF file > preset.
-// Design intent: a GGUF file and a Modelfile contain values for one model, so the values are made for each model. "--compat none" has no preset, and each command then keeps its own defaults.
+// Purpose: sampling values for the commands that generate text (llama-cli mode, run, serve/server).
+// Responsibilities: hold the defaults of Tedd.LLM and, for --compat, of Ollama and llama.cpp, read the sampling values in a GGUF file, and apply the priority option > Modelfile > GGUF file > default.
+// Design intent: a GGUF file and a Modelfile contain values for one model, so the values are made for each model. Without --compat, the values in the GGUF file are not used.
 using System.Globalization;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
@@ -21,23 +21,12 @@ public sealed class SamplingArguments
     }
 }
 
-/// <summary>Sampling defaults of another tool. They set values only: the order of the samplers and the random generator stay those of Tedd.LLM.</summary>
-public sealed class SamplingPreset
+/// <summary>Sampling defaults of Tedd.LLM or, with --compat, of another tool. They set values only: the order of the samplers and the random generator stay those of Tedd.LLM.</summary>
+/// <param name="compatibility">The tool that supplies the defaults.</param>
+/// <param name="arguments">The options of the command. It can get more values later.</param>
+public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArguments arguments)
 {
-    private readonly LlmCompatibility _compatibility;
-    private readonly SamplingArguments _arguments;
-
-    private SamplingPreset(LlmCompatibility compatibility, SamplingArguments arguments)
-    {
-        _compatibility = compatibility;
-        _arguments = arguments;
-    }
-
-    /// <summary>Get the preset of --compat, or null for "none". <paramref name="arguments"/> can get more values later.</summary>
-    public static SamplingPreset Create(LlmCompatibility compatibility, SamplingArguments arguments) =>
-        compatibility == LlmCompatibility.None ? null : new SamplingPreset(compatibility, arguments);
-
-    /// <summary>Make the sampling values for a model. Each source replaces the values of the one before it: preset, GGUF file, Modelfile, options. The fields of a request come after these. Stop sequences add up.</summary>
+    /// <summary>Make the sampling values for a model. Each source replaces the values of the one before it: defaults, GGUF file (only with --compat), Modelfile, options. The fields of a request come after these. Stop sequences add up.</summary>
     public SamplingParams CreateFor(LoadedModel model)
     {
         var sampling = CreateFor(model.Weights.File.Metadata, model.Entry.Parameters);
@@ -48,16 +37,17 @@ public sealed class SamplingPreset
     internal SamplingParams CreateFor(IReadOnlyDictionary<string, object> gguf, Dictionary<string, List<string>> modelfile)
     {
         var sampling = CreateDefaults();
-        ApplyGguf(gguf, sampling);
+        if (compatibility != LlmCompatibility.None) ApplyGguf(gguf, sampling);
         ParsedModelfile.ApplySampling(modelfile, sampling);
-        _arguments.ApplyTo(sampling);
+        arguments.ApplyTo(sampling);
         return sampling;
     }
 
     // Ollama v0.40.21: DefaultOptions in api/types.go. llama.cpp b13554: common_params_sampling in common/common.h.
     private SamplingParams CreateDefaults()
     {
-        var ollama = _compatibility == LlmCompatibility.Ollama;
+        if (compatibility == LlmCompatibility.None) return new SamplingParams();
+        var ollama = compatibility == LlmCompatibility.Ollama;
         return new SamplingParams
         {
             Temperature = 0.8f,
@@ -88,7 +78,7 @@ public sealed class SamplingPreset
         if (TryGet("mirostat_tau", out value)) s.MirostatTau = (float)value;
         if (TryGet("mirostat_eta", out value)) s.MirostatEta = (float)value;
 
-        if (_compatibility != LlmCompatibility.Ollama) return;
+        if (compatibility != LlmCompatibility.Ollama) return;
         if (TryGet("typ_p", out value)) s.TypicalP = (float)value;
         if (TryGet("penalty_present", out value)) s.PresencePenalty = (float)value;
         if (TryGet("penalty_freq", out value)) s.FrequencyPenalty = (float)value;
