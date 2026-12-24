@@ -274,6 +274,7 @@ public sealed unsafe class KvCacheTypeTests
     [InlineData("qwen2")]
     [InlineData("qwen3")]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     [InlineData("gemma4")]
     public void F16EngineKeepsRoundedRowsThroughEverySequenceOperation(string arch)

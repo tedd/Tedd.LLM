@@ -325,7 +325,7 @@ public sealed unsafe class SmallBatchDecodeTests
     public static TheoryData<string, GgmlType> Models()
     {
         var data = new TheoryData<string, GgmlType>();
-        foreach (var arch in new[] { "llama", "qwen2", "qwen3", "qwen35", "lfm2", "gemma4" }) { data.Add(arch, GgmlType.F32); data.Add(arch, GgmlType.Q4_K); data.Add(arch, GgmlType.Q8_0); }
+        foreach (var arch in new[] { "llama", "qwen2", "qwen3", "qwen35", "qwen35-equal", "lfm2", "gemma4" }) { data.Add(arch, GgmlType.F32); data.Add(arch, GgmlType.Q4_K); data.Add(arch, GgmlType.Q8_0); }
         foreach (var type in SyntheticWeights.AllTypes)
             if (type is not (GgmlType.F32 or GgmlType.Q4_K or GgmlType.Q8_0)) data.Add("qwen3", type);
         return data;
@@ -469,6 +469,7 @@ public sealed unsafe class SmallBatchDecodeTests
     [InlineData("llama")]
     [InlineData("qwen3")]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     [InlineData("gemma4")]
     public void LargeLockstepBatchAgreesWithSingleTokenDecode(string arch)

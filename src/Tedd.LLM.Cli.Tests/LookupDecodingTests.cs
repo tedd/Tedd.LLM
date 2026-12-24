@@ -58,7 +58,7 @@ public sealed class LookupDecodingTests
     public static TheoryData<string, string> Samplers()
     {
         var data = new TheoryData<string, string>();
-        foreach (var arch in (string[])[null, "qwen35", "lfm2"])
+        foreach (var arch in (string[])[null, "qwen35", "qwen35-equal", "lfm2"])
             foreach (var sampler in (string[])["greedy", "penalties", "seeded", "seeded-penalties", "mirostat", "grammar", "seeded-grammar", "stop", "short", "until-full"])
                 data.Add(sampler, arch);
         return data;

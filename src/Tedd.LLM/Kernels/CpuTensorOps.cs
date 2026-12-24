@@ -2542,7 +2542,7 @@ public static unsafe partial class CpuTensorOps
     {
         public float* ConvOutBatch, ZBatch, AlphaBatch, BetaBatch, SsmA, DtBias, SsmNormW, SsmState, AttnOutBatch;
         public float* QkvBatch, ConvState, ConvWeight; // Input of the fused convolution. ConvWeight is null when ConvOutBatch holds the convolved rows.
-        public float* OldConvState, OldSsmState;       // The states before the first token. Usually the same memory as the new ones.
+        public required float* OldConvState, OldSsmState; // The states before the first token. Usually the same memory as the new ones.
         public int NKHeads, NVHeads, HeadDim, NTok, KnownTokens;
         public float RmsEps, Scale;
         public RecurrentSavePoint* SavePoints; // In ascending order. The head workers copy the matrices; the caller has copied the Conv1D history. Null: UnitSavePoints.
@@ -3362,9 +3362,9 @@ public static unsafe partial class CpuTensorOps
         {
             tasks[b] = new GdnBatchTask
             {
-                QkvBatch = qkvBatch + (long)b * convDim, ConvState = states[b].Conv, ConvWeight = convWeight, ZBatch = zBatch + (long)b * valDim,
+                QkvBatch = qkvBatch + (long)b * convDim, ConvState = states[b].Conv, OldConvState = states[b].Conv, ConvWeight = convWeight, ZBatch = zBatch + (long)b * valDim,
                 AlphaBatch = alphaBatch + (long)b * nVHeads, BetaBatch = betaBatch + (long)b * nVHeads,
-                SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = states[b].Ssm, AttnOutBatch = attnOutBatch + (long)b * valDim,
+                SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = states[b].Ssm, OldSsmState = states[b].Ssm, AttnOutBatch = attnOutBatch + (long)b * valDim,
                 NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = 1,
                 RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim)
             };
@@ -3447,7 +3447,8 @@ public static unsafe partial class CpuTensorOps
         var task = new GdnBatchTask
         {
             ConvOutBatch = convOutBatch, ZBatch = zBatch, AlphaBatch = alphaBatch, BetaBatch = betaBatch,
-            SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch, OldSsmState = oldSsmState == null ? ssmState : oldSsmState,
+            SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch,
+            OldConvState = null, OldSsmState = oldSsmState == null ? ssmState : oldSsmState, // The convolution is complete.
             NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok, KnownTokens = knownTokens,
             RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
             SavePoints = savePoints, SavePointCount = savePointCount

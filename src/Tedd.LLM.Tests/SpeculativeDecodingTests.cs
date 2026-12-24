@@ -284,6 +284,7 @@ public sealed class SpeculativeDecoderTests
     [Theory]
     [InlineData("llama")]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public void PassesOfTheCallerAndOfTheDecoderCanAlternate(string arch) => WithModel(arch, GgmlType.Q4_K, engine =>
     {
@@ -366,7 +367,7 @@ public sealed class SpeculativeDecoderTests
     public static TheoryData<string, GgmlType> Models() => new()
     {
         { "llama", GgmlType.F32 }, { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q4_K }, { "qwen3", GgmlType.Q6_K }, { "gemma4", GgmlType.Q4_K },
-        { "qwen35", GgmlType.F32 }, { "qwen35", GgmlType.Q4_K }, { "lfm2", GgmlType.Q8_0 }, { "lfm2", GgmlType.Q4_K }
+        { "qwen35", GgmlType.F32 }, { "qwen35", GgmlType.Q4_K }, { "qwen35-equal", GgmlType.F32 }, { "qwen35-equal", GgmlType.Q4_K }, { "lfm2", GgmlType.Q8_0 }, { "lfm2", GgmlType.Q4_K }
     };
 
     [Theory]
@@ -437,6 +438,7 @@ public sealed class SpeculativeDecoderTests
     [Theory]
     [InlineData("llama")]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public void AFailedPassDoesNotChangeTheSequence(string arch) => WithModel(arch, GgmlType.F32, engine =>
     {
@@ -466,7 +468,9 @@ public sealed class SpeculativeDecoderTests
     /// <summary>Wrong drafts in successive passes: the state of the sequence gets older with each pass, until the space of the log is too small for drafts.</summary>
     [Theory]
     [InlineData("qwen35", GgmlType.F32)]
+    [InlineData("qwen35-equal", GgmlType.F32)]
     [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("qwen35-equal", GgmlType.Q8_0)]
     [InlineData("lfm2", GgmlType.F32)]
     public void ManyWrongDraftsInSuccession(string arch, GgmlType type) => WithModel(arch, type, engine =>
     {
@@ -512,6 +516,7 @@ public sealed class SpeculativeDecoderTests
 
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public void SequencesWithDraftsDoNotShareTheirStates(string arch) => WithModel(arch, GgmlType.F32, engine =>
     {
@@ -552,8 +557,11 @@ public sealed class SpeculativeDecoderTests
     /// <summary>The server ends a generation while the prompt of another one is evaluated, which can save states between two tokens.</summary>
     [Theory]
     [InlineData("qwen35", GgmlType.F32)]
+    [InlineData("qwen35-equal", GgmlType.F32)]
     [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("qwen35-equal", GgmlType.Q8_0)]
     [InlineData("qwen35", GgmlType.Q4_K)]
+    [InlineData("qwen35-equal", GgmlType.Q4_K)]
     [InlineData("lfm2", GgmlType.Q8_0)]
     public void AGenerationCanEndDuringAPassThatSavesStates(string arch, GgmlType type) => WithModel(arch, type, engine =>
     {
@@ -605,6 +613,7 @@ public sealed class SpeculativeDecoderTests
     /// <summary>A pass that finds the pool busy uses other kernels. Thus the end of a generation must not use the pool while another generation can run.</summary>
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public void TheEndOfAGenerationDoesNotUseTheWorkerPool(string arch) => WithModel(arch, GgmlType.F32, engine =>
     {

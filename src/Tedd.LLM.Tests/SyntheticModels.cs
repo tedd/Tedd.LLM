@@ -62,12 +62,15 @@ public sealed partial class ArchitectureAndVulkanParityTests
     /// Write a random model. With a <paramref name="matrixType"/> other than F32, the model is wide enough for 256-column blocks, and every matrix with such rows
     /// has random blocks of that type.
     /// </summary>
+    /// <param name="arch">The architecture. "qwen35" has 2 K heads and 4 V heads in each DeltaNet, and "qwen35-equal" has 4 of both, as Qwen3.5-0.8B. The two use different kernels.</param>
     /// <param name="repeats">Repeats the layer pattern. With 1, the only attention layer of qwen35 and lfm2 is the last layer.</param>
     /// <param name="vocab">Number of tokens. The names of the tokens from 30 are "t" and their number.</param>
     /// <param name="metadata">More metadata: strings, floats and booleans. The keys must not be in the model already.</param>
     internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1, int vocab = 64,
         (string Key, object Value)[] metadata = null, (string Name, int Count)? extraTensor = null)
     {
+        var ssmKeyHeads = arch == "qwen35-equal" ? 4 : 2;
+        if (arch == "qwen35-equal") arch = "qwen35";
         var wide = matrixType != GgmlType.F32;
         var embd = wide ? 256 : arch == "qwen35" ? 128 : 64;
         var ff = wide ? 512 : arch == "qwen35" ? 256 : 128;
@@ -141,8 +144,8 @@ public sealed partial class ArchitectureAndVulkanParityTests
 
             if (arch == "qwen35" && ((il + 1) % 4) != 0)
             {
-                const int ssmState = 64, nK = 2, nV = 4, convK = 4;
-                var convDim = ssmState * nK * 2 + ssmState * nV;
+                const int ssmState = 64, nV = 4, convK = 4;
+                var convDim = ssmState * ssmKeyHeads * 2 + ssmState * nV;
                 var valDim = ssmState * nV;
                 AddT(p + "attn_qkv.weight", 0.2f, embd, convDim);
                 AddT(p + "attn_gate.weight", 0.2f, embd, valDim);
@@ -245,7 +248,7 @@ public sealed partial class ArchitectureAndVulkanParityTests
             KvU32("qwen35.full_attention_interval", 4);
             KvU32("qwen35.ssm.conv_kernel", 4);
             KvU32("qwen35.ssm.state_size", 64);
-            KvU32("qwen35.ssm.group_count", 2);
+            KvU32("qwen35.ssm.group_count", (uint)ssmKeyHeads);
             KvU32("qwen35.ssm.time_step_rank", 4);
             KvU32("qwen35.ssm.inner_size", 256);
         }

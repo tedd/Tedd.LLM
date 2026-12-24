@@ -75,7 +75,9 @@ public sealed class RecurrentCacheTests
 
     [Theory]
     [InlineData("qwen35", GgmlType.F32)]
+    [InlineData("qwen35-equal", GgmlType.F32)]
     [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("qwen35-equal", GgmlType.Q8_0)]
     [InlineData("lfm2", GgmlType.F32)]
     [InlineData("lfm2", GgmlType.Q4_K)]
     public Task AChangedReplyKeepsTheRestOfTheConversation(string arch, GgmlType type) => WithModelsAsync(arch, type, async (model, reference) =>
@@ -98,6 +100,7 @@ public sealed class RecurrentCacheTests
 
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public Task AReplyThatIsSentBackUnchangedIsNotEvaluatedAgain(string arch) => WithModelsAsync(arch, GgmlType.F32, async (model, reference) =>
     {
@@ -114,6 +117,7 @@ public sealed class RecurrentCacheTests
 
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public Task ConversationsShareTheStateAfterTheSystemPrompt(string arch) => WithModelsAsync(arch, GgmlType.F32, async (model, reference) =>
     {
@@ -133,6 +137,7 @@ public sealed class RecurrentCacheTests
 
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public Task ThePositionWherePromptsDifferIsLearned(string arch) => WithModelsAsync(arch, GgmlType.F32, async (model, reference) =>
     {
@@ -150,6 +155,7 @@ public sealed class RecurrentCacheTests
 
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     public Task AFailedGenerationKeepsOnlyTheSavedStates(string arch) => WithModelsAsync(arch, GgmlType.F32, async (model, reference) =>
     {
@@ -170,6 +176,7 @@ public sealed class RecurrentCacheTests
 
     [Theory]
     [InlineData("qwen35", GgmlType.F32)]
+    [InlineData("qwen35-equal", GgmlType.F32)]
     [InlineData("lfm2", GgmlType.Q8_0)]
     public Task SimultaneousConversationsAreIdenticalToSeparateOnes(string arch, GgmlType type) => WithModelsAsync(arch, type, async (model, reference) =>
     {

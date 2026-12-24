@@ -423,6 +423,7 @@ public sealed unsafe class WorkerPoolUnitTests : IDisposable
     [InlineData("llama", GgmlType.Q4_K)]
     [InlineData("qwen3", GgmlType.Q8_0)]
     [InlineData("qwen35", GgmlType.Q4_K)]
+    [InlineData("qwen35-equal", GgmlType.Q4_K)]
     [InlineData("lfm2", GgmlType.Q6_K)]
     [InlineData("gemma4", GgmlType.Q4_K)]
     public void LateWorkersDoNotChangeTheBitsOfAModel(string arch, GgmlType type)

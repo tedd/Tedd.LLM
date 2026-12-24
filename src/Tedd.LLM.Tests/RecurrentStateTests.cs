@@ -60,6 +60,7 @@ public sealed class RecurrentStateTests
 
     [Theory]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("lfm2")]
     [InlineData("llama")] // No recurrent layer: a saved state is only a position.
     public void ASequenceContinuesFromEachSavedState(string arch) => WithModel(arch, GgmlType.F32, 2, weights =>
@@ -102,7 +103,9 @@ public sealed class RecurrentStateTests
 
     [Theory]
     [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("qwen35-equal", GgmlType.Q8_0)]
     [InlineData("qwen35", GgmlType.Q4_K)]
+    [InlineData("qwen35-equal", GgmlType.Q4_K)]
     [InlineData("lfm2", GgmlType.Q8_0)]
     [InlineData("lfm2", GgmlType.Q4_K)]
     public void AlignedSavePointsKeepTheBitsOfOnePass(string arch, GgmlType type) => WithModel(arch, type, 2, weights =>
@@ -127,6 +130,7 @@ public sealed class RecurrentStateTests
 
     [Theory]
     [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("qwen35-equal", GgmlType.Q8_0)]
     [InlineData("lfm2", GgmlType.Q8_0)]
     public void SmallBatchesSaveTheBitsOfTokenByTokenDecode(string arch, GgmlType type) => WithModel(arch, type, 1, weights =>
     {
@@ -173,9 +177,11 @@ public sealed class RecurrentStateTests
 
     [Theory]
     [InlineData("qwen35", false)]
+    [InlineData("qwen35-equal", false)]
     [InlineData("lfm2", false)]
     [InlineData("qwen3", false)]
     [InlineData("qwen35", true)]
+    [InlineData("qwen35-equal", true)]
     [InlineData("lfm2", true)]
     [InlineData("qwen3", true)]
     public void ACheckpointRestoresTheRecurrentLayers(string arch, bool gpu) => WithModel(arch, GgmlType.F32, 2, weights =>

@@ -85,6 +85,7 @@ public sealed class LogitSelectionTests
     [Theory]
     [InlineData("qwen3")]
     [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
     [InlineData("gemma4")]
     public Task GenerationsAreIdenticalBeforeAndAfterTheSketch(string arch) => WithFileAsync(arch, 8192 + 40, async (dir, path) =>
     {
