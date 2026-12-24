@@ -15,15 +15,15 @@
     "runs": 3
   },
   "cpuMethod": {
+    "measuredAt": "2026-12-24",
+    "commit": "2ee690a",
+    "versions": "llama.cpp build 13554 (765f2807b), Ollama 0.40.21",
     "rounds": 8,
     "statistic": "median of 8 process means; Std is the standard deviation over the 8 rounds",
-    "order": "engines interleaved and rotated in each round, on a desktop in normal use",
+    "order": "engines interleaved in random order in each round, on a computer with almost no other load",
+    "settings": "tedd-llm bench and llama-bench: default KV cache types (f32 and f16), all logits calculated, no drafts. Ollama: /api/generate with num_ctx 4096",
     "teddDecodeSpeedup": "geometric mean of the per-round decode ratio tedd-cpu / engine, with 95% confidence interval",
-    "confirmation": {
-      "design": "20 separate alternating pairs, tedd-cpu vs llama-bench-cpu, decode",
-      "smollm2-360m": { "geomean": 1.243, "ci95": [1.117, 1.384] },
-      "qwen3-0.6b": { "geomean": 1.01, "ci95": [0.928, 1.1] }
-    }
+    "llamasharp": "measured 2026-12-22 on the same computer in normal use, thus not directly comparable"
   },
   "models": [
     {
@@ -129,11 +129,11 @@
           "label": "Tedd.LLM \u00b7 CPU (C#)",
           "device": "CPU AVX2/FMA (16d/16b threads)",
           "precision": "Q4_K_M",
-          "prefill": 1126.8,
-          "prefillStd": 221.5,
-          "decode": 113.4,
-          "decodeStd": 23.9,
-          "msPerTok": 8.82,
+          "prefill": 2054.1,
+          "prefillStd": 45.1,
+          "decode": 139.8,
+          "decodeStd": 1.1,
+          "msPerTok": 7.16,
           "ours": true
         },
         {
@@ -141,12 +141,12 @@
           "label": "Ollama \u00b7 CPU",
           "device": "Ollama CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 550.6,
-          "prefillStd": 28.4,
-          "decode": 97.1,
-          "decodeStd": 11.7,
-          "msPerTok": 10.30,
-          "teddDecodeSpeedup": { "geomean": 1.134, "ci95": [1.022, 1.258] },
+          "prefill": 567.6,
+          "prefillStd": 8.8,
+          "decode": 107.9,
+          "decodeStd": 3.6,
+          "msPerTok": 9.27,
+          "teddDecodeSpeedup": { "geomean": 1.303, "ci95": [1.264, 1.343] },
           "ours": false
         },
         {
@@ -154,12 +154,12 @@
           "label": "llama.cpp CLI \u00b7 CPU",
           "device": "llama.cpp CLI CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 614.4,
-          "prefillStd": 133.4,
-          "decode": 95.2,
-          "decodeStd": 21.1,
-          "msPerTok": 10.50,
-          "teddDecodeSpeedup": { "geomean": 1.196, "ci95": [0.943, 1.517] },
+          "prefill": 635.8,
+          "prefillStd": 3.4,
+          "decode": 117.0,
+          "decodeStd": 4.1,
+          "msPerTok": 8.55,
+          "teddDecodeSpeedup": { "geomean": 1.214, "ci95": [1.181, 1.249] },
           "ours": false
         },
         {
@@ -172,7 +172,7 @@
           "decode": 92.8,
           "decodeStd": 14.6,
           "msPerTok": 10.78,
-          "teddDecodeSpeedup": { "geomean": 1.207, "ci95": [1.078, 1.35] },
+          "measuredAt": "2026-12-22",
           "ours": false
         }
       ]
@@ -280,11 +280,11 @@
           "label": "Tedd.LLM \u00b7 CPU (C#)",
           "device": "CPU AVX2/FMA (16d/16b threads)",
           "precision": "Q4_K_M",
-          "prefill": 1065.0,
-          "prefillStd": 108.6,
-          "decode": 85.3,
-          "decodeStd": 8.8,
-          "msPerTok": 11.72,
+          "prefill": 1869.6,
+          "prefillStd": 37.0,
+          "decode": 98.1,
+          "decodeStd": 1.0,
+          "msPerTok": 10.19,
           "ours": true
         },
         {
@@ -292,12 +292,12 @@
           "label": "llama.cpp CLI \u00b7 CPU",
           "device": "llama.cpp CLI CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 577.0,
-          "prefillStd": 125.2,
-          "decode": 77.5,
-          "decodeStd": 17.1,
-          "msPerTok": 12.90,
-          "teddDecodeSpeedup": { "geomean": 1.28, "ci95": [1.009, 1.624] },
+          "prefill": 595.6,
+          "prefillStd": 2.8,
+          "decode": 89.0,
+          "decodeStd": 1.1,
+          "msPerTok": 11.24,
+          "teddDecodeSpeedup": { "geomean": 1.109, "ci95": [1.09, 1.128] },
           "ours": false
         },
         {
@@ -310,7 +310,7 @@
           "decode": 72.5,
           "decodeStd": 7.7,
           "msPerTok": 13.79,
-          "teddDecodeSpeedup": { "geomean": 1.154, "ci95": [1.059, 1.259] },
+          "measuredAt": "2026-12-22",
           "ours": false
         },
         {
@@ -318,12 +318,12 @@
           "label": "Ollama \u00b7 CPU",
           "device": "Ollama CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 509.3,
-          "prefillStd": 32.8,
-          "decode": 70.9,
-          "decodeStd": 10.4,
-          "msPerTok": 14.10,
-          "teddDecodeSpeedup": { "geomean": 1.283, "ci95": [1.096, 1.502] },
+          "prefill": 539.9,
+          "prefillStd": 11.3,
+          "decode": 81.7,
+          "decodeStd": 1.1,
+          "msPerTok": 12.25,
+          "teddDecodeSpeedup": { "geomean": 1.206, "ci95": [1.19, 1.222] },
           "ours": false
         }
       ]
@@ -431,11 +431,11 @@
           "label": "Tedd.LLM \u00b7 CPU (C#)",
           "device": "CPU AVX2/FMA (16d/16b threads)",
           "precision": "Q4_K_M",
-          "prefill": 1122.0,
-          "prefillStd": 131.1,
-          "decode": 73.9,
-          "decodeStd": 7.4,
-          "msPerTok": 13.53,
+          "prefill": 1558.2,
+          "prefillStd": 16.0,
+          "decode": 89.1,
+          "decodeStd": 3.5,
+          "msPerTok": 11.23,
           "ours": true
         },
         {
@@ -443,12 +443,12 @@
           "label": "llama.cpp CLI \u00b7 CPU",
           "device": "llama.cpp CLI CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 904.5,
-          "prefillStd": 217.6,
-          "decode": 68.6,
-          "decodeStd": 13.3,
-          "msPerTok": 14.58,
-          "teddDecodeSpeedup": { "geomean": 1.15, "ci95": [0.997, 1.325] },
+          "prefill": 1085.9,
+          "prefillStd": 16.6,
+          "decode": 85.6,
+          "decodeStd": 2.6,
+          "msPerTok": 11.69,
+          "teddDecodeSpeedup": { "geomean": 1.042, "ci95": [1.016, 1.069] },
           "ours": false
         },
         {
@@ -456,12 +456,12 @@
           "label": "Ollama \u00b7 CPU",
           "device": "Ollama CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 877.3,
-          "prefillStd": 102.0,
-          "decode": 63.9,
-          "decodeStd": 9.0,
-          "msPerTok": 15.65,
-          "teddDecodeSpeedup": { "geomean": 1.193, "ci95": [1.053, 1.352] },
+          "prefill": 1063.1,
+          "prefillStd": 20.6,
+          "decode": 76.6,
+          "decodeStd": 1.6,
+          "msPerTok": 13.06,
+          "teddDecodeSpeedup": { "geomean": 1.16, "ci95": [1.131, 1.19] },
           "ours": false
         },
         {
@@ -474,7 +474,7 @@
           "decode": 59.2,
           "decodeStd": 7.2,
           "msPerTok": 16.89,
-          "teddDecodeSpeedup": { "geomean": 1.276, "ci95": [1.142, 1.426] },
+          "measuredAt": "2026-12-22",
           "ours": false
         }
       ]
@@ -582,11 +582,11 @@
           "label": "Tedd.LLM \u00b7 CPU (C#)",
           "device": "CPU AVX2/FMA (16d/16b threads)",
           "precision": "Q4_K_M",
-          "prefill": 920.6,
-          "prefillStd": 86.8,
-          "decode": 56.5,
-          "decodeStd": 4.3,
-          "msPerTok": 17.70,
+          "prefill": 1262.1,
+          "prefillStd": 9.7,
+          "decode": 66.2,
+          "decodeStd": 0.4,
+          "msPerTok": 15.12,
           "ours": true
         },
         {
@@ -594,12 +594,12 @@
           "label": "llama.cpp CLI \u00b7 CPU",
           "device": "llama.cpp CLI CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 759.4,
-          "prefillStd": 82.2,
-          "decode": 49.9,
-          "decodeStd": 5.3,
-          "msPerTok": 20.04,
-          "teddDecodeSpeedup": { "geomean": 1.118, "ci95": [1.041, 1.2] },
+          "prefill": 803.9,
+          "prefillStd": 10.3,
+          "decode": 58.3,
+          "decodeStd": 0.8,
+          "msPerTok": 17.15,
+          "teddDecodeSpeedup": { "geomean": 1.138, "ci95": [1.123, 1.153] },
           "ours": false
         },
         {
@@ -607,12 +607,12 @@
           "label": "Ollama \u00b7 CPU",
           "device": "Ollama CPU (16t)",
           "precision": "Q4_K_M",
-          "prefill": 658.5,
-          "prefillStd": 60.4,
-          "decode": 49.8,
-          "decodeStd": 4.9,
-          "msPerTok": 20.08,
-          "teddDecodeSpeedup": { "geomean": 1.141, "ci95": [1.067, 1.222] },
+          "prefill": 749.5,
+          "prefillStd": 8.4,
+          "decode": 56.3,
+          "decodeStd": 0.7,
+          "msPerTok": 17.75,
+          "teddDecodeSpeedup": { "geomean": 1.176, "ci95": [1.159, 1.193] },
           "ours": false
         },
         {
@@ -625,7 +625,7 @@
           "decode": 41.1,
           "decodeStd": 4.5,
           "msPerTok": 24.33,
-          "teddDecodeSpeedup": { "geomean": 1.377, "ci95": [1.26, 1.505] },
+          "measuredAt": "2026-12-22",
           "ours": false
         }
       ]

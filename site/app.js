@@ -87,10 +87,10 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 12.9, prefill: 1213.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 113.4, prefill: 1126.8, ours: true },
-        { label: "Ollama · CPU", decode: 97.1, prefill: 550.6, ours: false },
-        { label: "llama.cpp CLI · CPU", decode: 95.2, prefill: 614.4, ours: false },
-        { label: "LLamaSharp · CPU", decode: 92.8, prefill: 600.8, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 139.8, prefill: 2054.1, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 117.0, prefill: 635.8, ours: false },
+        { label: "Ollama · CPU", decode: 107.9, prefill: 567.6, ours: false },
+        { label: "LLamaSharp · CPU (2026-12-22)", decode: 92.8, prefill: 600.8, ours: false }
       ]
     },
     "qwen25-0.5b": {
@@ -104,10 +104,10 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 21.2, prefill: 2130.1, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 85.3, prefill: 1065.0, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 77.5, prefill: 577.0, ours: false },
-        { label: "LLamaSharp · CPU", decode: 72.5, prefill: 556.4, ours: false },
-        { label: "Ollama · CPU", decode: 70.9, prefill: 509.3, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 98.1, prefill: 1869.6, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 89.0, prefill: 595.6, ours: false },
+        { label: "Ollama · CPU", decode: 81.7, prefill: 539.9, ours: false },
+        { label: "LLamaSharp · CPU (2026-12-22)", decode: 72.5, prefill: 556.4, ours: false }
       ]
     },
     "qwen3-0.6b": {
@@ -121,12 +121,12 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 14.7, prefill: 1059.5, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 73.9, prefill: 1122.0, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 68.6, prefill: 904.5, ours: false },
-        { label: "Ollama · CPU", decode: 63.9, prefill: 877.3, ours: false },
-        { label: "LLamaSharp · CPU", decode: 59.2, prefill: 777.0, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 89.1, prefill: 1558.2, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 85.6, prefill: 1085.9, ours: false },
+        { label: "Ollama · CPU", decode: 76.6, prefill: 1063.1, ours: false },
+        { label: "LLamaSharp · CPU (2026-12-22)", decode: 59.2, prefill: 777.0, ours: false }
       ],
-      cpuDecodeNote: "Within measurement noise: a 20-pair confirmation gave 1.01× (95% CI 0.93–1.10)."
+      cpuDecodeNote: "Mean ratio of the 8 rounds: 1.04× (95% CI 1.02–1.07)."
     },
     "qwen35-0.8b": {
       meta: "504.8 MiB · qwen35 Gated DeltaNet · 24 layers · pp=128, tg=64 · 32/32 native Vulkan parity",
@@ -139,10 +139,10 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · 4-bit (CUDA)", decode: 11.7, prefill: 747.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 56.5, prefill: 920.6, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 49.9, prefill: 759.4, ours: false },
-        { label: "Ollama · CPU", decode: 49.8, prefill: 658.5, ours: false },
-        { label: "LLamaSharp · CPU", decode: 41.1, prefill: 485.1, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 66.2, prefill: 1262.1, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 58.3, prefill: 803.9, ours: false },
+        { label: "Ollama · CPU", decode: 56.3, prefill: 749.5, ours: false },
+        { label: "LLamaSharp · CPU (2026-12-22)", decode: 41.1, prefill: 485.1, ours: false }
       ]
     }
   };
