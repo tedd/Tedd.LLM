@@ -123,15 +123,25 @@ public sealed class LlmWeights : IDisposable
             var pleNorm = Opt("per_layer_proj_norm.weight");
             var ropeFreqs = Opt("rope_freqs.weight");
 
-            var layers = new LlmLayerWeights[hparams.BlockCount];
-            for (var i = 0; i < hparams.BlockCount; i++)
+            // Newer files join two matrices with the same input into one, which has the rows of the first matrix and then those of the second.
+            (GgufTensorInfo First, GgufTensorInfo Second) Pair(string joined, string first, string second, long firstRows, long secondRows)
+            {
+                if (Opt(joined) is not { } both) return (Opt(first), Opt(second));
+                if (both.Ne1 != firstRows + secondRows) throw new InvalidDataException($"Tensor '{joined}' has {both.Ne1} rows, but the model needs {firstRows} + {secondRows}.");
+                return (both.Rows(0, firstRows), both.Rows(firstRows, secondRows));
+            }
+
+            LlmLayerWeights LoadBlock(int i)
             {
                 var p = $"blk.{i}.";
+                var values = (long)hparams.SsmStateSize * hparams.SsmTimeStepRank;
+                var (qkv, gate) = Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight", p + "attn_gate.weight", 2L * hparams.SsmStateSize * hparams.SsmGroupCount + values, values);
+                var (beta, alpha) = Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight", p + "ssm_alpha.weight", hparams.SsmTimeStepRank, hparams.SsmTimeStepRank);
                 var attnNorm = gguf.RequireTensor(p + "attn_norm.weight");
                 var ffnNorm = Opt(p + "ffn_norm.weight");
                 var attnPostNorm = Opt(p + "post_attention_norm.weight");
 
-                layers[i] = new LlmLayerWeights
+                return new LlmLayerWeights
                 {
                     Index = i,
                     AttnNorm = attnNorm,
@@ -150,13 +160,13 @@ public sealed class LlmWeights : IDisposable
                     FfnUp = gguf.RequireTensor(p + "ffn_up.weight"),
                     FfnDown = gguf.RequireTensor(p + "ffn_down.weight"),
                     FfnPostNorm = Opt(p + "post_ffw_norm.weight"),
-                    SsmQkv = Opt(p + "attn_qkv.weight"),
-                    SsmGate = Opt(p + "attn_gate.weight"),
+                    SsmQkv = qkv,
+                    SsmGate = gate,
                     SsmConv1d = Opt(p + "ssm_conv1d.weight"),
                     SsmDtBias = Opt(p + "ssm_dt.bias"),
                     SsmA = Opt(p + "ssm_a"),
-                    SsmAlpha = Opt(p + "ssm_alpha.weight"),
-                    SsmBeta = Opt(p + "ssm_beta.weight"),
+                    SsmAlpha = alpha,
+                    SsmBeta = beta,
                     SsmNorm = Opt(p + "ssm_norm.weight"),
                     SsmOut = Opt(p + "ssm_out.weight"),
                     ShortConvInProj = Opt(p + "shortconv.in_proj.weight"),
@@ -168,6 +178,9 @@ public sealed class LlmWeights : IDisposable
                     LayerOutputScale = Opt(p + "layer_output_scale.weight"),
                 };
             }
+
+            var layers = new LlmLayerWeights[hparams.BlockCount];
+            for (var i = 0; i < layers.Length; i++) layers[i] = LoadBlock(i);
 
             var tokenizer = Task.Run(() => LlmTokenizer.FromGguf(gguf));
             // The first text compiles the methods of the tokenizer, so that the first prompt does not wait for this.

@@ -70,7 +70,8 @@ public sealed partial class ArchitectureAndVulkanParityTests
     /// </summary>
     /// <param name="arch">
     /// The architecture. "qwen35" has 2 K heads and 4 V heads in each DeltaNet, and "qwen35-equal" has 4 of both, as Qwen3.5-0.8B. The two use different kernels.
-    /// With "-mtp" at the end, a block for multi-token prediction follows. All other weights are the same.
+    /// With "-mtp" at the end, a block for multi-token prediction follows. All other weights are the same. With "-joined" at the end, the matrices of the DeltaNet with the same
+    /// input are joined in pairs, as in the files of newer converters. The weights are the same if all matrices are FP32.
     /// </param>
     /// <param name="repeats">Repeats the layer pattern. With 1, the only attention layer of qwen35 and lfm2 is the last layer.</param>
     /// <param name="vocab">Number of tokens. The names of the tokens from 30 are "t" and their number.</param>
@@ -78,6 +79,8 @@ public sealed partial class ArchitectureAndVulkanParityTests
     internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1, int vocab = 64,
         (string Key, object Value)[] metadata = null, (string Name, int Count)? extraTensor = null)
     {
+        var joined = arch.EndsWith("-joined", StringComparison.Ordinal);
+        if (joined) arch = arch[..^7];
         var nextn = arch.EndsWith("-mtp", StringComparison.Ordinal) ? 1 : 0;
         if (nextn > 0) arch = arch[..^4];
         var ssmKeyHeads = arch == "qwen35-equal" ? 4 : 2;
@@ -234,6 +237,18 @@ public sealed partial class ArchitectureAndVulkanParityTests
             AddT(p + "nextn.shared_head_norm.weight", 1.0f, embd);
         }
         rng = modelRng;
+        for (var il = 0; joined && il < nLayers; il++)
+        {
+            Join($"blk.{il}.attn_qkv_gate.weight", $"blk.{il}.attn_qkv.weight", $"blk.{il}.attn_gate.weight");
+            Join($"blk.{il}.ssm_beta_alpha.weight", $"blk.{il}.ssm_beta.weight", $"blk.{il}.ssm_alpha.weight");
+        }
+        void Join(string name, string first, string second)
+        {
+            var (a, b) = (tensors.FindIndex(t => t.Name == first), tensors.FindIndex(t => t.Name == second));
+            if (a < 0) return;
+            tensors[a] = (name, [tensors[a].Dims[0], tensors[a].Dims[1] + tensors[b].Dims[1]], [.. tensors[a].Data, .. tensors[b].Data]);
+            tensors.RemoveAt(b);
+        }
 
         // Build metadata list
         var kvs = new List<Action<BinaryWriter>>();

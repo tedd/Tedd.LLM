@@ -58,6 +58,28 @@ public sealed class RecurrentStateTests
         }
     }
 
+    /// <summary>The DeltaNet of a newer file has [qkv | gate] and [beta | alpha] in one matrix each.</summary>
+    [Theory]
+    [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
+    public void JoinedMatricesAreTheSameModel(string arch)
+    {
+        float[][] logits = [[], []];
+        for (var i = 0; i < 2; i++)
+        {
+            WithModel(arch + (i == 0 ? "" : "-joined"), GgmlType.F32, 2, weights =>
+            {
+                Assert.Equal(i == 1, weights.File.TryGetTensor("blk.0.attn_qkv_gate.weight", out _));
+                Assert.Equal(i == 1, weights.File.TryGetTensor("blk.0.ssm_beta_alpha.weight", out _));
+                using var engine = new LlmEngine(weights, Context, 3, 3);
+                using var seq = engine.CreateSequence();
+                logits[i] = [.. Forward(engine, seq, RandomTokens(20, weights.Params.VocabSize, 5)), .. Forward(engine, seq, [7])];
+            });
+        }
+        Assert.Equal(logits[0], logits[1]);
+        Assert.True(logits[0].Max() > logits[0].Min());
+    }
+
     [Theory]
     [InlineData("qwen35")]
     [InlineData("qwen35-equal")]

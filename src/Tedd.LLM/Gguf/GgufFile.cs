@@ -71,6 +71,14 @@ public sealed unsafe class GgufTensorInfo
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte* GetRowPointer(long row) => DataPointer + row * RowBytes;
 
+    /// <summary>A part of the rows as a matrix of its own. It uses the same memory.</summary>
+    internal GgufTensorInfo Rows(long first, long count)
+    {
+        if (Ne2 != 1 || Ne3 != 1 || first < 0 || count <= 0 || first + count > Ne1)
+            throw new InvalidDataException($"Tensor '{Name}' has {RowCount} rows, thus it does not have the rows {first} to {first + count - 1}.");
+        return new GgufTensorInfo($"{Name}[{first}..{first + count}]", [Ne0, count], Type, DataOffset + first * RowBytes, count * RowBytes, RowBytes, GetRowPointer(first));
+    }
+
     /// <summary>Return a typed span view when <see cref="ByteLength"/> fits within 2 GiB.</summary>
     public ReadOnlySpan<byte> AsByteSpan()
     {
