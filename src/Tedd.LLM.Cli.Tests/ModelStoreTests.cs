@@ -3,6 +3,7 @@
 // Design intent: small stores in a new directory, without a server. An open file has the effect of a reader. Two tests repeat a race, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json.Nodes;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Gguf;
 using Xunit;
@@ -74,6 +75,42 @@ public sealed class ModelStoreTests
         Assert.Null(store.Resolve("rendered").Template);
         store.CreateFromModelfile("child", ModelfileParser.Parse("FROM plain\nRENDERER gemma4"));
         Assert.Null(store.Resolve("child").Template);
+    });
+
+    [Fact]
+    public void ThePlaceholderTemplateOfACopyFromAnEarlierVersionIsNotUsed() => WithStore((store, dir) =>
+    {
+        const string placeholder = "{{ .Prompt }}";
+        var weights = Path.GetFileName(Pull(store, dir, "plain"));
+        void Pulled(string name, string config) => store.SavePulledManifest(name, $$"""
+            {"schemaVersion":2,"config":{"digest":"{{AddBlob(store, Encoding.UTF8.GetBytes(config))}}"},"layers":[
+            {"mediaType":"application/vnd.ollama.image.template","digest":"{{AddBlob(store, "{{ .Prompt }}"u8.ToArray())}}"},
+            {"mediaType":"application/vnd.ollama.image.model","digest":"{{weights}}"}]}
+            """);
+        Pulled("rendered", """{"renderer":"gemma4"}""");
+        Pulled("other", "{}");
+        string Child(string modelfile, string template = placeholder, string name = "child")
+        {
+            store.CreateFromModelfile(name, ModelfileParser.Parse(modelfile));
+            var manifest = JsonNode.Parse(File.ReadAllText(ManifestOf(store, name)));
+            manifest["template"] = template; // The earlier version wrote the template of the parent.
+            File.WriteAllText(ManifestOf(store, name), manifest.ToJsonString());
+            return store.Resolve(name).Template;
+        }
+        Assert.Null(Child("FROM rendered\nSYSTEM x"));
+        Assert.Null(Child("FROM rendered", " " + placeholder + "\n"));
+        Assert.Null(Child("FROM child", name: "grandchild"));
+        Assert.Equal(placeholder, Child("FROM rendered\nTEMPLATE {{ .Prompt }}"));
+        Assert.Equal(placeholder, Child("FROM grandchild\nTEMPLATE {{ .Prompt }}"));
+        Assert.Equal("{{ .System }}{{ .Prompt }}", Child("FROM rendered", "{{ .System }}{{ .Prompt }}"));
+        Assert.Equal(placeholder, Child("FROM plain"));
+        Assert.Equal(placeholder, Child("FROM other"));
+        Assert.Equal(placeholder, Child("FROM other", name: "other")); // Its own parent
+        Assert.Null(Child("FROM rendered"));
+        File.WriteAllText(ManifestOf(store, "rendered"), "no JSON");
+        Assert.Equal(placeholder, store.Resolve("child").Template);
+        store.DeleteModel("rendered");
+        Assert.Equal(placeholder, store.Resolve("child").Template);
     });
 
     // ---- Names ----

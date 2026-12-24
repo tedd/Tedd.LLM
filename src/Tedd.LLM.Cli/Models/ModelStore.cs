@@ -821,7 +821,9 @@ public sealed class ModelStore
             }
         }
 
-        if (template != null && HasRenderer(root, el)) template = null; // Then the prompt gets the format that the GGUF file shows.
+        // With a renderer, the prompt gets the format that the GGUF file shows. An earlier version copied the placeholder of such a model to the models that were created from it.
+        if (template != null && (HasRenderer(root, el)
+            || template.Trim() == "{{ .Prompt }}" && modelfile != null && ModelfileParser.Parse(modelfile).Template == null && IsFromRendererModel(parentModel))) template = null;
 
         if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath)) // Another request can have replaced the manifest after the read, and deleted the old file.
             return ReadText(manifestPath) is { } now && now != json ? LoadManifestEntry(root, manifestPath, displayName, isOllamaStore) : null;
@@ -878,6 +880,25 @@ public sealed class ModelStore
                 && renderer.ValueKind == JsonValueKind.String && renderer.GetString().Length > 0;
         }
         catch (JsonException) { return false; }
+    }
+
+    /// <summary>True if the model <paramref name="name"/> or one of its parents has a renderer.</summary>
+    private bool IsFromRendererModel(string name)
+    {
+        for (var generation = 0; generation < 16 && !string.IsNullOrEmpty(name); generation++) // A model can be its own parent.
+        {
+            var (reg, ns, model, tag, _) = ParseModelName(name);
+            var root = new[] { PrimaryRoot, OllamaReadOnlyRoot }.FirstOrDefault(r => r != null && File.Exists(GetManifestPath(r, reg, ns, model, tag)));
+            if (root == null || ReadText(GetManifestPath(root, reg, ns, model, tag)) is not { } json) return false;
+            try
+            {
+                using var manifest = JsonDocument.Parse(json);
+                if (HasRenderer(root, manifest.RootElement)) return true;
+                name = manifest.RootElement.TryGetProperty("parentModel", out var parent) && parent.ValueKind == JsonValueKind.String ? parent.GetString() : null;
+            }
+            catch (JsonException) { return false; }
+        }
+        return false;
     }
 
     private static LocalModelEntry CreateEntryFromDirectFile(string fullPath)
