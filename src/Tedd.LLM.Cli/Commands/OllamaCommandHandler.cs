@@ -47,7 +47,7 @@ public static class OllamaCommandHandler
         var kvCache = KvCacheSettings.ResolveFromEnvironment(opts.KvCache, opts.Quiet);
         var store = new ModelStore();
         store.EnsureDirectories();
-        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache, opts.Parallel, opts.Repack);
+        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache, opts.Parallel, opts.Repack) { Draft = new DraftModelSettings(opts.UseDraftModel) };
 
         // Preload model if specified (-m or -hf, common for llama-server drop-in usage).
         var preloadRef = opts.Model;
@@ -64,14 +64,16 @@ public static class OllamaCommandHandler
                 Console.Error.WriteLine();
             }
 
+            if (opts.DraftModel != null) manager.Draft = manager.Draft with { File = opts.DraftModel, ModelPath = store.Resolve(preloadRef)?.ModelPath };
             var keepForever = TimeSpan.FromMilliseconds(-1);
             using var use = await manager.GetOrLoadAsync(preloadRef, opts.ContextSize, opts.GpuLayers, opts.Threads, keepForever, ct);
             var loaded = use.Model;
             // The name of a model file has no directory, thus it is not sufficient to find a file outside of the working directory.
             manager.DefaultModelName = store.Resolve(loaded.Entry.Name)?.ModelPath == loaded.Entry.ModelPath ? loaded.Entry.Name : preloadRef;
             if (!opts.Quiet)
-                Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength})");
+                Console.Error.WriteLine($"Loaded model: {loaded.Entry.Name} ({loaded.PlacementDescription}, ctx={loaded.ContextLength})");
         }
+        else if (opts.DraftModel != null) throw new ArgumentException("The option -md needs the model that the draft model is for (-m or -hf).");
 
         await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose)
         {
@@ -107,6 +109,7 @@ public static class OllamaCommandHandler
         {
             Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
             Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup, --no-logit-selection,");
+            Console.WriteLine("         -md/--model-draft <path.gguf>, --no-draft,");
             Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, --repeat-penalty <f>, -n <n>, --seed <n>, --system <msg>,");
             Console.WriteLine("         -ctk/--cache-type-k <f32|f16>, -ctv/--cache-type-v <f32|f16>, --compat <none|ollama|llama.cpp>");
             PrintKvCacheHelp();
@@ -122,6 +125,7 @@ public static class OllamaCommandHandler
         var kvArgs = new KvCacheArguments();
         bool verbose = false, insecure = false, raw = false, hideThinking = false, lookup = true, selectLogits = true;
         bool? think = null;
+        var draft = new DraftModelSettings();
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -135,6 +139,8 @@ public static class OllamaCommandHandler
                 case "--raw": raw = true; break;
                 case "--lookup": lookup = true; break;
                 case "--no-lookup": lookup = false; break;
+                case "-md": case "--model-draft": case "--spec-draft-model": draft = draft with { File = Next() }; break;
+                case "--no-draft": draft = draft with { Enabled = false }; break;
                 case "--logit-selection": selectLogits = true; break;
                 case "--no-logit-selection": selectLogits = false; break;
                 case "--hidethinking": case "--hide-thinking": hideThinking = true; break;
@@ -209,10 +215,11 @@ public static class OllamaCommandHandler
         threads ??= FromModelfile("num_thread");
         systemPrompt ??= entry.SystemPrompt;
 
-        using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache);
+        draft = draft with { ModelPath = entry.ModelPath }; // Not for the models of /load
+        using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft);
         var sampling = samplingPreset.CreateFor(loaded);
         if (verbose)
-            Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
+            Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
 
         // Determine if single-shot (CLI prompt or piped stdin) vs interactive REPL.
         string pipedStdin = null;
@@ -240,7 +247,7 @@ public static class OllamaCommandHandler
         var activeSampling = sampling;
         var keepHistory = !string.Equals(Environment.GetEnvironmentVariable("OLLAMA_NOHISTORY"), "1", StringComparison.Ordinal);
 
-        Console.Error.WriteLine($"Running {activeModel.Entry.Name} ({activeModel.Engine.PlacementDescription}, ctx={activeModel.ContextLength})");
+        Console.Error.WriteLine($"Running {activeModel.Entry.Name} ({activeModel.PlacementDescription}, ctx={activeModel.ContextLength})");
         Console.Error.WriteLine("Send a message (/? for help, /bye to exit)");
 
         try
@@ -280,6 +287,7 @@ public static class OllamaCommandHandler
                         var mf = new ParsedModelfile
                         {
                             From = activeModel.Entry.IsExternalFile ? activeModel.Entry.ModelPath : activeModel.Entry.Name,
+                            Draft = File.Exists(activeModel.Entry.DraftModelPath) ? activeModel.Entry.DraftModelPath : null,
                             System = activeSystem,
                             Template = activeTemplate,
                         };
@@ -299,14 +307,14 @@ public static class OllamaCommandHandler
                             Console.Error.WriteLine($"Error: model '{newName}' not found.");
                             continue;
                         }
-                        var nextLoaded = LoadedModel.Load(newEntry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache);
+                        var nextLoaded = LoadedModel.Load(newEntry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft);
                         if (!ReferenceEquals(activeModel, loaded)) activeModel.Dispose();
                         activeModel = nextLoaded;
                         history.Clear();
                         activeSystem = newEntry.SystemPrompt;
                         activeTemplate = newEntry.Template;
                         activeSampling = samplingPreset.CreateFor(activeModel);
-                        Console.Error.WriteLine($"Loaded model '{newEntry.Name}' ({activeModel.Engine.PlacementDescription})");
+                        Console.Error.WriteLine($"Loaded model '{newEntry.Name}' ({activeModel.PlacementDescription})");
                         continue;
                     }
                     Console.Error.WriteLine($"Unknown command '{trimmed}'. Type /? for help.");
@@ -870,7 +878,7 @@ public static class OllamaCommandHandler
         Console.WriteLine(llamaServerMode
             ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection] [--api-key <key>]"
             : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection]");
-        Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
+        Console.WriteLine("         [-md <draft.gguf>] [--no-draft] [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
         PrintKvCacheHelp();
         PrintSamplingHelp("field of the request, option such as --temp");

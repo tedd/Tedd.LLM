@@ -77,12 +77,13 @@ public static class LlamaCliHandler
         if (opts.Prompt == null && Console.IsInputRedirected)
             opts.Prompt = await Console.In.ReadToEndAsync(ct);
 
-        using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1), kvCache, opts.Repack);
+        using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1), kvCache, opts.Repack,
+            draft: new DraftModelSettings(opts.UseDraftModel, opts.DraftModel));
         if (!opts.Quiet)
         {
             Console.Error.WriteLine(
                 $"tedd-llm: loaded {entry.Name} ({loaded.Weights.Params.ArchitectureName}, {loaded.Weights.Params.BlockCount}L, " +
-                $"{loaded.Engine.PlacementDescription}, ctx={loaded.ContextLength}) in {loaded.LoadDurationNs / 1e6:F1} ms");
+                $"{loaded.PlacementDescription}, ctx={loaded.ContextLength}) in {loaded.LoadDurationNs / 1e6:F1} ms");
         }
 
         var sampling = new SamplingPreset(opts.KvCache.Compatibility, opts.SamplingArguments).CreateFor(loaded);
@@ -239,7 +240,7 @@ public static class LlamaCliHandler
         var tgTps = tgMs > 0 ? r.EvalCount / (tgMs / 1000.0) : 0;
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"perf: load={r.LoadDurationNs / 1e6:F1}ms | prompt={r.PromptEvalCount} tok ({ppMs:F1}ms, {ppTps:F1} t/s) | gen={r.EvalCount} tok ({tgMs:F1}ms, {tgTps:F1} t/s)") +
-            (r.DraftedCount > 0 ? $" | lookup={r.DraftAcceptedCount}/{r.DraftedCount} accepted" : string.Empty));
+            (r.DraftedCount > 0 ? $" | drafts={r.DraftAcceptedCount}/{r.DraftedCount} accepted" : string.Empty));
     }
 
     private static void PrintHelp()
@@ -256,6 +257,8 @@ public static class LlamaCliHandler
               -nr, --no-repack                Do not copy the CPU weights into the decode layout (less memory, slower decode; env: LLAMA_ARG_REPACK=0)
               -b,  --batch-size <n>           Prefill chunk size (default: 512)
                    --lookup / --no-lookup     Decode repeated text several tokens at a time (same output, CPU only, default: on)
+              -md, --model-draft <path>       Draft model for speculative decoding (same output, CPU only, Gemma 4 only; default: the one of the registered model)
+                   --no-draft                 Do not use a draft model
                    --logit-selection / --no-logit-selection
                                               Compute only the logits that the sampler can use (same output, CPU only, default: on)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)

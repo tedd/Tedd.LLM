@@ -613,18 +613,11 @@ public sealed class ApiServer : IAsyncDisposable
             };
 
             // Handle `files: { "filename.gguf": "sha256:..." }` blob references.
-            if (string.IsNullOrWhiteSpace(mf.From) && root.TryGetProperty("files", out var filesEl) && filesEl.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var f in filesEl.EnumerateObject())
-                {
-                    var digest = f.Value.GetString();
-                    if (!string.IsNullOrEmpty(digest))
-                    {
-                        var blobPath = _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, ModelStore.ParseDigest(digest));
-                        if (File.Exists(blobPath)) { mf.From = blobPath; break; }
-                    }
-                }
-            }
+            IEnumerable<string> FindBlobs(string property) => root.TryGetProperty(property, out var files) && files.ValueKind == JsonValueKind.Object
+                ? files.EnumerateObject().Select(f => f.Value.GetString()).Where(d => !string.IsNullOrEmpty(d)).Select(d => _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, ModelStore.ParseDigest(d)))
+                : [];
+            if (string.IsNullOrWhiteSpace(mf.From) && FindBlobs("files").FirstOrDefault(File.Exists) is { } uploaded) mf.From = uploaded;
+            mf.Draft = FindBlobs("draft_files").FirstOrDefault();
 
             if (root.TryGetProperty("parameters", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
             {
@@ -1271,7 +1264,9 @@ public sealed class ApiServer : IAsyncDisposable
             predicted_n = r.EvalCount,
             predicted_ms = tgMs,
             predicted_per_token_ms = r.EvalCount > 0 ? tgMs / r.EvalCount : 0,
-            predicted_per_second = tgMs > 0 ? r.EvalCount / (tgMs / 1000.0) : 0
+            predicted_per_second = tgMs > 0 ? r.EvalCount / (tgMs / 1000.0) : 0,
+            draft_n = r.DraftedCount > 0 ? r.DraftedCount : (int?)null, // As in llama-server: no fields if there was no draft
+            draft_n_accepted = r.DraftedCount > 0 ? r.DraftAcceptedCount : (int?)null
         };
     }
 

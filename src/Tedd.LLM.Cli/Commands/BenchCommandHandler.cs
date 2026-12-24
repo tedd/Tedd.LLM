@@ -71,7 +71,7 @@ public static class BenchCommandHandler
         }
 
         var minCtx = Math.Max(nPrompt + nGen + 32, ctxSize ?? 4096);
-        using var loaded = LoadedModel.Load(entry, minCtx, gpuLayers, threads, threads, TimeSpan.FromMilliseconds(-1), kvCache);
+        using var loaded = LoadedModel.Load(entry, minCtx, gpuLayers, threads, threads, TimeSpan.FromMilliseconds(-1), kvCache, draft: new DraftModelSettings(Enabled: false));
 
         var vocab = loaded.Weights.Params.VocabSize;
         var promptTokens = new int[Math.Max(1, nPrompt)];

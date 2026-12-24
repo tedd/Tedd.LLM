@@ -18,7 +18,7 @@ public sealed class GenerationRequest
     public bool IncludeSpecialInOutput { get; init; }
     public bool CachePrompt { get; init; } = true;
     public int BatchSize { get; init; } = 512;
-    /// <summary>Draft repeated text by n-gram lookup. Changes the speed only; ignored with GPU layers and for recurrent models.</summary>
+    /// <summary>Draft repeated text by n-gram lookup. Changes the speed only; ignored with GPU layers, for recurrent models, and for models with a draft model, which drafts all text.</summary>
     public bool Lookup { get; init; } = true;
     /// <summary>Compute only the logits that the sampler can use. Changes the speed only; ignored with GPU layers.</summary>
     public bool SelectLogits { get; init; } = true;
@@ -205,7 +205,7 @@ public static class GenerationRunner
         var generatedTokens = new List<int>(Math.Min(maxGen, 256));
         var fullOutput = new StringBuilder(256);
         var doneReason = "stop";
-        var decoder = request.Lookup && maxGen > 1 && SpeculativeDecoder.IsSupported(engine)
+        var decoder = (request.Lookup || engine.DraftModel != null) && maxGen > 1 && SpeculativeDecoder.IsSupported(engine)
             ? new SpeculativeDecoder(engine, seq, promptTokens, logits)
             : null;
 

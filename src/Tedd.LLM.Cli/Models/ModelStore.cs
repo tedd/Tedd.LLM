@@ -17,6 +17,8 @@ public sealed class LocalModelEntry
 {
     public string Name { get; init; }
     public string ModelPath { get; init; }
+    /// <summary>The draft model for speculative decoding that belongs to the model. Null if there is none.</summary>
+    public string DraftModelPath { get; init; }
     public string Digest { get; init; }
     public long Size { get; init; }
     public DateTimeOffset ModifiedAt { get; init; }
@@ -37,6 +39,7 @@ public sealed class LocalModelEntry
 public sealed class ModelStore
 {
     private const string MediaTypeModel = "application/vnd.ollama.image.model";
+    private const string MediaTypeDraft = "application/vnd.ollama.image.draft";
     private const string MediaTypeTemplate = "application/vnd.ollama.image.template";
     private const string MediaTypeSystem = "application/vnd.ollama.image.system";
     private const string MediaTypeParams = "application/vnd.ollama.image.params";
@@ -411,13 +414,9 @@ public sealed class ModelStore
         LocalModelEntry parent = null;
         bool isExternal = false;
 
-        var candidatePath = mf.From;
-        if (!Path.IsPathRooted(candidatePath) && !string.IsNullOrWhiteSpace(baseDirectory))
-        {
-            var rel = Path.Combine(baseDirectory, candidatePath);
-            if (File.Exists(rel)) candidatePath = rel;
-        }
+        string FindFile(string path) => !string.IsNullOrWhiteSpace(baseDirectory) && File.Exists(Path.Combine(baseDirectory, path)) ? Path.Combine(baseDirectory, path) : path;
 
+        var candidatePath = FindFile(mf.From);
         if (File.Exists(candidatePath))
         {
             ggufPath = Path.GetFullPath(candidatePath);
@@ -434,6 +433,14 @@ public sealed class ModelStore
         var fi = new FileInfo(ggufPath);
         if (!fi.Exists)
             throw new FileNotFoundException($"GGUF model file not found: '{ggufPath}'.", ggufPath);
+
+        var draftPath = File.Exists(parent?.DraftModelPath) ? parent.DraftModelPath : null;
+        if (!string.IsNullOrWhiteSpace(mf.Draft))
+        {
+            draftPath = Path.GetFullPath(FindFile(mf.Draft));
+            if (!File.Exists(draftPath))
+                throw new FileNotFoundException($"Draft model file not found: '{mf.Draft}'.", draftPath);
+        }
 
         // Quick validate that the file is a real GGUF before registering.
         var (family, paramSize, quantLevel) = ProbeGgufDetails(ggufPath);
@@ -491,6 +498,12 @@ public sealed class ModelStore
         // If parent was blob-backed (e.g. from Ollama store), copy external path reference so it remains resolvable.
         if (!isExternal && parent != null && parent.IsFromOllamaStore)
             manifest.ExternalModelPath = ggufPath;
+
+        // A blob of this store is a layer. Then it is found again after a move of the store.
+        if (draftPath != null && FindDigest(Path.GetFileName(draftPath)) is { } draftDigest && draftPath == GetBlobPath(PrimaryRoot, draftDigest))
+            manifest.Layers.Add(new StoredLayer { MediaType = MediaTypeDraft, Digest = draftDigest, Size = new FileInfo(draftPath).Length });
+        else
+            manifest.ExternalDraftPath = draftPath;
 
         var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
         // Ollama does not know the fields of this manifest. The byte order mark makes it refuse the manifest, and it deletes no blobs of a directory with such a manifest.
@@ -708,6 +721,7 @@ public sealed class ModelStore
         string digest = null;
         long size = 0;
         bool isExternal = false;
+        string draftPath = el.TryGetProperty("externalDraftPath", out var dp) && dp.ValueKind == JsonValueKind.String ? dp.GetString() : null;
         string system = el.TryGetProperty("systemPrompt", out var sp) && sp.ValueKind == JsonValueKind.String ? sp.GetString() : null;
         string template = el.TryGetProperty("template", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
         string license = el.TryGetProperty("license", out var lp) && lp.ValueKind == JsonValueKind.String ? lp.GetString() : null;
@@ -772,6 +786,8 @@ public sealed class ModelStore
                         size = layerSize > 0 ? layerSize : new FileInfo(blobPath).Length;
                     }
                 }
+                else if (mediaType == MediaTypeDraft && !string.IsNullOrEmpty(layerDigest))
+                    draftPath ??= GetBlobPath(root, layerDigest);
                 else if (!string.IsNullOrEmpty(layerDigest))
                 {
                     var blobPath = GetBlobPath(root, layerDigest);
@@ -812,6 +828,7 @@ public sealed class ModelStore
         {
             Name = displayName,
             ModelPath = modelPath,
+            DraftModelPath = draftPath,
             Digest = cleanDigest,
             Size = size,
             ModifiedAt = File.GetLastWriteTimeUtc(manifestPath),
@@ -824,7 +841,7 @@ public sealed class ModelStore
             Family = family ?? "llama",
             ParameterSize = paramSize ?? string.Empty,
             QuantizationLevel = quantLevel ?? string.Empty,
-            ModelfileText = modelfile ?? BuildSyntheticModelfile(modelPath, system, template, parameters),
+            ModelfileText = modelfile ?? BuildSyntheticModelfile(modelPath, draftPath, system, template, parameters),
             IsExternalFile = isExternal,
             IsFromOllamaStore = isOllamaStore,
         };
@@ -888,10 +905,12 @@ public sealed class ModelStore
         catch { }
     }
 
-    private static string BuildSyntheticModelfile(string modelPath, string system, string template, Dictionary<string, List<string>> parameters)
+    private static string BuildSyntheticModelfile(string modelPath, string draftPath, string system, string template, Dictionary<string, List<string>> parameters)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"FROM {modelPath}");
+        if (draftPath != null)
+            sb.AppendLine($"DRAFT {draftPath}");
         if (!string.IsNullOrEmpty(template))
             sb.AppendLine($"TEMPLATE \"\"\"{template}\"\"\"");
         if (!string.IsNullOrEmpty(system))
@@ -961,6 +980,7 @@ public sealed class ModelStore
         public int SchemaVersion { get; set; }
         public string MediaType { get; set; }
         public string ExternalModelPath { get; set; }
+        public string ExternalDraftPath { get; set; }
         public long ModelSize { get; set; }
         public string ModelDigest { get; set; }
         public string ParentModel { get; set; }

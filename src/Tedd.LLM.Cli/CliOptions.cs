@@ -22,6 +22,8 @@ public sealed class LlamaCliOptions
     public int BatchSize { get; set; } = 512;
     public bool? Repack { get; set; }
     public bool Lookup { get; set; } = true;
+    public string DraftModel { get; set; }
+    public bool UseDraftModel { get; set; } = true;
     public bool SelectLogits { get; set; } = true;
     /// <summary>Simultaneous generations of the server. Null or less than 1: automatic (see <see cref="Runtime.LoadedModel.ResolveParallel"/>).</summary>
     public int? Parallel { get; set; }
@@ -100,6 +102,10 @@ public sealed class LlamaCliOptions
                 case "-nr": case "--no-repack": opt.Repack = false; break;
                 case "--lookup": opt.Lookup = true; break;
                 case "--no-lookup": opt.Lookup = false; break;
+                case "-md": case "--model-draft": case "--spec-draft-model": opt.DraftModel = Next(); break;
+                case "--no-draft": opt.UseDraftModel = false; break;
+                // Accepted for compatibility: the file has the type of the draft model, and the number of drafts depends on their measured cost.
+                case "--spec-type": case "--spec-draft-n-max": case "--draft": case "--draft-n": case "--draft-max": _ = Next(); break;
                 case "--logit-selection": opt.SelectLogits = true; break;
                 case "--no-logit-selection": opt.SelectLogits = false; break;
                 case "-ngl": case "--gpu-layers": case "--n-gpu-layers":

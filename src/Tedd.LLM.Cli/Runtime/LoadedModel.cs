@@ -1,4 +1,4 @@
-// Purpose: live loaded model wrapper owning LlmWeights, LlmEngine (+ optional Vulkan GPU backend), the KV cache slots, and the engine scheduler.
+// Purpose: live loaded model wrapper owning LlmWeights, LlmEngine (+ optional Vulkan GPU backend or draft model), the KV cache slots, and the engine scheduler.
 // Responsibilities: select the number of simultaneous generations, stay alive until the last use of the model ends, track load latency & keep-alive expiration, and cleanly dispose native Vulkan/mmap handles.
 using System.Diagnostics;
 using Tedd.LLM.Cli.Models;
@@ -20,6 +20,7 @@ public sealed class LoadedModel : IDisposable
     public string GpuDiagnostic { get; }
     public long LoadDurationNs { get; }
     public long SizeVramBytes => Engine.IsGpuActive ? Entry.Size : 0;
+    public string PlacementDescription => Engine.PlacementDescription + (Engine.DraftModel != null ? " + draft model" : string.Empty);
 
     /// <summary>End of the keep-alive time, which starts at the end of the last use. While something uses the model, this is the complete time from now on.</summary>
     public DateTimeOffset ExpiresAtUtc
@@ -93,10 +94,12 @@ public sealed class LoadedModel : IDisposable
         KvCacheSettings kvCache = null,
         bool? repackWeights = null,
         int? parallel = null,
-        TimeProvider time = null)
+        TimeProvider time = null,
+        DraftModelSettings draft = null)
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
+        Gemma4DraftModel draftModel = null;
         try
         {
             var nativeCtx = weights.Params.ContextLength > 0 ? weights.Params.ContextLength : 4096;
@@ -128,6 +131,11 @@ public sealed class LoadedModel : IDisposable
                 gpuDiag = "CPU-only mode requested.";
             }
 
+            var repack = repackWeights ?? GetDefaultRepack();
+            draft ??= new DraftModelSettings();
+            if (gpu == null) draftModel = draft.Load(entry, weights, bThreads, repack);
+            else if (draft is { Enabled: true, File: not null }) Console.Error.WriteLine("The draft model is not used, because it needs a model without GPU layers (-ngl 0).");
+
             var engine = new LlmEngine(weights, new LlmEngineOptions
             {
                 MaxContextTokens = ctx,
@@ -136,7 +144,8 @@ public sealed class LoadedModel : IDisposable
                 GpuBackend = gpu,
                 Compatibility = kvCache?.Compatibility ?? LlmCompatibility.None,
                 KvCacheType = kvCache?.Type,
-                RepackWeights = repackWeights ?? GetDefaultRepack()
+                RepackWeights = repack,
+                DraftModel = draftModel
             });
             sw.Stop();
             var loadNs = (long)(sw.Elapsed.TotalSeconds * 1_000_000_000.0);
@@ -149,6 +158,7 @@ public sealed class LoadedModel : IDisposable
         }
         catch
         {
+            draftModel?.Dispose();
             weights.Dispose();
             throw;
         }
@@ -278,6 +288,7 @@ public sealed class LoadedModel : IDisposable
             Slots.Dispose();
             Scheduler.Dispose();
             Engine.Dispose();
+            Engine.DraftModel?.Dispose();
             Weights.Dispose();
         }
         finally { _released.SetResult(); }

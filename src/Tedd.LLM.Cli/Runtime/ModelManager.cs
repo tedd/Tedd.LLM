@@ -40,6 +40,7 @@ public sealed class ModelManager : IDisposable
 
     public ModelStore Store => _store;
     public string DefaultModelName { get; set; }
+    public DraftModelSettings Draft { get; set; } = new();
 
     /// <summary>Simultaneous generations of a model without GPU layers.</summary>
     public int DefaultParallel => LoadedModel.ResolveParallel(_parallel, gpu: false);
@@ -183,7 +184,7 @@ public sealed class ModelManager : IDisposable
     {
         var demand = request.Demand;
         Loading?.Invoke(demand.Entry);
-        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, keepAlive: null, _kvCache, _repackWeights, _parallel, Time);
+        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, keepAlive: null, _kvCache, _repackWeights, _parallel, Time, Draft);
         var use = model.Use(freshlyLoaded: true);
         lock (_gate)
         {

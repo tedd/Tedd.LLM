@@ -1,4 +1,4 @@
-// Purpose: Ollama-compatible Modelfile parser supporting FROM, SYSTEM, TEMPLATE, PARAMETER, MESSAGE, LICENSE, and ADAPTER directives.
+// Purpose: Ollama-compatible Modelfile parser supporting FROM, DRAFT, SYSTEM, TEMPLATE, PARAMETER, MESSAGE, LICENSE, and ADAPTER directives.
 // Responsibilities: parse single-line and triple-quoted multiline blocks accurately for `create` CLI and `/api/create` HTTP API.
 using System.Globalization;
 using System.Text;
@@ -10,6 +10,8 @@ namespace Tedd.LLM.Cli.Models;
 public sealed class ParsedModelfile
 {
     public string From { get; set; }
+    /// <summary>The GGUF file of a draft model for speculative decoding.</summary>
+    public string Draft { get; set; }
     public string System { get; set; }
     public string Template { get; set; }
     public string License { get; set; }
@@ -111,6 +113,9 @@ public static class ModelfileParser
             {
                 case "FROM":
                     result.From = UnquoteSingleLine(ReadRestOfLine(content, ref pos));
+                    break;
+                case "DRAFT":
+                    result.Draft = UnquoteSingleLine(ReadRestOfLine(content, ref pos));
                     break;
                 case "ADAPTER":
                     result.Adapter = UnquoteSingleLine(ReadRestOfLine(content, ref pos));
