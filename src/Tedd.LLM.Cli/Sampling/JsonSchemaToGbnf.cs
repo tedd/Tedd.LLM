@@ -121,12 +121,9 @@ public static class JsonSchemaToGbnf
             {
                 if (typeProp.ValueKind == JsonValueKind.Array)
                 {
-                    var alts = new List<string>();
-                    foreach (var t in typeProp.EnumerateArray())
-                    {
-                        if (t.ValueKind == JsonValueKind.String)
-                            alts.Add(VisitTyped(node, t.GetString(), nameHint));
-                    }
+                    // Each type once: a repeated one would visit all levels below again, so each level would double the text.
+                    var types = typeProp.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.String).Select(t => t.GetString()).Distinct();
+                    var alts = types.Select(type => VisitTyped(node, type, nameHint)).ToList();
                     return alts.Count > 0 ? "(" + string.Join(" | ", alts) + ")" : "value";
                 }
                 if (typeProp.ValueKind == JsonValueKind.String)

@@ -1,5 +1,5 @@
 // Purpose: prove that a JSON schema of any size gives a grammar that accepts the correct texts.
-// Responsibilities: schemas with many levels, optional properties, references or items, and many levels in the built-in JSON grammar.
+// Responsibilities: schemas with many levels, optional properties, references, items or repeated types, and many levels in the built-in JSON grammar.
 using System.Text;
 using System.Text.Json;
 using Tedd.LLM.Cli.Sampling;
@@ -75,6 +75,27 @@ public sealed class JsonSchemaGrammarTests
         var grammar = Compile(new Dictionary<string, object> { ["$ref"] = "#/$defs/d0", ["$defs"] = definitions });
         Assert.True(Accepts(grammar, """{"next":{"next":{}}}"""));
         Assert.False(Accepts(grammar, """{"next":{"next":1}}"""));
+    }
+
+    [Fact]
+    public void ARepeatedTypeAddsNoText()
+    {
+        // The JSON Schema standard does not permit a repeated type, but a client can send it.
+        static string Schema(int copies)
+        {
+            var schema = """{"type":"integer"}""";
+            for (var level = 0; level < 10; level++)
+            {
+                var types = string.Join(',', Enumerable.Repeat(level % 2 == 0 ? "\"object\",\"null\"" : "\"array\"", copies));
+                schema = level % 2 == 0 ? $$$"""{"type":[{{{types}}}],"properties":{"a":{{{schema}}}}}""" : $$$"""{"type":[{{{types}}}],"items":{{{schema}}}}""";
+            }
+            return schema;
+        }
+        Assert.Equal(JsonSchemaToGbnf.Convert(Schema(1)), JsonSchemaToGbnf.Convert(Schema(2)));
+
+        var grammar = Compile(JsonSerializer.Deserialize<JsonElement>(Schema(3)));
+        Assert.True(Accepts(grammar, """[{"a":[{"a":[null,{"a":[{},{"a":[{"a":1}]}]}]}]}]"""));
+        Assert.False(Accepts(grammar, """[{"a":[{"a":[null,{"a":[{},{"a":[{"a":[]}]}]}]}]}]"""));
     }
 
     [Fact]
