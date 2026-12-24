@@ -826,6 +826,44 @@ public sealed class ModelLifetimeTests
         return Task.CompletedTask;
     }, maxLoaded: 2);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task TheOldFileOfAModelInUseIsDeletedAfterItsRelease(bool stop) => WithManagerAsync(async (manager, dir) =>
+    {
+        var blob = WritePulledModel(dir, "test");
+        var old = Get(manager, "test");
+        manager.Store.CreateFromModelfile("test", new ParsedModelfile { From = Path.Combine(dir, "b.gguf") });
+        Assert.Equal(OperatingSystem.IsWindows(), File.Exists(blob)); // Only Windows refuses to delete an open file.
+        Assert.NotEmpty((await GenerateAsync(old.Model, "abc")).GeneratedTokens);
+        old.Use.Dispose();
+        if (stop) manager.Dispose();
+        else manager.Expire("test");
+        for (var time = Stopwatch.StartNew(); File.Exists(blob); await Task.Delay(10)) Assert.True(time.Elapsed < Limit);
+    });
+
+    [Fact]
+    public Task ARequestGetsTheNewVersionIfTheOldFileIsDeletedBeforeItsLoad() => WithManagerAsync((manager, dir) =>
+    {
+        var blob = WritePulledModel(dir, "test");
+        var path = Path.Combine(dir, "b.gguf");
+        manager.Loading = _ =>
+        {
+            manager.Loading = null;
+            manager.Store.CreateFromModelfile("test", new ParsedModelfile { From = path });
+            Assert.False(File.Exists(blob));
+        };
+        var loaded = Get(manager, "test");
+        Assert.Equal(path, loaded.Model.Entry.ModelPath);
+        loaded.Use.Dispose();
+
+        // If the model still has the same file, the request ends with the error.
+        manager.Expire("test");
+        manager.Loading = _ => throw new FileNotFoundException("no file");
+        Assert.Equal("no file", Assert.Throws<FileNotFoundException>(() => Get(manager, "test")).Message);
+        return Task.CompletedTask;
+    });
+
     [Fact]
     public Task AModelThatIsCreatedAgainFromTheSameFileHasItsNewValues() => WithManagerAsync(async (manager, dir) =>
     {

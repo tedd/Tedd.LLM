@@ -55,6 +55,8 @@ public sealed class ModelStore
 
     private static readonly object _gate = new(); // For the changes of the manifests. Static, because two instances can use the same directory.
 
+    private readonly HashSet<string> _replaced = []; // Blobs of replaced manifests that this store could not delete until now. The owner of _gate uses it.
+
     /// <summary>Time in which a change tries again while another request or program has the file open.</summary>
     internal TimeSpan InUseTimeout { get; init; } = TimeSpan.FromSeconds(2);
 
@@ -242,16 +244,21 @@ public sealed class ModelStore
         catch (UnauthorizedAccessException) when (!File.Exists(path)) { return null; } // The answer of Windows while the deletion runs.
     }
 
-    /// <summary>Write a manifest. Readers find the old or the new text, but never a part of it, also if this process ends during the write.</summary>
+    /// <summary>
+    /// Write a manifest. Readers find the old or the new text, but never a part of it, also if this process ends during the write. If it replaces the manifest of another version, the blobs of this
+    /// version are deleted.
+    /// </summary>
     /// <param name="write">Writes the manifest to a new file.</param>
     private void WriteManifest(string path, Action<string> write)
     {
+        string old = null;
         var part = Path.Combine(ManifestsDir, $"{Guid.NewGuid():N}.part"); // Not in the directory of a model, because each file there is a tag.
         try
         {
             write(part);
             RetryWhileInUse(() =>
             {
+                old = ReadText(path);
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!); // Each time, because the deletion of another model can remove the empty directory.
                 File.Move(part, path, overwrite: true);
             });
@@ -259,6 +266,36 @@ public sealed class ModelStore
         finally
         {
             try { File.Delete(part); } catch { } // No effect if the manifest is complete. If it fails, DeleteOldParts deletes the file later.
+        }
+        if (old == null) return;
+        try { _replaced.UnionWith(FindBlobs(old)); }
+        catch (JsonException) { } // The manifest was damaged, thus its blobs are not known.
+        DeleteReplacedBlobs();
+    }
+
+    /// <summary>
+    /// Delete the blobs of replaced models that no other model needs. This does not wait and does not fail, because the new version is complete. Windows cannot delete the file of a loaded model, thus
+    /// the owner of the loaded models calls this again after the release of each model.
+    /// </summary>
+    public void DeleteReplacedBlobs()
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (_replaced.Count == 0) return;
+                _replaced.ExceptWith(FindNeededBlobs()); // The deletion of the models that need them deletes them.
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; } // A manifest is not readable now.
+            _replaced.RemoveWhere(blob =>
+            {
+                try
+                {
+                    File.Delete(blob);
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            });
         }
     }
 
@@ -556,8 +593,8 @@ public sealed class ModelStore
     /// <summary>
     /// The blobs that the models of this directory need. Ollama can use the same directory: it writes its manifests to "manifests-v2" since version 0.40, and this store does not read these models.
     /// </summary>
-    /// <param name="except">The manifest of the model that the caller deletes.</param>
-    private HashSet<string> FindNeededBlobs(string except)
+    /// <param name="except">The manifest of a model that the caller deletes.</param>
+    private HashSet<string> FindNeededBlobs(string except = null)
     {
         var needed = new HashSet<string>();
         foreach (var root in new[] { ManifestsDir, Path.Combine(PrimaryRoot, "manifests-v2") })
@@ -754,8 +791,8 @@ public sealed class ModelStore
             }
         }
 
-        if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath))
-            return null;
+        if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath)) // Another request can have replaced the manifest after the read, and deleted the old file.
+            return ReadText(manifestPath) is { } now && now != json ? LoadManifestEntry(root, manifestPath, displayName, isOllamaStore) : null;
 
         if (size <= 0)
             size = new FileInfo(modelPath).Length;

@@ -164,6 +164,13 @@ public sealed class ModelManager : IDisposable
                 }
                 else if (place != null && IsSameKey(place.Key, request.Demand.Key)) result = Load(place, request);
             }
+            catch (FileNotFoundException) when (place != null)
+            {
+                // If the model was created again after the read of the store, its old file does not exist any more. Then the request tries again with the new one.
+                var old = request.Demand.Entry;
+                request.Demand = Resolve(effectiveName, numCtx, numGpu, numThread);
+                if (IsSameFile(old, request.Demand.Entry)) throw;
+            }
             finally
             {
                 if (result == null) GiveBack(use, place);
@@ -350,6 +357,7 @@ public sealed class ModelManager : IDisposable
                 _places.Remove(place);
                 GiveTurns();
             }
+            _store.DeleteReplacedBlobs();
         });
         return true;
     }
@@ -419,5 +427,6 @@ public sealed class ModelManager : IDisposable
         }
         _evictionTimer.Dispose();
         foreach (var m in all) m.Dispose();
+        _store.DeleteReplacedBlobs();
     }
 }

@@ -104,6 +104,34 @@ public sealed class ModelStoreTests
         end.Wait();
         Assert.Equal(change == "delete" ? null : "new", store.Resolve("a")?.SystemPrompt);
         Assert.Empty(Directory.GetFiles(store.ManifestsDir)); // The new text was there first.
+        Assert.Equal(2, Directory.GetFiles(store.BlobsDir).Length); // The old system prompt is gone. The model "b" needs the other files.
+    });
+
+    [Fact]
+    public void ADamagedManifestCanBeReplaced() => WithStore((store, dir) =>
+    {
+        Pull(store, dir, "a");
+        File.WriteAllText(ManifestOf(store, "a"), "{");
+        Pull(store, dir, "a", "new");
+        Assert.Equal("new", store.Resolve("a").SystemPrompt);
+    });
+
+    [Fact]
+    public void ARequestFindsAModelWhileItsFilesAreReplaced() => WithStore((store, dir) =>
+    {
+        Pull(store, dir, "a");
+        using var stop = new CancellationTokenSource();
+        var readers = Enumerable.Range(0, 3).Select(_ => Task.Run(() => { while (!stop.IsCancellationRequested) Assert.NotNull(store.Resolve("a")); })).ToArray();
+        byte[][] files = [File.ReadAllBytes(Path.Combine(dir, "pulled.gguf")), [1, 2, 3]];
+        var messages = string.Join(',', Enumerable.Repeat("""{"role":"user","content":"a"}""", 50_000)); // A request needs more time for them than a change. Thus its file is often gone at the end.
+        var changes = 0;
+        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 1000 && !readers.Any(r => r.IsCompleted); changes++)
+            store.SavePulledManifest("a", $$"""{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"{{AddBlob(store, files[changes % 2])}}"}],"messages":[{{messages}}]}""");
+        stop.Cancel();
+        Task.WaitAll(readers);
+        Assert.True(changes > 1);
+        store.DeleteReplacedBlobs(); // The readers had some files open.
+        Assert.Single(Directory.GetFiles(store.BlobsDir));
     });
 
     [Fact]
