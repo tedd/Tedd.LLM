@@ -281,8 +281,8 @@ public static class LlamaCliHandler
                    --no-display-prompt        Do not echo raw prompt before completion
                    --think / --no-think       Toggle reasoning mode for Qwen3 / Qwen3.5 / Gemma 4
 
-            Sampling & Structured Output (values in the Modelfile of a stored model replace these defaults. --compat changes the default of --repeat-penalty to 1.0,
-            and with ollama of --top-p to 0.9 and of --min-p to 0. It also uses the sampling values in the GGUF file):
+            Sampling & Structured Output (values in the GGUF file and in the Modelfile of a stored model replace these defaults. --compat changes the default of
+            --repeat-penalty to 1.0, and with ollama of --top-p to 0.9 and of --min-p to 0):
               -n,  --n-predict <n>            Max tokens to generate (-1 = until EOG/ctx)
               -s,  --seed <n>                 RNG seed (-1 = random)
                    --temp <f>                 Sampling temperature (0 = greedy AVX2 fast path, default: 0.8)

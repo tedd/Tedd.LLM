@@ -895,9 +895,8 @@ public static class OllamaCommandHandler
     /// <summary>Explain the sources of the sampling values in the short help of run and serve/server.</summary>
     private static void PrintSamplingHelp(string firstSources)
     {
-        Console.WriteLine($"Sampling: the priority is: {firstSources}, Modelfile, then the defaults: temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat penalty 1.1.");
+        Console.WriteLine($"Sampling: the priority is: {firstSources}, Modelfile, GGUF file, then the defaults: temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat penalty 1.1.");
         Console.WriteLine("          --compat selects the defaults of the other tool: repeat penalty 1.0, and for ollama top_p 0.9 and min_p 0.");
-        Console.WriteLine("          It also uses the sampling values in the GGUF file. They have priority over the defaults, but not over the Modelfile.");
     }
 
     internal static void PrintCliPullProgress(PullProgress p)

@@ -29,9 +29,10 @@ public sealed class SamplingPresetTests
     }
 
     [Theory]
+    [InlineData("none", 0.75f, 0.2f, 0.3f)]
     [InlineData("ollama", 0.75f, 0.2f, 0.3f)]
     [InlineData("llama.cpp", 1f, 0f, 0f)] // does not read typ_p, penalty_present and penalty_freq
-    public void ValuesOfTheGgufFileReplaceThePreset(string compat, float typicalP, float presence, float frequency)
+    public void ValuesOfTheGgufFileReplaceTheDefaults(string compat, float typicalP, float presence, float frequency)
     {
         var s = Create(["--compat", compat], new()
         {
@@ -64,15 +65,15 @@ public sealed class SamplingPresetTests
     }
 
     [Theory]
-    [InlineData("none", 40)] // does not use the values in the GGUF file
-    [InlineData("ollama", 30)]
-    [InlineData("llama.cpp", 30)]
-    public void PriorityIsOptionThenModelfileThenGgufFileThenDefault(string compat, int withGguf)
+    [InlineData("none")]
+    [InlineData("ollama")]
+    [InlineData("llama.cpp")]
+    public void PriorityIsOptionThenModelfileThenGgufFileThenDefault(string compat)
     {
         Dictionary<string, object> gguf = new() { ["general.sampling.top_k"] = 30 };
         Dictionary<string, List<string>> modelfile = new() { ["top_k"] = ["20"] };
         Assert.Equal(40, Create(["--compat", compat]).TopK);
-        Assert.Equal(withGguf, Create(["--compat", compat], gguf).TopK);
+        Assert.Equal(30, Create(["--compat", compat], gguf).TopK);
         Assert.Equal(20, Create(["--compat", compat], gguf, modelfile).TopK);
         Assert.Equal(10, Create(["--compat", compat, "--top-k", "10"], gguf, modelfile).TopK);
     }
@@ -141,14 +142,15 @@ public sealed class SamplingPresetTests
         Assert.Equal(expected, JsonSerializer.Serialize(Create(["--compat", compat, .. args], new() { ["general.sampling.temp"] = 0.9f }, new() { ["top_k"] = ["20"], ["num_predict"] = ["8"] })));
     }
 
-    // The model "layered" has top_k 12 and min_p 0.05 in its Modelfile, and temperature 0.5 in its GGUF file. The options replace min_p and set the seed and the limit. The other values are defaults.
-    private static string[] Layered(string compat) => ["--compat", compat, "--min-p", MinP(compat), "-s", $"{Seed}", "-n", $"{Tokens}"];
-    private static string MinP(string compat) => compat == "none" ? "0.2" : "0.1";
-    private static SamplingValue[] Expected(string compat) => compat == "none" ? Values(0.8, 12, 0.2, 0.95, 1.1) : Values(0.5, 12, 0.1, 0.9, 1.0);
+    // The model "layered" has top_k 12 and min_p 0.05 in its Modelfile, and temperature 1 in its GGUF file. The options replace min_p and set the seed and the limit. The other values are defaults.
+    private static string[] Layered(string compat) => ["--compat", compat, "--min-p", "0.3", "-s", $"{Seed}", "-n", $"{Tokens}"];
+    private static SamplingValue[] Expected(string compat) => compat == "none" ? Values(1, 12, 0.3, 0.95, 1.1) : Values(1, 12, 0.3, 0.9, 1.0);
 
     // For each field, the value of a source that must not win, or of the other preset.
-    private static SamplingValue[] Wrong(string compat) => compat == "none" ? Values(0.5, 40, 0.05, 0.9, 1.0) : TeddLlm;
-    private static readonly SamplingValue[] TeddLlm = Values(0.8, 40, 0.05, 0.95, 1.1);
+    private static SamplingValue[] Wrong(string compat) => compat == "none" ? Values(0.8, 40, 0.05, 0.9, 1.0) : Values(0.8, 40, 0.05, 0.95, 1.1);
+
+    // Without other sources: the temperature of the GGUF file and the defaults of Tedd.LLM.
+    private static readonly SamplingValue[] TeddLlm = Values(1, 40, 0.05, 0.95, 1.1);
 
     // The Modelfile of the model "complete" sets all of these values.
     private static readonly SamplingValue[] Complete = [.. Values(0.4, 10, 0.1, 0.8, 1.2), ("seed", "-s", 3), ("limit", "-n", Tokens)];
@@ -191,10 +193,9 @@ public sealed class SamplingPresetTests
         ("mirostat", "--mirostat", 2), ("mirostat_tau", "--mirostat-ent", 3), ("mirostat_eta", "--mirostat-lr", 0.9)
     ];
 
-    // The temperature is that of the GGUF file, thus the text is the same with and without a preset.
     private static readonly SamplingValue[] Typical =
-        [("temperature", "", 0.5), ("repeat_penalty", "", 1.5), ("mirostat", "", 0), ("typical_p", "", 0.8), ("repeat_last_n", "", 20), ("presence_penalty", "", 0.3), ("frequency_penalty", "", 0.2)];
-    private static readonly SamplingValue[] Mirostat = [("temperature", "", 0.5), ("repeat_penalty", "", 1), ("mirostat", "", 2), ("mirostat_tau", "", 4), ("mirostat_eta", "", 0.3)];
+        [("repeat_penalty", "", 1.5), ("mirostat", "", 0), ("typical_p", "", 0.8), ("repeat_last_n", "", 20), ("presence_penalty", "", 0.3), ("frequency_penalty", "", 0.2)];
+    private static readonly SamplingValue[] Mirostat = [("repeat_penalty", "", 1), ("mirostat", "", 2), ("mirostat_tau", "", 4), ("mirostat_eta", "", 0.3)];
 
     [Theory]
     [InlineData("none")]
@@ -375,11 +376,11 @@ public sealed class SamplingPresetTests
     [InlineData("ollama")]
     public Task LoadInAChatUsesTheValuesOfTheNewModel(string compat) => WithModelsAsync(async path =>
     {
-        new ModelStore().CreateFromModelfile("other", ModelfileParser.Parse($"FROM {path}\nPARAMETER top_k 2\nPARAMETER temperature 1.5"));
+        new ModelStore().CreateFromModelfile("other", ModelfileParser.Parse($"FROM {path}\nPARAMETER top_k 2\nPARAMETER temperature 0.5"));
         string[] common = ["--raw", .. Engine, .. Layered(compat)], otherMinP = [.. common, "--min-p", "0.4"];
         var expected = await DispatchAsync([], ["run", "layered", Prompt, .. common]);
         Assert.NotEqual(expected, await DispatchAsync([], ["run", "layered", Prompt, .. otherMinP]));
-        Assert.Contains(">>> " + expected, await DispatchAsync([$"/set parameter min_p {MinP(compat)}", "/load layered", Prompt, "/bye"], ["run", "other", .. otherMinP]));
+        Assert.Contains(">>> " + expected, await DispatchAsync(["/set parameter min_p 0.3", "/load layered", Prompt, "/bye"], ["run", "other", .. otherMinP]));
     });
 
     /// <summary>Compare the text of a command that gets its values from several sources with the text for the same values given directly. Returns this text.</summary>
@@ -392,8 +393,7 @@ public sealed class SamplingPresetTests
         foreach (var value in wrong)
             Assert.True(text != await plain([.. expected.Where(v => v.Field != value.Field), value]), $"{name}: the text does not depend on {value.Field}.");
 
-        // Without a preset, the values in the GGUF file have no effect.
-        Assert.True(await plain(TeddLlm) == await plain([]), $"{name}: the defaults without a preset changed.");
+        Assert.True(await plain(TeddLlm) == await plain([]), $"{name}: the values without other sources changed.");
         return text;
     }
 
@@ -408,10 +408,10 @@ public sealed class SamplingPresetTests
         try
         {
             var path = Path.Combine(dir, "tiny.gguf");
-            TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path, ("temp", 0.5f), ("penalty_last_n", 1e10f)); // a window that is larger than the context
+            TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path, ("temp", 1f), ("penalty_last_n", 1e10f)); // a window that is larger than the context
             new ModelStore().CreateFromModelfile("layered", ModelfileParser.Parse($"FROM {path}\nPARAMETER top_k 12\nPARAMETER min_p 0.05"));
             var parameters = Complete.Select(v => FormattableString.Invariant($"\nPARAMETER {(v.Field == "limit" ? "num_predict" : v.Field)} {v.Value}"));
-            new ModelStore().CreateFromModelfile("complete", ModelfileParser.Parse($"FROM {path}{string.Concat(parameters)}\nPARAMETER repeat_last_n 64")); // the default, because a preset reads another value from the GGUF file
+            new ModelStore().CreateFromModelfile("complete", ModelfileParser.Parse($"FROM {path}{string.Concat(parameters)}"));
             await test(path);
         }
         finally

@@ -1,6 +1,6 @@
 // Purpose: sampling values for the commands that generate text (llama-cli mode, run, serve/server).
 // Responsibilities: hold the defaults of Tedd.LLM and, for --compat, of Ollama and llama.cpp, read the sampling values in a GGUF file, and apply the priority option > Modelfile > GGUF file > default.
-// Design intent: a GGUF file and a Modelfile contain values for one model, so the values are made for each model. Without --compat, the values in the GGUF file are not used.
+// Design intent: a GGUF file and a Modelfile contain values for one model, so the values are made for each model. --compat selects only the defaults, and which values llama.cpp reads from the GGUF file.
 using System.Globalization;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
@@ -26,7 +26,7 @@ public sealed class SamplingArguments
 /// <param name="arguments">The options of the command. It can get more values later.</param>
 public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArguments arguments)
 {
-    /// <summary>Make the sampling values for a model. Each source replaces the values of the one before it: defaults, GGUF file (only with --compat), Modelfile, options. The fields of a request come after these. Stop sequences add up.</summary>
+    /// <summary>Make the sampling values for a model. Each source replaces the values of the one before it: defaults, GGUF file, Modelfile, options. The fields of a request come after these. Stop sequences add up.</summary>
     public SamplingParams CreateFor(LoadedModel model)
     {
         var sampling = CreateFor(model.Weights.File.Metadata, model.Entry.Parameters);
@@ -37,7 +37,7 @@ public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArgum
     internal SamplingParams CreateFor(IReadOnlyDictionary<string, object> gguf, Dictionary<string, List<string>> modelfile)
     {
         var sampling = CreateDefaults();
-        if (compatibility != LlmCompatibility.None) ApplyGguf(gguf, sampling);
+        ApplyGguf(gguf, sampling);
         ParsedModelfile.ApplySampling(modelfile, sampling);
         arguments.ApplyTo(sampling);
         return sampling;
@@ -65,7 +65,8 @@ public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArgum
         };
     }
 
-    // Both tools use these values as defaults. Tedd.LLM has no XTC sampler and a fixed sampler order, so it ignores xtc_probability, xtc_threshold and sequence.
+    // The values that the author of the model recommends. Both tools use them as defaults, but llama.cpp does not read the last three. Tedd.LLM has no XTC sampler and a fixed sampler order, so it
+    // ignores xtc_probability, xtc_threshold and sequence.
     private void ApplyGguf(IReadOnlyDictionary<string, object> gguf, SamplingParams s)
     {
         if (TryGet("top_k", out var value)) s.TopK = ToInt(value);
@@ -78,7 +79,7 @@ public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArgum
         if (TryGet("mirostat_tau", out value)) s.MirostatTau = (float)value;
         if (TryGet("mirostat_eta", out value)) s.MirostatEta = (float)value;
 
-        if (compatibility != LlmCompatibility.Ollama) return;
+        if (compatibility == LlmCompatibility.LlamaCpp) return;
         if (TryGet("typ_p", out value)) s.TypicalP = (float)value;
         if (TryGet("penalty_present", out value)) s.PresencePenalty = (float)value;
         if (TryGet("penalty_freq", out value)) s.FrequencyPenalty = (float)value;

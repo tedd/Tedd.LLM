@@ -128,7 +128,6 @@ tedd-llm -m model.gguf -p "Hello" --compat llama.cpp
 | KV cache type on the CPU | `f32` | `f16` | `f16` |
 | Repeat penalty | 1.1 | 1.0 (off) | 1.0 (off) |
 | `top_p` / `min_p` | 0.95 / 0.05 | 0.95 / 0.05 | 0.9 / 0 (off) |
-| Sampling values in the GGUF file (`general.sampling.*`) | not used | used | used |
 
 - **Scope:** `run`, `serve`, `server`, and the llama-cli options use the complete preset. `bench` always selects the most probable token, so it uses only the KV cache type. In the library, `LlmEngineOptions.Compatibility` also selects only the KV cache type.
 - **Limits:** a preset sets values. It does not change the other defaults below, such as the sampler order, and it does not make the output identical to the other tool. Tedd.LLM does not use `general.sampling.sequence` and `general.sampling.xtc_*`, and it has Mirostat 2 but not Mirostat 1. It uses `mirostat` from a Modelfile, but Ollama ignores it. A renamed or symlinked `tedd-llm` does not select a preset.
@@ -140,7 +139,7 @@ With and without a preset, Tedd.LLM takes each sampling value from the first of 
 1. The HTTP request. The `/v1/*` endpoints also accept the sampling fields of `/completion`, such as `top_k` and `repeat_last_n`.
 2. The command-line options, such as `--temp` and `-n`. For `serve` and `server`, they are the defaults for all requests. In a chat with `run`, `/set` replaces them.
 3. The Modelfile of a stored model. A pulled model can also contain such values, and a model that you create `FROM` another stored model inherits them. `tedd-llm show <model> --parameters` shows them all.
-4. The GGUF file, but only with a preset. For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. The other tools use this value.
+4. The GGUF file (`general.sampling.*`). For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. With `--compat llama.cpp`, Tedd.LLM ignores `typ_p`, `penalty_present`, and `penalty_freq`, because llama.cpp does not read them.
 5. The defaults. The table above shows those that a preset changes. The others are the same with and without a preset, for example temperature 0.8 and `top_k` 40.
 
 Stop sequences are an exception: those of all sources apply together.
