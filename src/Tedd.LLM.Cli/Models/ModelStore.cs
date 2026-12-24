@@ -237,13 +237,19 @@ public sealed class ModelStore
     /// Read a small file of the store. The result is null if the file is not there, for example because another request has deleted it. Windows needs the sharing mode: without it, the read fails
     /// while another request replaces the file, and a deletion fails during the read.
     /// </summary>
-    private string ReadText(string path)
+    private string ReadText(string path) => ReadText(path, out _);
+
+    // The time comes from the open file. A query with the path fails while another request deletes the file.
+    private string ReadText(string path, out DateTime modified)
     {
+        modified = default;
         for (var time = Stopwatch.StartNew(); ;)
         {
             try
             {
-                using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8);
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                modified = File.GetLastWriteTimeUtc(file.SafeFileHandle);
+                using var reader = new StreamReader(file, Encoding.UTF8);
                 return reader.ReadToEnd();
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
@@ -726,7 +732,7 @@ public sealed class ModelStore
 
     private LocalModelEntry LoadManifestEntry(string root, string manifestPath, string displayName, bool isOllamaStore)
     {
-        var json = ReadText(manifestPath);
+        var json = ReadText(manifestPath, out var modified);
         if (json == null) return null;
         using var doc = JsonDocument.Parse(json);
         var el = doc.RootElement;
@@ -849,7 +855,7 @@ public sealed class ModelStore
             DraftModelPath = draftPath,
             Digest = cleanDigest,
             Size = size,
-            ModifiedAt = File.GetLastWriteTimeUtc(manifestPath),
+            ModifiedAt = modified,
             SystemPrompt = system,
             Template = template,
             License = license,

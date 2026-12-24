@@ -220,7 +220,8 @@ public sealed class ModelStoreTests
         [
             Repeat(() => Assert.NotNull(store.Resolve("a"))),
             Repeat(() => Assert.Contains(store.ListModels(), m => m.Name == "a:latest")),
-            Repeat(() => store.Resolve("b")) // It is found or not, but there is no error.
+            // It is found or not, but there is no error.
+            Repeat(() => store.Resolve("b")), Repeat(() => store.Resolve("b")), Repeat(() => store.Resolve("b"))
         ];
         var changes = 0;
         for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 500; changes++)
@@ -232,6 +233,45 @@ public sealed class ModelStoreTests
         stop.Cancel();
         Task.WaitAll(readers);
         Assert.True(changes > 1);
+    });
+
+    [Fact]
+    public void ADeletionThatStartsAfterTheReadOfAManifestHasNoEffect() => WithStore((store, dir) =>
+    {
+        if (!OperatingSystem.IsWindows()) return; // Other systems remove the name at once.
+        Pull(store, dir, "a");
+        var manifest = ManifestOf(store, "a");
+        var text = File.ReadAllBytes(manifest);
+        using var stop = new CancellationTokenSource();
+        var found = 0;
+        var readers = Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+                if (store.Resolve("a") is { } entry)
+                {
+                    Assert.True(entry.ModifiedAt.Year > 2000, $"{entry.ModifiedAt}"); // Windows gives the year 1601 for a file that is not there.
+                    Interlocked.Increment(ref found);
+                }
+        })).ToArray();
+        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 1000 && !readers.Any(r => r.IsFaulted);)
+        {
+            // The name stays until the last reader closes the file. Until then, each access with the name is refused.
+            try
+            {
+                using var reader = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose).Dispose();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            try
+            {
+                File.WriteAllBytes(Path.Combine(dir, "next"), text);
+                File.Move(Path.Combine(dir, "next"), manifest, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        stop.Cancel();
+        Task.WaitAll(readers);
+        Assert.True(found > 0);
     });
 
     [Fact]
