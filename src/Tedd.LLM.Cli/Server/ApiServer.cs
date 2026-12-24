@@ -53,7 +53,12 @@ public sealed class ApiServer : IAsyncDisposable
         _http = new MiniHttpServer(host, port, RouteAsync);
     }
 
-    public void Start() => _http.Start();
+    public void Start()
+    {
+        _manager.Store.DeleteOldParts();
+        _http.Start();
+    }
+
     public Task StopAsync() => _http.StopAsync();
     public ValueTask DisposeAsync() => _http.DisposeAsync();
 

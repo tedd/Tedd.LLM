@@ -1,8 +1,7 @@
 // Purpose: download GGUF models from Ollama's OCI v2 registry, Hugging Face repositories, or direct HTTPS URLs into ModelStore.
-// Responsibilities: stream blobs with SHA-256 verification, atomic rename, resume-safe temp files, and structured progress callbacks for CLI & /api/pull NDJSON.
+// Responsibilities: find the files of a model, download the blobs that are not in the store, and structured progress callbacks for CLI & /api/pull NDJSON. The store verifies the blobs.
 using System.Net;
 using System.Net.Http.Headers;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -107,8 +106,9 @@ public sealed class ModelPuller
                 continue;
             }
 
-            var blobUrl = $"{scheme}://{registry}/v2/{ns}/{model}/blobs/{digest}";
-            await DownloadBlobVerifiedAsync(http, blobUrl, destPath, digest, expectedSize, onProgress, ct);
+            using var blobReq = new HttpRequestMessage(HttpMethod.Get, $"{scheme}://{registry}/v2/{ns}/{model}/blobs/{digest}");
+            using var blobResp = await SendWithBearerAuthAsync(http, blobReq, ct);
+            await DownloadBlobAsync(blobResp, digest, expectedSize, $"pulling {ShortDigest(digest)}", onProgress, ct);
         }
 
         onProgress?.Invoke(new PullProgress("verifying sha256 digest"));
@@ -162,7 +162,8 @@ public sealed class ModelPuller
             preferred = ggufs[0];
 
         var downloadUrl = $"https://huggingface.co/{owner}/{repo}/resolve/main/{Uri.EscapeDataString(preferred.Path).Replace("%2F", "/")}";
-        var (digest, actualSize) = await DownloadUnknownDigestBlobAsync(http, downloadUrl, preferred.Size, onProgress, ct);
+        using var resp = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+        var (digest, actualSize) = await DownloadBlobAsync(resp, null, preferred.Size, "pulling model", onProgress, ct);
 
         var manifestJson = JsonSerializer.Serialize(new
         {
@@ -190,7 +191,8 @@ public sealed class ModelPuller
         var uri = new Uri(url);
         var fileName = Path.GetFileNameWithoutExtension(uri.AbsolutePath);
         if (string.IsNullOrWhiteSpace(fileName)) fileName = "downloaded-model";
-        var (digest, actualSize) = await DownloadUnknownDigestBlobAsync(http, url, 0, onProgress, ct);
+        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+        var (digest, actualSize) = await DownloadBlobAsync(resp, null, 0, "pulling model", onProgress, ct);
 
         var manifestJson = JsonSerializer.Serialize(new
         {
@@ -213,98 +215,21 @@ public sealed class ModelPuller
         return entry;
     }
 
-    private async Task DownloadBlobVerifiedAsync(
-        HttpClient http,
-        string url,
-        string destPath,
-        string expectedDigest,
-        long expectedSize,
-        Action<PullProgress> onProgress,
-        CancellationToken ct)
+    /// <summary>Download a blob into the store.</summary>
+    /// <param name="digest">Null if the source does not tell it.</param>
+    private async Task<(string Digest, long Size)> DownloadBlobAsync(HttpResponseMessage resp, string digest, long expectedSize, string status, Action<PullProgress> onProgress, CancellationToken ct)
     {
-        var tmpPath = destPath + ".part";
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        using var resp = await SendWithBearerAuthAsync(http, req, ct);
         resp.EnsureSuccessStatusCode();
-
         var total = resp.Content.Headers.ContentLength ?? expectedSize;
-        var status = $"pulling {ShortDigest(expectedDigest)}";
-        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-
-        await using (var src = await resp.Content.ReadAsStreamAsync(ct))
-        await using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true))
+        var lastReport = Environment.TickCount64;
+        await using var src = await resp.Content.ReadAsStreamAsync(ct);
+        return await _store.AddBlobAsync(src.ReadAsync, digest, completed =>
         {
-            var buf = new byte[256 * 1024];
-            long completed = 0;
-            var lastReport = Environment.TickCount64;
-            int read;
-            while ((read = await src.ReadAsync(buf, ct)) > 0)
-            {
-                await dst.WriteAsync(buf.AsMemory(0, read), ct);
-                sha.AppendData(buf, 0, read);
-                completed += read;
-                var now = Environment.TickCount64;
-                if (now - lastReport >= 150 || (total > 0 && completed >= total))
-                {
-                    lastReport = now;
-                    onProgress?.Invoke(new PullProgress(status, expectedDigest, total > 0 ? total : null, completed));
-                }
-            }
-        }
-
-        var actualDigest = "sha256:" + Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
-        if (expectedDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(actualDigest, expectedDigest, StringComparison.OrdinalIgnoreCase))
-        {
-            try { File.Delete(tmpPath); } catch { }
-            throw new InvalidDataException($"SHA-256 digest mismatch for blob: expected {expectedDigest}, got {actualDigest}.");
-        }
-
-        File.Move(tmpPath, destPath, overwrite: true);
-    }
-
-    private async Task<(string Digest, long Size)> DownloadUnknownDigestBlobAsync(
-        HttpClient http,
-        string url,
-        long expectedSize,
-        Action<PullProgress> onProgress,
-        CancellationToken ct)
-    {
-        var tmpPath = Path.Combine(_store.BlobsDir, $"download-{Guid.NewGuid():N}.part");
-        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-
-        var total = resp.Content.Headers.ContentLength ?? expectedSize;
-        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        long completed = 0;
-
-        await using (var src = await resp.Content.ReadAsStreamAsync(ct))
-        await using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true))
-        {
-            var buf = new byte[256 * 1024];
-            var lastReport = Environment.TickCount64;
-            int read;
-            while ((read = await src.ReadAsync(buf, ct)) > 0)
-            {
-                await dst.WriteAsync(buf.AsMemory(0, read), ct);
-                sha.AppendData(buf, 0, read);
-                completed += read;
-                var now = Environment.TickCount64;
-                if (now - lastReport >= 150 || (total > 0 && completed >= total))
-                {
-                    lastReport = now;
-                    onProgress?.Invoke(new PullProgress("pulling model", null, total > 0 ? total : null, completed));
-                }
-            }
-        }
-
-        var digest = "sha256:" + Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
-        var destPath = _store.GetBlobPath(_store.PrimaryRoot, digest);
-        if (File.Exists(destPath))
-            File.Delete(tmpPath);
-        else
-            File.Move(tmpPath, destPath, overwrite: true);
-        return (digest, completed);
+            var now = Environment.TickCount64;
+            if (now - lastReport < 150 && (total <= 0 || completed < total)) return;
+            lastReport = now;
+            onProgress?.Invoke(new PullProgress(status, digest, total > 0 ? total : null, completed));
+        }, ct);
     }
 
     private static async Task<HttpResponseMessage> SendWithBearerAuthAsync(HttpClient http, HttpRequestMessage req, CancellationToken ct)

@@ -1,5 +1,5 @@
 // Purpose: local GGUF & Ollama-compatible model registry managing manifests, blobs, Modelfile definitions, and read-only Ollama store discovery.
-// Responsibilities: resolve model names or direct .gguf paths, list/create/copy/delete/inspect models, and format Ollama-compatible model metadata.
+// Responsibilities: resolve model names or direct .gguf paths, add verified blobs, list/create/copy/delete/inspect models, and format Ollama-compatible model metadata.
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -149,6 +149,57 @@ public sealed class ModelStore
 
     public string GetBlobPath(string root, string digest)
         => Path.Combine(root, "blobs", digest.Replace(':', '-'));
+
+    /// <summary>
+    /// Add a blob from a source that gives its bytes in parts. The file gets the name of the blob only when it is complete, so that nobody finds a part of a blob. If the source fails or the caller
+    /// cancels, no file stays.
+    /// </summary>
+    /// <param name="read">Writes the next bytes to the buffer and returns their number, which is 0 at the end.</param>
+    /// <param name="expectedDigest">The digest that the bytes must have, or null if the source does not tell it.</param>
+    /// <param name="onProgress">Gets the number of bytes that are written.</param>
+    public async Task<(string Digest, long Size)> AddBlobAsync(Func<Memory<byte>, CancellationToken, ValueTask<int>> read, string expectedDigest, Action<long> onProgress, CancellationToken ct)
+    {
+        var part = Path.Combine(BlobsDir, $"{Guid.NewGuid():N}.part");
+        try
+        {
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long size = 0;
+            await using (var file = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true))
+            {
+                var buffer = new byte[256 * 1024];
+                int count;
+                while ((count = await read(buffer, ct)) > 0)
+                {
+                    await file.WriteAsync(buffer.AsMemory(0, count), ct);
+                    sha.AppendData(buffer, 0, count);
+                    size += count;
+                    onProgress?.Invoke(size);
+                }
+            }
+            var digest = "sha256:" + Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+            if (expectedDigest != null && !string.Equals(digest, expectedDigest, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"SHA-256 digest mismatch for blob: expected {expectedDigest}, got {digest}.");
+            var path = GetBlobPath(PrimaryRoot, digest);
+            try { File.Move(part, path); }
+            catch (IOException) when (File.Exists(path)) { } // The store already has this blob, and a loaded model can use it.
+            return (digest, size);
+        }
+        finally
+        {
+            try { File.Delete(part); } catch { } // No effect if the blob is complete. If it fails, DeleteOldParts deletes the file later.
+        }
+    }
+
+    /// <summary>Delete the parts of blobs that stayed because their process ended. A file that is less than one day old can belong to another process that still writes it.</summary>
+    public void DeleteOldParts()
+    {
+        if (!Directory.Exists(BlobsDir)) return;
+        foreach (var part in Directory.EnumerateFiles(BlobsDir, "*.part", new EnumerationOptions { IgnoreInaccessible = true }))
+        {
+            if (File.GetLastWriteTimeUtc(part) >= DateTime.UtcNow.AddDays(-1)) continue;
+            try { File.Delete(part); } catch { } // The next start tries again.
+        }
+    }
 
     /// <summary>Resolve a user-supplied model argument (direct .gguf file path OR registered model name).</summary>
     public LocalModelEntry Resolve(string nameOrPath)
