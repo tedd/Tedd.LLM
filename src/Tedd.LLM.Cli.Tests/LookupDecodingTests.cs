@@ -148,6 +148,38 @@ public sealed class LookupDecodingTests
         Assert.Equal(actual.ContextTokens, models[0].Slots.All.MaxBy(s => s.LastUse).Cached.Span.ToArray().Append(actual.GeneratedTokens[^1]));
     });
 
+    /// <summary>The number of tokens in the slots decides which cache the server removes first. It must not depend on drafts.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("qwen35")]
+    [InlineData("qwen35-equal")]
+    [InlineData("lfm2")]
+    public Task ACancelledGenerationLeavesNoDrafts(string arch) => WithModelsAsync(2, async models =>
+    {
+        models[1].Engine.DraftCost.Fixed = 0.1f;
+        for (var seed = 1; seed <= 5; seed++)
+        {
+            var sampling = CreateSampling("seeded", seed);
+            var total = (await GenerateAsync(models[0], Repetitive, sampling, lookup: false)).Chunks.Count;
+            await GenerateAsync(models[1], Repetitive, sampling, lookup: false);
+            for (var last = 1; last < total - 1; last++)
+            {
+                for (var m = 0; m < 2; m++)
+                {
+                    using var cancel = new CancellationTokenSource();
+                    var chunks = 0;
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GenerationRunner.GenerateAsync(
+                        models[m],
+                        new GenerationRequest { Prompt = Repetitive, Sampling = sampling.Clone(), Lookup = m == 1 },
+                        _ => { if (++chunks == last) cancel.Cancel(); return Task.CompletedTask; },
+                        freshlyLoaded: false,
+                        cancel.Token));
+                }
+                Assert.Equal(models[0].Slots.All.Select(s => s.Sequence?.TokenCount), models[1].Slots.All.Select(s => s.Sequence?.TokenCount));
+            }
+        }
+    }, arch: arch);
+
     [Fact]
     public void LookupIsAnOption()
     {

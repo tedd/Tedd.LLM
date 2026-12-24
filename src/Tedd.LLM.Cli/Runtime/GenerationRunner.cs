@@ -216,62 +216,69 @@ public static class GenerationRunner
 
         var evalSw = Stopwatch.StartNew();
         using var participant = scheduler.Join(seq);
-        for (var step = 0; step < maxGen; step++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-
-            var nextTok = sampler.Sample(decoder != null ? decoder.Logits : logits);
-            if (tokenizer.IsEndOfGeneration(nextTok))
+            for (var step = 0; step < maxGen; step++)
             {
-                doneReason = "stop";
-                break;
-            }
+                ct.ThrowIfCancellationRequested();
 
-            generatedTokens.Add(nextTok);
-
-            // Decode token UTF-8 bytes through stateful Decoder (handles multi-byte chars split across tokens).
-            var piece = tokenizer.GetTokenBytes(nextTok, includeSpecial: request.IncludeSpecialInOutput);
-            if (!piece.IsEmpty)
-            {
-                if (piece.Length > tokenByteBuf.Length) tokenByteBuf = new byte[piece.Length];
-                piece.CopyTo(tokenByteBuf);
-                if (charBuf.Length < piece.Length + 4) charBuf = new char[piece.Length + 4];
-                var charCount = utf8Decoder.GetChars(tokenByteBuf, 0, piece.Length, charBuf, 0, flush: false);
-                if (charCount > 0)
+                var nextTok = sampler.Sample(decoder != null ? decoder.Logits : logits);
+                if (tokenizer.IsEndOfGeneration(nextTok))
                 {
-                    var textPiece = new string(charBuf, 0, charCount);
-                    var safe = stopDetector.Push(textPiece);
-                    if (safe.Length > 0) await WriteAsync(safe);
-                    if (stopDetector.IsStopped)
+                    doneReason = "stop";
+                    break;
+                }
+
+                generatedTokens.Add(nextTok);
+
+                // Decode token UTF-8 bytes through stateful Decoder (handles multi-byte chars split across tokens).
+                var piece = tokenizer.GetTokenBytes(nextTok, includeSpecial: request.IncludeSpecialInOutput);
+                if (!piece.IsEmpty)
+                {
+                    if (piece.Length > tokenByteBuf.Length) tokenByteBuf = new byte[piece.Length];
+                    piece.CopyTo(tokenByteBuf);
+                    if (charBuf.Length < piece.Length + 4) charBuf = new char[piece.Length + 4];
+                    var charCount = utf8Decoder.GetChars(tokenByteBuf, 0, piece.Length, charBuf, 0, flush: false);
+                    if (charCount > 0)
                     {
-                        doneReason = "stop";
-                        break;
+                        var textPiece = new string(charBuf, 0, charCount);
+                        var safe = stopDetector.Push(textPiece);
+                        if (safe.Length > 0) await WriteAsync(safe);
+                        if (stopDetector.IsStopped)
+                        {
+                            doneReason = "stop";
+                            break;
+                        }
                     }
                 }
-            }
 
-            if (step + 1 >= maxGen)
-            {
-                doneReason = "length";
-                break;
-            }
-
-            // Drafts are useful only while no other generation decodes: a shared batch has one token per sequence.
-            var isAlone = scheduler.DecoderCount == 1;
-            if (decoder != null)
-            {
-                if (isAlone)
+                if (step + 1 >= maxGen)
                 {
-                    var remaining = maxGen - step - 1;
-                    await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, Selection()));
-                    continue;
+                    doneReason = "length";
+                    break;
                 }
-                if (decoder.AdvanceWithoutPass(nextTok, Selection())) continue;
+
+                // Drafts are useful only while no other generation decodes: a shared batch has one token per sequence.
+                var isAlone = scheduler.DecoderCount == 1;
+                if (decoder != null)
+                {
+                    if (isAlone)
+                    {
+                        var remaining = maxGen - step - 1;
+                        await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, Selection()));
+                        continue;
+                    }
+                    if (decoder.AdvanceWithoutPass(nextTok, Selection())) continue;
+                }
+                await scheduler.DecodeAsync(participant, nextTok, logits, Selection());
             }
-            await scheduler.DecodeAsync(participant, nextTok, logits, Selection());
         }
-        participant.Dispose();
-        decoder?.Finish();
+        finally
+        {
+            // Also after a cancellation or an error. Drafts that nobody chose would count as tokens of the slot, and the slot could lose its cache earlier.
+            participant.Dispose();
+            decoder?.Finish();
+        }
 
         // Flush any pending multi-byte UTF-8 state and stop-sequence holdback characters.
         var tailChars = utf8Decoder.GetChars([], 0, 0, charBuf, 0, flush: true);
