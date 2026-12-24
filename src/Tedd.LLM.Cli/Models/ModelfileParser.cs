@@ -32,6 +32,33 @@ public sealed class ParsedModelfile
         list.Add(value);
     }
 
+    /// <summary>The reason why a chat cannot use this value of a parameter, or null.</summary>
+    public static string CheckParameter(string name, IReadOnlyList<string> values)
+    {
+        string type;
+        Func<string, bool> isValid;
+        switch (name.ToLowerInvariant())
+        {
+            case "stop": return values.Count > 0 && values.All(v => v.Length > 0) ? null : "'stop' needs a text";
+            case "temperature" or "top_p" or "min_p" or "typical_p" or "repeat_penalty" or "presence_penalty" or "frequency_penalty" or "mirostat_tau" or "mirostat_eta":
+                (type, isValid) = ("float", v => float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && float.IsFinite(number));
+                break;
+            case "top_k" or "repeat_last_n" or "mirostat" or "num_predict" or "num_ctx" or "num_gpu" or "num_thread":
+                (type, isValid) = ("int", v => int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out _));
+                break;
+            case "seed":
+                (type, isValid) = ("int", v => long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out _));
+                break;
+            default: return $"unknown parameter '{name}'";
+        }
+        if (values.Count != 1) return $"'{name}' needs one value";
+        return isValid(values[0]) ? null : $"invalid {type} value '{values[0]}' for '{name}'";
+    }
+
+    /// <summary>The last value of an integer parameter, or null.</summary>
+    public static int? GetInt(Dictionary<string, List<string>> parameters, string name) =>
+        parameters.TryGetValue(name, out var values) && int.TryParse(values.LastOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
+
     /// <summary>Set the sampling values of a stored model. Its other parameters, such as num_ctx, have no effect here.</summary>
     public static void ApplySampling(Dictionary<string, List<string>> parameters, SamplingParams sampling)
     {
@@ -212,6 +239,7 @@ public static class ModelfileParser
                 pos = s.Length;
                 return s[start..];
             }
+            while (endIdx + 3 < s.Length && s[endIdx + 3] == '"') endIdx++; // The text itself ends with a quotation mark.
             var inner = s[start..endIdx];
             pos = endIdx + 3;
             // Consume remainder of line.

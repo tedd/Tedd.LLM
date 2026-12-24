@@ -3,6 +3,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
@@ -162,13 +163,13 @@ public static class OllamaCommandHandler
                     gpuLayers = v is "all" or "auto" ? -1 : int.Parse(v, CultureInfo.InvariantCulture);
                     break;
                 }
-                case "--temp": case "--temperature": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Temperature = v); break;
-                case "--top-k": samplingArgs.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TopK = v); break;
-                case "--top-p": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.TopP = v); break;
-                case "--min-p": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MinP = v); break;
-                case "--repeat-penalty": samplingArgs.Add(float.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.RepeatPenalty = v); break;
-                case "--seed": case "-s": samplingArgs.Add(long.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.Seed = v); break;
-                case "-n": case "--num-predict": case "--n-predict": samplingArgs.Add(int.Parse(Next(), CultureInfo.InvariantCulture), (s, v) => s.MaxTokens = v); break;
+                case "--temp": case "--temperature": samplingArgs.Set("temperature", Next()); break;
+                case "--top-k": samplingArgs.Set("top_k", Next()); break;
+                case "--top-p": samplingArgs.Set("top_p", Next()); break;
+                case "--min-p": samplingArgs.Set("min_p", Next()); break;
+                case "--repeat-penalty": samplingArgs.Set("repeat_penalty", Next()); break;
+                case "--seed": case "-s": samplingArgs.Set("seed", Next()); break;
+                case "-n": case "--num-predict": case "--n-predict": samplingArgs.Set("num_predict", Next()); break;
                 case "--system": case "-sys": systemPrompt = Next(); break;
                 case "--grammar": samplingArgs.Add(Next(), (s, v) => s.GrammarText = v); break;
                 case "--grammar-file": samplingArgs.Add(await File.ReadAllTextAsync(Next(), ct), (s, v) => s.GrammarText = v); break;
@@ -207,16 +208,22 @@ public static class OllamaCommandHandler
             Console.Error.WriteLine();
         }
 
-        // The Modelfile supplies the values that the options do not set. The sampling values follow after the load.
-        int? FromModelfile(string parameter) =>
-            entry.Parameters.TryGetValue(parameter, out var values) && int.TryParse(values.LastOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
-        ctxSize ??= FromModelfile("num_ctx");
-        gpuLayers ??= FromModelfile("num_gpu");
-        threads ??= FromModelfile("num_thread");
-        systemPrompt ??= entry.SystemPrompt;
+        // The priority is /set, option, Modelfile of the model. The sampling values follow after the load.
+        (int? Context, int? GpuLayers, int? Threads) FindEngineValues(LocalModelEntry model)
+        {
+            int? Find(string name, int? option) => ParsedModelfile.GetInt(samplingArgs.Parameters, name) ?? option ?? ParsedModelfile.GetInt(model.Parameters, name);
+            return (Find("num_ctx", ctxSize), Find("num_gpu", gpuLayers), Find("num_thread", threads));
+        }
 
+        LoadedModel LoadModel(LocalModelEntry model)
+        {
+            var values = FindEngineValues(model);
+            return LoadedModel.Load(model, values.Context, values.GpuLayers, values.Threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft);
+        }
+
+        systemPrompt ??= entry.SystemPrompt;
         draft = draft with { ModelPath = entry.ModelPath }; // Not for the models of /load
-        using var loaded = LoadedModel.Load(entry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft);
+        using var loaded = LoadModel(entry);
         var sampling = samplingPreset.CreateFor(loaded);
         if (verbose)
             Console.Error.WriteLine($"Loaded {entry.Name} [{loaded.PlacementDescription}, ctx={loaded.ContextLength}] in {loaded.LoadDurationNs / 1e6:F1} ms");
@@ -240,12 +247,26 @@ public static class OllamaCommandHandler
         }
 
         // Interactive Ollama REPL.
-        var history = new List<ChatMessage>(entry.Messages);
         var activeModel = loaded;
+        var history = new List<ChatMessage>(entry.Messages);
         var activeSystem = systemPrompt;
         var activeTemplate = entry.Template;
         var activeSampling = sampling;
         var keepHistory = !string.Equals(Environment.GetEnvironmentVariable("OLLAMA_NOHISTORY"), "1", StringComparison.Ordinal);
+
+        // The messages of the model are a part of each chat.
+        void ClearHistory()
+        {
+            history.Clear();
+            history.AddRange(activeModel.Entry.Messages);
+        }
+
+        void Activate(LocalModelEntry model)
+        {
+            var next = LoadModel(model); // After an error, the chat continues with the current model.
+            activeModel.Dispose();
+            activeModel = next;
+        }
 
         Console.Error.WriteLine($"Running {activeModel.Entry.Name} ({activeModel.PlacementDescription}, ctx={activeModel.ContextLength})");
         Console.Error.WriteLine("Send a message (/? for help, /bye to exit)");
@@ -266,36 +287,73 @@ public static class OllamaCommandHandler
                     if (trimmed is "/?" or "/help") { PrintReplHelp(); continue; }
                     if (trimmed == "/clear")
                     {
-                        history.Clear();
+                        ClearHistory();
                         Console.Error.WriteLine("Cleared session context");
                         continue;
                     }
                     if (trimmed.StartsWith("/set ", StringComparison.OrdinalIgnoreCase))
                     {
-                        HandleReplSet(trimmed[5..].Trim(), activeSampling, samplingArgs, ref activeSystem, ref activeTemplate, ref verbose, ref keepHistory, ref think);
+                        var (values, previous) = (FindEngineValues(activeModel.Entry), new Dictionary<string, List<string>>(samplingArgs.Parameters));
+                        HandleReplSet(trimmed[5..].Trim(), samplingArgs, ref activeSystem, ref activeTemplate, ref verbose, ref keepHistory, ref think);
+                        if (FindEngineValues(activeModel.Entry) != values)
+                        {
+                            try
+                            {
+                                Activate(activeModel.Entry);
+                                Console.Error.WriteLine($"Loaded the model again ({activeModel.PlacementDescription}, ctx={activeModel.ContextLength})");
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                foreach (var name in new[] { "num_ctx", "num_gpu", "num_thread" })
+                                {
+                                    samplingArgs.Parameters.Remove(name);
+                                    if (previous.TryGetValue(name, out var value)) samplingArgs.Parameters[name] = value;
+                                }
+                                Console.Error.WriteLine($"Error: cannot load the model with this parameter. {ex.Message}");
+                            }
+                        }
+                        activeSampling = samplingPreset.CreateFor(activeModel);
                         continue;
                     }
                     if (trimmed.StartsWith("/show", StringComparison.OrdinalIgnoreCase))
                     {
                         var sub = trimmed.Length > 5 ? trimmed[5..].Trim() : "info";
+                        if (sub.Equals("parameters", StringComparison.OrdinalIgnoreCase) && samplingArgs.Parameters.Count > 0)
+                        {
+                            Console.WriteLine("Parameters of this chat:");
+                            PrintParameters(samplingArgs.Parameters);
+                            Console.WriteLine("Parameters of the model:");
+                        }
                         PrintModelShow(activeModel.Entry, sub);
                         continue;
                     }
-                    if (trimmed.StartsWith("/save ", StringComparison.OrdinalIgnoreCase))
+                    if (trimmed.Equals("/save", StringComparison.OrdinalIgnoreCase) || trimmed.StartsWith("/save ", StringComparison.OrdinalIgnoreCase))
                     {
-                        var saveName = trimmed[6..].Trim();
-                        var mf = new ParsedModelfile
+                        if (trimmed[5..].Split((char[])null, StringSplitOptions.RemoveEmptyEntries) is not [var saveName])
                         {
-                            From = activeModel.Entry.IsExternalFile ? activeModel.Entry.ModelPath : activeModel.Entry.Name,
-                            Draft = File.Exists(activeModel.Entry.DraftModelPath) ? activeModel.Entry.DraftModelPath : null,
-                            System = activeSystem,
-                            Template = activeTemplate,
-                        };
-                        mf.AddParameter("temperature", activeSampling.Temperature.ToString(CultureInfo.InvariantCulture));
-                        mf.AddParameter("top_k", activeSampling.TopK.ToString(CultureInfo.InvariantCulture));
-                        mf.AddParameter("top_p", activeSampling.TopP.ToString(CultureInfo.InvariantCulture));
-                        store.CreateFromModelfile(saveName, mf);
-                        Console.Error.WriteLine($"Created new model '{saveName}'");
+                            Console.Error.WriteLine("Usage: /save <model>");
+                            continue;
+                        }
+                        try
+                        {
+                            // Only the values that the user set. The new model gets all others from its parent, and the defaults stay those of the program.
+                            var parent = activeModel.Entry;
+                            var mf = new ParsedModelfile { From = store.GetReference(parent), System = activeSystem, Template = activeTemplate };
+                            foreach (var (name, values) in samplingArgs.Parameters) mf.Parameters[name] = values;
+                            // The stop sequences of all sources apply together in the chat, but in the store a new list replaces that of the parent.
+                            if (mf.Parameters.TryGetValue("stop", out var stops) && parent.Parameters.TryGetValue("stop", out var inherited))
+                                mf.Parameters["stop"] = [.. inherited.Union(stops)];
+                            store.CreateFromModelfile(saveName, mf);
+                            Console.Error.WriteLine($"Created new model '{saveName}'");
+                            if (mf.Parameters.Count > 0)
+                                Console.Error.WriteLine($"Saved parameters: {string.Join(", ", mf.Parameters.SelectMany(p => p.Value.Select(v => $"{p.Key} {v}")))}");
+                            if (activeSampling.JsonFormat || activeSampling.JsonSchemaText != null || activeSampling.GrammarText != null || think != null)
+                                Console.Error.WriteLine("The output format, the grammar and the thinking mode are not a part of a model, thus they are not saved.");
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Console.Error.WriteLine($"Error: cannot create the model '{saveName}'. {ex.Message}"); // The chat continues.
+                        }
                         continue;
                     }
                     if (trimmed.StartsWith("/load ", StringComparison.OrdinalIgnoreCase))
@@ -307,10 +365,13 @@ public static class OllamaCommandHandler
                             Console.Error.WriteLine($"Error: model '{newName}' not found.");
                             continue;
                         }
-                        var nextLoaded = LoadedModel.Load(newEntry, ctxSize, gpuLayers, threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft);
-                        if (!ReferenceEquals(activeModel, loaded)) activeModel.Dispose();
-                        activeModel = nextLoaded;
-                        history.Clear();
+                        try { Activate(newEntry); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Console.Error.WriteLine($"Error: cannot load the model '{newName}'. {ex.Message}");
+                            continue;
+                        }
+                        ClearHistory();
                         activeSystem = newEntry.SystemPrompt;
                         activeTemplate = newEntry.Template;
                         activeSampling = samplingPreset.CreateFor(activeModel);
@@ -330,13 +391,12 @@ public static class OllamaCommandHandler
                 if (keepHistory)
                     history.Add(new ChatMessage("assistant", res.Content));
                 else
-                    history.Clear();
+                    ClearHistory();
             }
         }
         finally
         {
-            if (!ReferenceEquals(activeModel, loaded))
-                activeModel.Dispose();
+            activeModel.Dispose();
         }
 
         return 0;
@@ -710,6 +770,13 @@ public static class OllamaCommandHandler
         return 1;
     }
 
+    private static void PrintParameters(Dictionary<string, List<string>> parameters)
+    {
+        foreach (var (name, values) in parameters)
+            foreach (var value in values)
+                Console.WriteLine($"{name,-20} {value}");
+    }
+
     private static void PrintModelShow(LocalModelEntry entry, string section)
     {
         switch (section.ToLowerInvariant())
@@ -727,9 +794,7 @@ public static class OllamaCommandHandler
                 Console.WriteLine(entry.Template ?? string.Empty);
                 return;
             case "parameters":
-                foreach (var (k, vals) in entry.Parameters)
-                    foreach (var v in vals)
-                        Console.WriteLine($"{k,-20} {v}");
+                PrintParameters(entry.Parameters);
                 return;
             default:
                 var info = ModelStore.ReadModelInfo(entry.ModelPath);
@@ -797,7 +862,6 @@ public static class OllamaCommandHandler
 
     private static void HandleReplSet(
         string arg,
-        SamplingParams sampling,
         SamplingArguments samplingArgs,
         ref string systemPrompt,
         ref string template,
@@ -808,13 +872,6 @@ public static class OllamaCommandHandler
         var parts = arg.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return;
 
-        // Record the value too, because /load makes new sampling values for the new model.
-        void Set<T>(T value, Action<SamplingParams, T> assign)
-        {
-            assign(sampling, value);
-            samplingArgs.Add(value, assign);
-        }
-
         switch (parts[0].ToLowerInvariant())
         {
             case "verbose": verbose = true; Console.Error.WriteLine("Set 'verbose' mode."); break;
@@ -823,13 +880,14 @@ public static class OllamaCommandHandler
             case "nohistory": keepHistory = false; Console.Error.WriteLine("Disabled history."); break;
             case "think": think = true; Console.Error.WriteLine("Enabled thinking."); break;
             case "nothink": think = false; Console.Error.WriteLine("Disabled thinking."); break;
-            case "noformat": Set(false, (s, v) => { s.JsonFormat = v; s.JsonSchemaText = null; }); Console.Error.WriteLine("Cleared output format."); break;
+            case "noformat": samplingArgs.Add(false, (s, v) => { s.JsonFormat = v; s.JsonSchemaText = null; }); Console.Error.WriteLine("Cleared output format."); break;
             case "format":
                 if (parts.Length >= 2 && parts[1].Equals("json", StringComparison.OrdinalIgnoreCase))
                 {
-                    Set(true, (s, v) => s.JsonFormat = v);
+                    samplingArgs.Add(true, (s, v) => s.JsonFormat = v);
                     Console.Error.WriteLine("Set format to 'json'.");
                 }
+                else Console.Error.WriteLine("Usage: /set format json");
                 break;
             case "system":
                 systemPrompt = arg.Length > 6 ? arg[6..].Trim() : string.Empty;
@@ -841,10 +899,16 @@ public static class OllamaCommandHandler
                 break;
             case "parameter":
                 if (parts.Length < 3) { Console.Error.WriteLine("Usage: /set parameter <name> <value>"); return; }
-                var mf = new ParsedModelfile();
-                mf.AddParameter(parts[1], parts[2]);
-                Set(mf.Parameters, (s, v) => ParsedModelfile.ApplySampling(v, s));
-                Console.Error.WriteLine($"Set parameter '{parts[1]}' to '{parts[2]}'");
+                try
+                {
+                    // Several words are several stop sequences, but words in quotation marks are one.
+                    samplingArgs.Set(parts[1], [.. Regex.Matches(parts[2], "\"([^\"]*)\"|\\S+").Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Value)]);
+                    Console.Error.WriteLine($"Set parameter '{parts[1]}' to '{parts[2]}'");
+                }
+                catch (ArgumentException ex)
+                {
+                    Console.Error.WriteLine($"Couldn't set parameter: {ex.Message}");
+                }
                 break;
             default:
                 Console.Error.WriteLine($"Unknown /set option '{parts[0]}'.");
@@ -856,7 +920,8 @@ public static class OllamaCommandHandler
     {
         Console.Error.WriteLine("""
             Available Commands:
-              /set parameter <key> <val>   Set temperature, top_k, top_p, min_p, repeat_penalty, seed, num_predict, stop
+              /set parameter <key> <val>   Set temperature, top_k, top_p, min_p, typical_p, repeat_penalty, repeat_last_n, presence_penalty,
+                                           frequency_penalty, mirostat, mirostat_tau, mirostat_eta, seed, num_predict, stop, num_ctx, num_gpu, num_thread
               /set system <message>        Set system prompt
               /set template <template>     Set custom prompt template
               /set format json | /set noformat
@@ -865,7 +930,7 @@ public static class OllamaCommandHandler
               /set verbose | /set quiet
               /show info|modelfile|parameters|system|template|license
               /load <model>                Load a different model or GGUF path
-              /save <model>                Save current session settings as a model
+              /save <model>                Save the model with the system prompt, the template and the parameters of this chat
               /clear                       Clear conversation history
               /bye                         Exit
               /?, /help                    Show this help

@@ -397,6 +397,9 @@ public sealed class ModelStore
         return results.Values.OrderByDescending(m => m.ModifiedAt).ToList();
     }
 
+    /// <summary>The text for FROM that finds the model again. The name of a model file has no directory, thus it is not sufficient for a file outside of the working directory.</summary>
+    public string GetReference(LocalModelEntry entry) => Resolve(entry.Name)?.ModelPath == entry.ModelPath ? entry.Name : entry.ModelPath;
+
     /// <summary>Create or overwrite a local model manifest from a parsed Modelfile (supporting FROM local.gguf or FROM existing-model).</summary>
     public LocalModelEntry CreateFromModelfile(string modelName, ParsedModelfile mf, string baseDirectory = null)
     {
@@ -460,9 +463,7 @@ public sealed class ModelStore
         foreach (var (k, v) in mf.Parameters)
             mergedParams[k] = [.. v];
 
-        var mergedMessages = new List<ChatMessage>();
-        if (parent != null) mergedMessages.AddRange(parent.Messages);
-        mergedMessages.AddRange(mf.Messages);
+        var messages = mf.Messages.Count > 0 || parent == null ? mf.Messages : parent.Messages; // As in Ollama, new messages replace those of the parent.
 
         // Compute fast stable digest for external files (avoids reading multi-GB files on create),
         // or reuse existing blob digest for blob-backed models.
@@ -483,7 +484,7 @@ public sealed class ModelStore
             Template = template,
             License = license,
             Parameters = mergedParams.Count > 0 ? mergedParams : null,
-            Messages = mergedMessages.Count > 0 ? mergedMessages : null,
+            Messages = messages.Count > 0 ? messages : null,
             Modelfile = mf.RawText,
             Layers =
             [
@@ -852,7 +853,7 @@ public sealed class ModelStore
             Family = family ?? "llama",
             ParameterSize = paramSize ?? string.Empty,
             QuantizationLevel = quantLevel ?? string.Empty,
-            ModelfileText = modelfile ?? BuildSyntheticModelfile(modelPath, draftPath, system, template, parameters),
+            ModelfileText = string.IsNullOrWhiteSpace(modelfile) ? BuildSyntheticModelfile(modelPath, draftPath, system, template, license, parameters, messages) : modelfile,
             IsExternalFile = isExternal,
             IsFromOllamaStore = isOllamaStore,
         };
@@ -933,8 +934,13 @@ public sealed class ModelStore
         catch { }
     }
 
-    private static string BuildSyntheticModelfile(string modelPath, string draftPath, string system, string template, Dictionary<string, List<string>> parameters)
+    private static string BuildSyntheticModelfile(string modelPath, string draftPath, string system, string template, string license, Dictionary<string, List<string>> parameters, List<ChatMessage> messages)
     {
+        // The parser removes quotation marks and spaces at the ends of a line. It does not change a text in triple quotation marks.
+        static string Quote(string value) => value.Length == 0 || value.Contains('\n') || value.Contains('\r') || value[0] is ' ' or '\t' or '"' or '\'' || value[^1] is ' ' or '\t' or '"' or '\''
+            ? $"\"\"\"{value}\"\"\""
+            : value;
+
         var sb = new StringBuilder();
         sb.AppendLine($"FROM {modelPath}");
         if (draftPath != null)
@@ -945,7 +951,11 @@ public sealed class ModelStore
             sb.AppendLine($"SYSTEM \"\"\"{system}\"\"\"");
         foreach (var (k, vals) in parameters)
             foreach (var v in vals)
-                sb.AppendLine($"PARAMETER {k} {v}");
+                sb.AppendLine($"PARAMETER {k} {Quote(v)}");
+        if (!string.IsNullOrEmpty(license))
+            sb.AppendLine($"LICENSE \"\"\"{license}\"\"\"");
+        foreach (var message in messages)
+            sb.AppendLine($"MESSAGE {message.Role} {Quote(message.Content ?? string.Empty)}");
         return sb.ToString();
     }
 

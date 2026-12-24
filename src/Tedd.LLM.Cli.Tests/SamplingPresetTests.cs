@@ -178,7 +178,7 @@ public sealed class SamplingPresetTests
     private const int Seed = 14; // with this seed, and with that of "complete", each value changes the text of every command
 
     private static readonly string[] Endpoints = ["/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/completion", "/infill"];
-    private static readonly string[] Engine = ["-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32"];
+    internal static readonly string[] Engine = ["-c", "128", "-ngl", "0", "-t", "2", "-ctk", "f32"];
 
     [Theory]
     [InlineData("none")]
@@ -455,7 +455,7 @@ public sealed class SamplingPresetTests
     private static string[] ToOptions(SamplingValue[] values) => ["-s", $"{Seed}", "-n", $"{Tokens}", .. values.SelectMany(ToOption)];
     private static string[] ToOption(SamplingValue value) => [value.Option, FormattableString.Invariant($"{value.Value}")];
 
-    private static async Task WithModelsAsync(Func<string, Task> test)
+    internal static async Task WithModelsAsync(Func<string, Task> test)
     {
         var dir = TeddLlmCliTests.CreateTempDir();
         var models = Environment.GetEnvironmentVariable("OLLAMA_MODELS");
@@ -544,7 +544,7 @@ public sealed class SamplingPresetTests
         }).GetString();
     }
 
-    private static async Task<string> DispatchAsync(string[] input, string[] args)
+    internal static async Task<string> DispatchAsync(string[] input, string[] args)
     {
         var (stdin, stdout) = (Console.In, Console.Out);
         using var output = new StringWriter();

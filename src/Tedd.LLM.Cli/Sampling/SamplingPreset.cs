@@ -13,11 +13,22 @@ public sealed class SamplingArguments
 {
     private readonly List<Action<SamplingParams>> _assignments = [];
 
+    /// <summary>The values that have a name in a Modelfile, thus /save can store them.</summary>
+    public Dictionary<string, List<string>> Parameters { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     public void Add<T>(T value, Action<SamplingParams, T> assign) => _assignments.Add(s => assign(s, value));
+
+    /// <summary>Set a parameter with its name in a Modelfile. It replaces the earlier values of this name, also stop sequences.</summary>
+    public void Set(string name, params string[] values)
+    {
+        if (ParsedModelfile.CheckParameter(name, values) is { } error) throw new ArgumentException(error);
+        Parameters[name.ToLowerInvariant()] = [.. values];
+    }
 
     public void ApplyTo(SamplingParams sampling)
     {
         foreach (var assign in _assignments) assign(sampling);
+        ParsedModelfile.ApplySampling(Parameters, sampling);
     }
 }
 
