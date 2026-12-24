@@ -125,12 +125,21 @@ tedd-llm -m model.gguf -p "Hello" --compat llama.cpp
 | Repeat penalty | 1.1 | 1.0 (off) | 1.0 (off) |
 | `top_p` / `min_p` | 0.95 / 0.05 | 0.95 / 0.05 | 0.9 / 0 (off) |
 | Sampling values in the GGUF file (`general.sampling.*`) | not used | used | used |
-| Sampling values of the model (Modelfile) | used by `/api/*`; `run` replaces `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, and `num_predict` with its own defaults; not used by `-m`, `/v1/*`, and `/completion` | used | used |
-| Sampling options of `serve` and `server`, such as `--temp` | ignored | defaults for all requests | defaults for all requests |
 
-- **Priority of sampling values:** fields of the HTTP request, then command-line options, the Modelfile, the GGUF file, and the preset. For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. The other tools use this value, and so do the presets. Stop sequences are an exception: those of all sources apply together.
 - **Scope:** `run`, `serve`, `server`, and the llama-cli options use the complete preset. `bench` always selects the most probable token, so it uses only the KV cache type. In the library, `LlmEngineOptions.Compatibility` also selects only the KV cache type.
 - **Limits:** a preset sets values. It does not change the other defaults below, such as the sampler order, and it does not make the output identical to the other tool. Tedd.LLM does not use `general.sampling.sequence` and `general.sampling.xtc_*`, and it has Mirostat 2 but not Mirostat 1. It uses `mirostat` from a Modelfile, but Ollama ignores it. A renamed or symlinked `tedd-llm` does not select a preset.
+
+### Priority of Sampling Values
+
+With and without a preset, Tedd.LLM takes each sampling value from the first of these sources that contains it:
+
+1. The HTTP request. The `/v1/*` endpoints also accept the sampling fields of `/completion`, such as `top_k` and `repeat_last_n`.
+2. The command-line options, such as `--temp` and `-n`. For `serve` and `server`, they are the defaults for all requests. In a chat with `run`, `/set` replaces them.
+3. The Modelfile of a stored model. A pulled model can also contain such values, and a model that you create `FROM` another stored model inherits them. `tedd-llm show <model> --parameters` shows them all.
+4. The GGUF file, but only with a preset. For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. The other tools use this value.
+5. The defaults. The table above shows those that a preset changes. The others are the same with and without a preset, for example temperature 0.8 and `top_k` 40.
+
+Stop sequences are an exception: those of all sources apply together.
 
 ### KV Cache Type on the CPU
 
