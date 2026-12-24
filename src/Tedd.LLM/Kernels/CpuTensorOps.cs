@@ -678,7 +678,7 @@ public static unsafe partial class CpuTensorOps
                 else if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchA((nuint)(tokenCount * (k / 32)) * (nuint)sizeof(BlockQ8_1));
                 QuantizeSmallBatch(x, q8k, q81, tokenCount, k);
 
-                if (threads <= 1 || m < 64)
+                if (threads <= 1 || m < MinDispatchRows)
                 {
                     ComputeSmallBatchRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, m, tokenCount, 0, m);
                 }
@@ -686,7 +686,7 @@ public static unsafe partial class CpuTensorOps
                 {
                     var task = new SmallBatchTask { X = x, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = m >= 16384 ? 128 : (m >= 2048 ? 64 : 32) };
                     task.Add(weight, output, bias);
-                    RunSmallBatch(pool, ref task, threads);
+                    RunSmallBatch(pool, ref task, threads, weight);
                 }
                 return;
             }
@@ -1037,7 +1037,7 @@ public static unsafe partial class CpuTensorOps
                 small.Add(wQ, outQ, biasQ);
                 small.Add(wK, outK, biasK);
                 if (wV != null) small.Add(wV, outV, biasV);
-                RunSmallBatch(pool, ref small, threads);
+                RunSmallBatch(pool, ref small, threads, wQ);
                 return;
             }
 
@@ -1188,7 +1188,7 @@ public static unsafe partial class CpuTensorOps
                 small.Add(w1, out1);
                 small.Add(w2, out2);
                 small.Add(w3, out3);
-                RunSmallBatch(pool, ref small, threads);
+                RunSmallBatch(pool, ref small, threads, w0);
                 return;
             }
 
@@ -1255,6 +1255,7 @@ public static unsafe partial class CpuTensorOps
         public int BlocksPerTok0;
         public int BlocksPerTokK;
         public int Chunk;
+        public int Units; // Of a small batch; 0: units of Chunk rows
         public bool IsGelu;
         public long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
         public int NextRow;
@@ -1727,7 +1728,7 @@ public static unsafe partial class CpuTensorOps
                     XBatch = xBatch, Q81 = q81, Q8K = q8k, OutAct = outAct, K = k, M = m, TokenCount = tokenCount,
                     BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = SmallBatchUnitRows, IsGelu = isGelu
                 };
-                pool.RunUnitsOwned(threads, (m + SmallBatchUnitRows - 1) / SmallBatchUnitRows, &ComputeGateUpUnit, &CommitGateUpUnit, ref small, GateUpReadsOnlyQuantized(small));
+                RunSmallGateUp(pool, ref small, threads, wGate);
                 return;
             }
 

@@ -248,7 +248,42 @@ public sealed class LlmWeights : IDisposable
             _interleaved.AddRange(tensors);
             InterleavedBytes = bytes;
             if (OutputWeight.Ne1 == Params.VocabSize && OutputSketch.Supports(OutputWeight)) OutputSketches = new OutputSketchSource(OutputWeight);
+            _sequence = DecodeSequence();
+            _sequence.Link();
         }
+    }
+
+    private WeightSequence _sequence;
+
+    /// <summary>Number of dispatches of a decode step that read weights, without the output layer.</summary>
+    internal int DecodeDispatches => _sequence?.Count ?? 0;
+
+    /// <summary>The projections of a decode step in the order of their dispatches. The output layer is not a part: it uses one of several matrices.</summary>
+    private WeightSequence DecodeSequence()
+    {
+        var sequence = new WeightSequence();
+        sequence.Add(paired: false, PerLayerModelProj);
+        foreach (var l in Layers)
+        {
+            if (Params.IsRecurrentLayer[l.Index])
+            {
+                sequence.Add(paired: false, l.SsmQkv, l.SsmGate, l.SsmAlpha, l.SsmBeta);
+                sequence.Add(paired: false, l.SsmOut);
+                sequence.Add(paired: false, l.ShortConvInProj);
+                sequence.Add(paired: false, l.ShortConvOutProj);
+            }
+            else
+            {
+                if (Params.HasOwnKv(l.Index)) sequence.Add(paired: false, l.AttnQ, l.AttnK, l.AttnV);
+                else sequence.Add(paired: false, l.AttnQ);
+                sequence.Add(paired: false, l.AttnO);
+            }
+            sequence.Add(paired: true, l.FfnGate, l.FfnUp);
+            sequence.Add(paired: false, l.FfnDown);
+            sequence.Add(paired: false, l.PleInpGate);
+            sequence.Add(paired: false, l.PleProj);
+        }
+        return sequence;
     }
 
     private const long InterleaveUnitBytes = 256 * 1024;
@@ -298,6 +333,7 @@ public sealed class LlmWeights : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _sequence?.Dispose(); // Workers can still load weights for a next step.
             OutputSketches?.Dispose(); // Its build reads the rows of the file.
             OutputSketches = null;
             foreach (var tensor in _interleaved) tensor.Interleaved = null;

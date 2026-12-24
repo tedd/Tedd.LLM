@@ -49,6 +49,9 @@ public sealed unsafe class GgufTensorInfo
     internal byte* Interleaved { get; set; }
     internal long InterleavedRowBytes { get; set; }
 
+    /// <summary>For the first matrix of a decode dispatch: the weights of this dispatch and of those after it, see <see cref="Kernels.WeightSequence"/>. Else null.</summary>
+    internal Kernels.WeightGroup* Group { get; set; }
+
     internal GgufTensorInfo(string name, long[] dimensions, GgmlType type, long dataOffset, long byteLength, long rowBytes, byte* dataPointer)
     {
         Name = name;

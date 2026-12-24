@@ -73,6 +73,7 @@ internal sealed unsafe partial class CpuWorkerPool
         _workerDone = (long*)NativeMemory.AlignedAlloc(doneBytes, 64);
         NativeMemory.Clear(_workerDone, doneBytes);
         AllocateUnitMemory();
+        AllocateLookAhead();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -336,6 +337,7 @@ internal sealed unsafe partial class CpuWorkerPool
             long gen = Volatile.Read(ref _dispatch.Generation);
             if (gen == seenGen)
             {
+                LoadAhead(workerId, ref _dispatch.Generation, seenGen);
                 var spins = 0;
                 while ((gen = Volatile.Read(ref _dispatch.Generation)) == seenGen)
                 {

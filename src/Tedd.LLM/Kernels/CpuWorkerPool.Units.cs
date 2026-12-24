@@ -57,6 +57,9 @@ internal sealed unsafe partial class CpuWorkerPool
         public byte* Buffers;
         public long BufferStride;
         public int SleepEveryNthUnit;
+        public WeightGroup* Weights;
+        public LookAhead* Ahead;
+        public long Epoch;
     }
 
     /// <summary>Number of units that a caller completed in place of a late worker.</summary>
@@ -165,7 +168,8 @@ internal sealed unsafe partial class CpuWorkerPool
     public void RunUnitsOwned<TTask>(
         int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, ref TTask task, bool canRepeat,
         ReadOnlySpan<Array> inputs = default, int taskBytes = 0, long resultBytes = MaxUnitResultBytes, int maxLateMicroseconds = MaxLateMicroseconds,
-        delegate*<void*, int, byte*, void> prepare = null, delegate*<void*, int, byte*, void> commitPrepared = null, int prepareUnits = 0, bool canRepeatPrepare = false, int ranges = 1)
+        delegate*<void*, int, byte*, void> prepare = null, delegate*<void*, int, byte*, void> commitPrepared = null, int prepareUnits = 0, bool canRepeatPrepare = false, int ranges = 1,
+        WeightGroup* weights = null)
         where TTask : unmanaged
     {
         if (taskBytes == 0) taskBytes = sizeof(TTask);
@@ -202,7 +206,8 @@ internal sealed unsafe partial class CpuWorkerPool
             var dispatch = new UnitDispatch
             {
                 Compute = compute, Commit = commit, Prepare = prepare, CommitPrepared = commitPrepared, Task = pTask, TaskBytes = taskBytes, Units = units, PrepareUnits = prepareUnits, Ranges = ranges,
-                Counters = _unitCounters, Lines = _workerDone, Buffers = _unitBuffers, BufferStride = _unitBufferStride, SleepEveryNthUnit = SleepEveryNthUnit
+                Counters = _unitCounters, Lines = _workerDone, Buffers = _unitBuffers, BufferStride = _unitBufferStride, SleepEveryNthUnit = SleepEveryNthUnit,
+                Weights = weights, Ahead = _ahead, Epoch = *_aheadEpoch
             };
             var generation = Publish(n, &UnitWorker, &dispatch);
 
@@ -230,6 +235,7 @@ internal sealed unsafe partial class CpuWorkerPool
                 canRepeat = false;
             }
 
+            if (weights != null) AdvanceLookAhead(_ahead, weights, 0, n, dispatch.Epoch);
             // All units are claimed, so a worker that has not entered is not necessary, and each other worker holds one unit at most.
             var late = canRepeat ? LateTime(time, fastest, maxLate) : long.MaxValue;
             for (var w = 1; w < n; w++)
@@ -260,6 +266,8 @@ internal sealed unsafe partial class CpuWorkerPool
     private void FinishWorker(int workerId, long* line, long generation, ref UnitDispatch dispatch, byte* buffer, long late, ReadOnlySpan<Array> inputs)
     {
         var spins = 0;
+        var done = Volatile.Read(ref *line);
+        if (done != generation && Volatile.Read(ref line[UnitSlot]) != TakenUnit) LoadAhead(0, ref *line, done, late);
         while (Volatile.Read(ref *line) != generation)
         {
             var current = Volatile.Read(ref line[UnitSlot]);
@@ -347,6 +355,7 @@ internal sealed unsafe partial class CpuWorkerPool
                 if (!TryComplete(ref current, unit + 1, task)) return;
                 dispatch.Commit(task, unit, buffer);
             }
+            if (dispatch.Weights != null) AdvanceLookAhead(dispatch.Ahead + workerId, dispatch.Weights, workerId, threads, dispatch.Epoch);
         }
         catch
         {
