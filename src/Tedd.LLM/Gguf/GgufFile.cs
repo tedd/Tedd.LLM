@@ -181,6 +181,9 @@ public sealed unsafe class GgufFile : IDisposable
             if (alignment <= 0 || (alignment & (alignment - 1)) != 0)
                 alignment = 32;
 
+            const int minTensorBytes = 32; // Length of the name, number of dimensions, one dimension, type and offset
+            if (tensorCount > fileLength / minTensorBytes)
+                throw new InvalidDataException($"GGUF file '{path}' is too short for {tensorCount} tensors.");
             var rawTensors = new (string Name, long[] Dims, GgmlType Type, long RelOffset)[tensorCount];
             for (var i = 0L; i < tensorCount; i++)
             {
@@ -289,7 +292,9 @@ public sealed unsafe class GgufFile : IDisposable
         }
     }
 
-    private static object ReadValue(byte* ptr, long len, ref long pos, GgufValueType type) => type switch
+    private const int MaxArrayDepth = 8; // Each level uses the stack, and a stack overflow stops the process.
+
+    private static object ReadValue(byte* ptr, long len, ref long pos, GgufValueType type, int depth = 0) => type switch
     {
         GgufValueType.UInt8 => ReadU8(ptr, len, ref pos),
         GgufValueType.Int8 => unchecked((sbyte)ReadU8(ptr, len, ref pos)),
@@ -303,7 +308,8 @@ public sealed unsafe class GgufFile : IDisposable
         GgufValueType.UInt64 => ReadU64(ptr, len, ref pos),
         GgufValueType.Int64 => unchecked((long)ReadU64(ptr, len, ref pos)),
         GgufValueType.Float64 => BitConverter.Int64BitsToDouble(unchecked((long)ReadU64(ptr, len, ref pos))),
-        GgufValueType.Array => ReadArray(ptr, len, ref pos),
+        GgufValueType.Array when depth == MaxArrayDepth => throw new InvalidDataException($"GGUF metadata has arrays in more than {MaxArrayDepth} levels."),
+        GgufValueType.Array => ReadArray(ptr, len, ref pos, depth + 1),
         _ => throw new InvalidDataException($"Unknown GGUF metadata value type {(uint)type}.")
     };
 
@@ -343,7 +349,7 @@ public sealed unsafe class GgufFile : IDisposable
         return arr;
     }
 
-    private static object ReadArray(byte* ptr, long len, ref long pos)
+    private static object ReadArray(byte* ptr, long len, ref long pos, int depth)
     {
         var elemType = (GgufValueType)ReadU32(ptr, len, ref pos);
         var count = checked((int)ReadU64(ptr, len, ref pos));
@@ -381,6 +387,7 @@ public sealed unsafe class GgufFile : IDisposable
             case GgufValueType.String:
             {
                 if (count == 0) return Array.Empty<string>();
+                Ensure(pos, 8L * count, len); // The lengths of the strings
                 var arr = new string[count];
                 var cur = ptr + pos;
                 var end = ptr + len;
@@ -404,8 +411,9 @@ public sealed unsafe class GgufFile : IDisposable
             }
             default:
             {
+                Ensure(pos, 12L * count, len); // The element type and the length of each array
                 var arr = new object[count];
-                for (var i = 0; i < count; i++) arr[i] = ReadValue(ptr, len, ref pos, elemType);
+                for (var i = 0; i < count; i++) arr[i] = ReadValue(ptr, len, ref pos, elemType, depth);
                 return arr;
             }
         }

@@ -91,7 +91,7 @@ public sealed class LlmHyperParams
         string Key(string suffix) => archName + "." + suffix;
 
         var blockCount = gguf.GetInt(Key("block_count"));
-        if (blockCount <= 0) throw new InvalidDataException($"Invalid {Key("block_count")} = {blockCount}.");
+        if (blockCount <= 0 || blockCount > gguf.Tensors.Count) throw new InvalidDataException($"Invalid {Key("block_count")} = {blockCount} for {gguf.Tensors.Count} tensors.");
 
         var contextLength = gguf.GetInt(Key("context_length"), 4096);
         var embd = gguf.GetInt(Key("embedding_length"));
