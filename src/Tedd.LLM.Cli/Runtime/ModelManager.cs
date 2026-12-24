@@ -1,12 +1,25 @@
 // Purpose: thread-safe resident model cache for the unified Ollama/OpenAI/llama.cpp HTTP server.
-// Responsibilities: load models on demand, enforce OLLAMA_MAX_LOADED_MODELS & keep_alive eviction, expose /api/ps running models, and support explicit unloading.
-// Design intent: a request gets a model together with its use count, thus no other request can release the model before or during the use. A model in use stays available for each request that
-// can use it: a request that needs its place or another configuration waits until it is unused, and keep_alive 0 only ends its keep-alive time. Loads and unloads of one model follow each
-// other, because a second copy of a large model can exhaust the memory; they do not delay the requests for other loaded models.
+// Responsibilities: load models on demand, enforce OLLAMA_MAX_LOADED_MODELS & keep_alive eviction, give the waiting requests their turns, expose /api/ps running models, and support explicit unloading.
+// Design intent: a request gets a model together with its use count, thus no other request can release the model before or during the use. One method, GiveTurns, makes all decisions. Each event
+// calls it, and it looks at the waiting requests in the order of their arrival. Thus the result does not depend on the thread that runs first, and no request needs a timer that can get lost.
+// Loads and releases run outside of the lock. Those of one model follow each other, because a second copy of a large model can exhaust the memory.
 using Tedd.LLM.Cli.Models;
 
 namespace Tedd.LLM.Cli.Runtime;
 
+/// <summary>The models in memory, and the queue of the requests that wait for one of them.</summary>
+/// <remarks>
+/// Requests for a loaded model run together. A request for another model needs a place in memory: a free one, or the place of a model that nothing uses. A request for another configuration of a
+/// loaded model needs the place of this model. While these models are in use, the request waits:
+/// <list type="bullet">
+/// <item>Later requests can use the models only for the time <see cref="Patience"/>. After it, no new use starts until the request has its place.</item>
+/// <item>The first place that becomes free goes to the oldest request that can take it, whatever model was there.</item>
+/// <item>All requests that wait for the load of a model can use the model when the load ends.</item>
+/// </list>
+/// Thus the wait has a limit that does not depend on chance. With n older requests in the queue, a request gets its model after (n + 1) * (load + patience + use) + load at the latest. Here, "load" is
+/// the longest time to release a model and to load another one, and "use" is the longest use of a model by one request. A request can need one more turn if its model is created again from another
+/// file during the wait.
+/// </remarks>
 public sealed class ModelManager : IDisposable
 {
     private readonly ModelStore _store;
@@ -19,9 +32,9 @@ public sealed class ModelManager : IDisposable
     private readonly int? _parallel;
     private readonly bool? _repackWeights;
     private readonly object _gate = new();
-    private readonly Dictionary<string, LoadedModel> _loaded = new(StringComparer.OrdinalIgnoreCase);
-    // Models that a request loads or unloads now. A key (see KeyOf) is never in both dictionaries.
-    private readonly Dictionary<string, TaskCompletionSource> _changing = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<Place> _places = []; // Never more than _maxLoaded, and never two with the same key.
+    private readonly List<Request> _waiting = []; // In the order of arrival.
+    private readonly HashSet<string> _deleting = new(StringComparer.OrdinalIgnoreCase); // Keys of the models whose files a request deletes now.
     private readonly Timer _evictionTimer;
     private bool _disposed;
 
@@ -30,6 +43,15 @@ public sealed class ModelManager : IDisposable
 
     /// <summary>Simultaneous generations of a model without GPU layers.</summary>
     public int DefaultParallel => LoadedModel.ResolveParallel(_parallel, gpu: false);
+
+    /// <summary>
+    /// Time for which later requests can use a loaded model although a request waits for its place or for another configuration of it. It starts when the request arrives, or when the model is loaded
+    /// if this is later. After it, they wait too. Without this limit, requests that overlap could delay the waiting request without end.
+    /// </summary>
+    internal TimeSpan Patience { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The clock of the queue, for tests.</summary>
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
 
     /// <summary>Called before each load, for tests.</summary>
     internal Action<LocalModelEntry> Loading { get; set; }
@@ -58,24 +80,39 @@ public sealed class ModelManager : IDisposable
         _evictionTimer = new Timer(_ => EvictExpired(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
     }
 
-    /// <summary>
-    /// Get a model that stays loaded until the caller disposes the result. The caller must do this before it calls <see cref="Unload"/>, which waits for the end of all uses.
-    /// </summary>
-    /// <param name="ct">Ends the wait for other requests, which can take many minutes. A load that has started continues.</param>
-    public async Task<LoadedModel.ModelUse> GetOrLoadAsync(
-        string modelName,
-        int? numCtx = null,
-        int? numGpu = null,
-        int? numThread = null,
-        TimeSpan? keepAlive = null,
-        CancellationToken ct = default)
+    /// <summary>What a request needs. For the key, see <see cref="KeyOf"/>. A deletion has no entry.</summary>
+    private sealed record Demand(LocalModelEntry Entry, string Key, int? Context, int? GpuLayers, int? Threads)
     {
-        var effectiveName = string.IsNullOrWhiteSpace(modelName) ? DefaultModelName : modelName;
-        if (string.IsNullOrWhiteSpace(effectiveName))
-            throw new InvalidOperationException("No model specified and no default model loaded.");
+        public bool IsDeletion => Entry == null;
+        public bool IsMetBy(LoadedModel model) => !IsDeletion && IsSameFile(model.Entry, Entry) && model.MatchesConfig(Context, GpuLayers, Threads);
+    }
 
-        var entry = _store.Resolve(effectiveName)
-            ?? throw new FileNotFoundException($"model '{effectiveName}' not found, try pulling it first", effectiveName);
+    private sealed class Request
+    {
+        public long Arrival { get; init; }
+        public TimeSpan? KeepAlive { get; init; }
+        public Demand Demand;
+        public TaskCompletionSource<Turn> Wait;
+        public bool HasWaited; // It did not get its turn immediately.
+    }
+
+    /// <summary>What a request gets: a use of its model, or a place to load it. If it gets nothing, it must look for its model again.</summary>
+    private readonly record struct Turn(LoadedModel.ModelUse Use, Place Place);
+
+    /// <summary>The place of one model in memory. It is occupied from the decision to load the model until its memory is free again.</summary>
+    private sealed class Place(string key)
+    {
+        public string Key { get; } = key;
+        public LoadedModel Model; // Null while a request loads it.
+        public long LoadedAt;
+        public bool IsReleasing;
+        public bool IsReady => Model != null && !IsReleasing;
+    }
+
+    private Demand Resolve(string modelName, int? numCtx, int? numGpu, int? numThread)
+    {
+        var entry = _store.Resolve(modelName)
+            ?? throw new FileNotFoundException($"model '{modelName}' not found, try pulling it first", modelName);
 
         var effCtx = numCtx ?? _defaultCtx;
         var effGpu = numGpu ?? _defaultGpuLayers;
@@ -91,56 +128,99 @@ public sealed class ModelManager : IDisposable
             if (!effThreads.HasValue && entry.Parameters.TryGetValue("num_thread", out var thVals) && thVals.Count > 0 && int.TryParse(thVals[^1], out var mfTh))
                 effThreads = mfTh;
         }
+        return new(entry, KeyOf(entry), effCtx, effGpu, effThreads);
+    }
 
-        var key = KeyOf(entry);
-        LoadedModel existing;
+    /// <summary>
+    /// Get a model that stays loaded until the caller disposes the result. The caller must do this before it calls <see cref="DeleteAsync"/>, which waits for the end of all uses.
+    /// </summary>
+    /// <param name="ct">Ends the wait for other requests, which can take many minutes. A load that has started continues.</param>
+    public async Task<LoadedModel.ModelUse> GetOrLoadAsync(
+        string modelName,
+        int? numCtx = null,
+        int? numGpu = null,
+        int? numThread = null,
+        TimeSpan? keepAlive = null,
+        CancellationToken ct = default)
+    {
+        var effectiveName = string.IsNullOrWhiteSpace(modelName) ? DefaultModelName : modelName;
+        if (string.IsNullOrWhiteSpace(effectiveName))
+            throw new InvalidOperationException("No model specified and no default model loaded.");
+
+        var request = new Request { Arrival = Time.GetTimestamp(), KeepAlive = keepAlive, Demand = Resolve(effectiveName, numCtx, numGpu, numThread) };
         while (true)
         {
-            Task wait;
-            lock (_gate)
+            var (use, place) = await WaitForTurnAsync(request, ct);
+            LoadedModel.ModelUse result = null;
+            try
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_loaded.TryGetValue(key, out existing) && IsSameFile(existing.Entry, entry) && existing.MatchesConfig(effCtx, effGpu, effThreads))
+                // The model can have been created again or deleted during the wait. The request keeps its turn while it reads the store, thus this time does not delay it.
+                if (request.HasWaited) request.Demand = Resolve(effectiveName, numCtx, numGpu, numThread);
+                if (use != null && request.Demand.IsMetBy(use.Model))
                 {
-                    existing.Touch(keepAlive);
-                    return existing.Use();
+                    use.Model.Entry = request.Demand.Entry; // The model can have been created again from the same file with other values.
+                    result = use;
                 }
-                if (_changing.TryGetValue(key, out var change)) wait = change.Task;
-                else if (existing is { IsBusy: true }) wait = existing.WhenUnused();
-                else
-                {
-                    BeginChange(key);
-                    break;
-                }
+                else if (place != null && IsSameKey(place.Key, request.Demand.Key)) result = Load(place, request);
             }
-            await wait.WaitAsync(ct); // Then look again: another request can have started a new use or loaded a different configuration, or its load failed.
+            finally
+            {
+                if (result == null) GiveBack(use, place);
+            }
+            if (result != null) return result;
         }
+    }
 
-        LoadedModel model;
-        try
-        {
-            existing?.DisposeWhenIdle();
-            await EvictOldestAsync(ct);
-            Loading?.Invoke(entry);
-            model = LoadedModel.Load(entry, effCtx, effGpu, effThreads, _defaultBatchThreads, keepAlive, _kvCache, _repackWeights, _parallel);
-        }
-        catch
-        {
-            lock (_gate) EndChange(key);
-            throw;
-        }
-
+    private LoadedModel.ModelUse Load(Place place, Request request)
+    {
+        var demand = request.Demand;
+        Loading?.Invoke(demand.Entry);
+        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, request.KeepAlive, _kvCache, _repackWeights, _parallel);
+        var use = model.Use(freshlyLoaded: true);
         lock (_gate)
         {
-            EndChange(key);
             if (!_disposed)
             {
-                _loaded.Add(key, model);
-                return model.Use(freshlyLoaded: true);
+                model.Unused = GiveTurns;
+                place.Model = model;
+                place.LoadedAt = Time.GetTimestamp();
+                RenewDemands(place.Key, except: model); // Their model can be this one: it can have been created again from another file after their arrival.
+                GiveTurns();
+                return use;
             }
         }
+        use.Dispose();
         model.Dispose();
         throw new ObjectDisposedException(nameof(ModelManager));
+    }
+
+    /// <summary>End the turn of a request that cannot use its result, because its load failed or its model has another meaning now.</summary>
+    private void GiveBack(LoadedModel.ModelUse use, Place place)
+    {
+        use?.Dispose();
+        lock (_gate)
+        {
+            _places.Remove(place);
+            GiveTurns();
+        }
+    }
+
+    /// <summary>Delete a model of the store after the end of its last use. New requests for it wait until then, and do not find it.</summary>
+    public async Task<bool> DeleteAsync(string modelName, CancellationToken ct = default)
+    {
+        if (!_store.Contains(modelName)) return false;
+        var key = ModelStore.ParseModelName(modelName).DisplayName;
+        await WaitForTurnAsync(new Request { Arrival = Time.GetTimestamp(), Demand = new(null, key, null, null, null) }, ct);
+        try { return _store.DeleteModel(modelName); }
+        finally
+        {
+            lock (_gate)
+            {
+                _deleting.Remove(key);
+                RenewDemands(key); // The requests for this model must know that it does not exist any more. They must not wait for a place first.
+                GiveTurns();
+            }
+        }
     }
 
     /// <summary>
@@ -153,19 +233,123 @@ public sealed class ModelManager : IDisposable
     private static bool IsSameFile(LocalModelEntry a, LocalModelEntry b) =>
         string.Equals(a.ModelPath, b.ModelPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-    // The callers of the following three methods hold _gate.
+    private static bool IsSameKey(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Remove a model from the loaded models. Requests for it wait until <see cref="EndChange"/>.</summary>
-    private void BeginChange(string key)
+    /// <summary>Wait for the turn of a request. A request that waits again keeps its place in the order of arrival.</summary>
+    private async Task<Turn> WaitForTurnAsync(Request request, CancellationToken ct)
     {
-        _loaded.Remove(key);
-        _changing.Add(key, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            request.Wait = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiting.Insert(_waiting.FindLastIndex(r => r.Arrival <= request.Arrival) + 1, request);
+            GiveTurns();
+            request.HasWaited = !request.Wait.Task.IsCompleted;
+        }
+        using var cancellation = ct.UnsafeRegister((_, token) =>
+        {
+            lock (_gate)
+            {
+                if (!_waiting.Remove(request)) return; // It has its turn already.
+                request.Wait.SetCanceled(token);
+                GiveTurns();
+            }
+        }, null);
+        return await request.Wait.Task;
     }
 
-    private void EndChange(string key)
+    /// <summary>The caller holds _gate.</summary>
+    private void GiveTurn(Request request, Turn turn)
     {
-        _changing.Remove(key, out var change);
-        change.SetResult();
+        _waiting.Remove(request);
+        request.Wait.SetResult(turn);
+    }
+
+    /// <summary>
+    /// Let the requests that wait for a model read the store again, but not those that can use the model <paramref name="except"/>. They keep their position in the queue. The caller holds _gate.
+    /// </summary>
+    private void RenewDemands(string key, LoadedModel except = null)
+    {
+        foreach (var request in _waiting.Where(r => !r.Demand.IsDeletion && IsSameKey(r.Demand.Key, key) && (except == null || !r.Demand.IsMetBy(except))).ToArray()) GiveTurn(request, default);
+    }
+
+    /// <summary>
+    /// Give each waiting request what it can have now, in the order of arrival, and unload the unused models whose keep-alive time has ended. Each event that can change the result must call this: a new
+    /// request, a cancelled one, an unload request, and the end of a load, of a release, of a deletion or of the last use of a model.
+    /// </summary>
+    private void GiveTurns()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var now = Time.GetTimestamp();
+            int free = _maxLoaded - _places.Count, freeSoon = _places.Count(p => p.IsReleasing);
+            var closed = new HashSet<Place>(); // Models that take no new use, because an older request has no patience left.
+            var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // Models that an older request loads or deletes next.
+            foreach (var request in _waiting.ToArray())
+            {
+                var key = request.Demand.Key;
+                var own = _places.Find(p => IsSameKey(p.Key, key));
+                if (own is { Model: null } || _deleting.Contains(key)) continue; // The end of the load or of the deletion calls this again.
+                if (own is { IsReady: true })
+                {
+                    if (request.Demand.IsMetBy(own.Model))
+                    {
+                        if (closed.Contains(own)) continue;
+                        own.Model.Touch(request.KeepAlive);
+                        GiveTurn(request, new(own.Model.Use(), null));
+                        continue;
+                    }
+                    if (!TryUnload([own], request)) continue; // The model has another configuration or another file, or the request deletes it.
+                    freeSoon++;
+                }
+                if (!taken.Add(key)) continue; // An older request loads or deletes this model next.
+                if (request.Demand.IsDeletion)
+                {
+                    if (own != null) continue; // The end of the release calls this again.
+                    _deleting.Add(key);
+                    GiveTurn(request, default);
+                }
+                else if (own == null && free > 0)
+                {
+                    free--;
+                    var place = new Place(key);
+                    _places.Add(place);
+                    GiveTurn(request, new(null, place));
+                }
+                else if (freeSoon > 0) freeSoon--; // This request gets the place at the end of the release.
+                else TryUnload(_places.Where(p => p.IsReady), request);
+            }
+            foreach (var place in _places)
+                if (place.IsReady && place.Model.ExpiresAtUtc <= DateTimeOffset.UtcNow) TryRelease(place);
+
+            // Unload the first of these models that nothing uses. If all are in use, the request waits for the first one that becomes unused, and after its patience, new uses must not delay this.
+            bool TryUnload(IEnumerable<Place> places, Request request)
+            {
+                if (places.OrderBy(p => p.Model.ExpiresAtUtc).Any(TryRelease)) return true;
+                closed.UnionWith(places.Where(p => request.Demand.IsDeletion || Time.GetElapsedTime(Math.Max(request.Arrival, p.LoadedAt), now) >= Patience));
+                return false;
+            }
+        }
+    }
+
+    /// <summary>Unload a model if nothing uses it. Its place is free when its memory is free, which can take some time for a large model.</summary>
+    private bool TryRelease(Place place)
+    {
+        if (!place.Model.TryClose()) return false;
+        place.IsReleasing = true;
+        _ = Task.Run(() =>
+        {
+            try { place.Model.DisposeWhenIdle(); }
+            catch (Exception e) { Console.Error.WriteLine("Cannot release the memory of a model: " + e.Message); }
+            lock (_gate)
+            {
+                _places.Remove(place);
+                GiveTurns();
+            }
+        });
+        return true;
     }
 
     /// <summary>Files in different directories can have the same name.</summary>
@@ -174,36 +358,7 @@ public sealed class ModelManager : IDisposable
         string display = null;
         try { (_, _, _, _, display) = ModelStore.ParseModelName(modelName); } // The name in the store, with its tag.
         catch { }
-        return _loaded.Values.Where(m => m.Entry.Name.Equals(modelName, StringComparison.OrdinalIgnoreCase) || m.Entry.Name.Equals(display, StringComparison.OrdinalIgnoreCase)).ToList();
-    }
-
-    /// <summary>Release a model after <see cref="BeginChange"/>, when its last use has ended.</summary>
-    private void Release(LoadedModel model)
-    {
-        try { model.DisposeWhenIdle(); }
-        finally { lock (_gate) EndChange(KeyOf(model.Entry)); }
-    }
-
-    /// <summary>
-    /// Unload the oldest unused models until one more is permitted, before its GPU memory is allocated. While all models are in use, this waits and does not select one of them, because the
-    /// requests for it would then wait too.
-    /// </summary>
-    private async Task EvictOldestAsync(CancellationToken ct)
-    {
-        while (true)
-        {
-            LoadedModel victim;
-            Task unused = null;
-            lock (_gate)
-            {
-                if (_loaded.Count < _maxLoaded) return;
-                victim = _loaded.Values.Where(m => !m.IsBusy).MinBy(m => m.ExpiresAtUtc);
-                if (victim != null) BeginChange(KeyOf(victim.Entry));
-                else unused = Task.WhenAny(_loaded.Values.Select(m => m.WhenUnused()));
-            }
-            if (victim != null) Release(victim);
-            else await unused.WaitAsync(ct);
-        }
+        return GetRunningModels().Where(m => m.Entry.Name.Equals(modelName, StringComparison.OrdinalIgnoreCase) || m.Entry.Name.Equals(display, StringComparison.OrdinalIgnoreCase)).ToList();
     }
 
     /// <summary>
@@ -216,68 +371,35 @@ public sealed class ModelManager : IDisposable
         string path = null;
         try { path = Path.GetFullPath(modelName); }
         catch { } // This name cannot be a path.
-        List<LoadedModel> models;
         lock (_gate)
         {
-            models = path != null && _loaded.TryGetValue(path, out var file) ? [file] : FindByName(modelName);
-            foreach (var model in models) model.Touch(TimeSpan.Zero);
+            var file = _places.Find(p => p.IsReady && IsSameKey(p.Key, path));
+            foreach (var model in file != null ? [file.Model] : FindByName(modelName)) model.Touch(TimeSpan.Zero);
+            GiveTurns();
         }
-        foreach (var model in models) EvictWhenUnused(model);
     }
 
     /// <summary>
-    /// Unload a model as soon as nothing uses it, which can be now, and not at the next timer event. This does not wait. The model stays loaded if a later request has extended its keep-alive time.
+    /// Unload a model as soon as nothing uses it, which can be now, and not at the next timer event. This does not wait, because the end of the last use unloads a model in use. The model stays loaded
+    /// if a later request has extended its keep-alive time.
     /// </summary>
     public void EvictWhenUnused(LoadedModel model)
     {
-        if (model.IsBusy) model.WhenUnused().ContinueWith(_ => EvictExpired(), TaskScheduler.Default);
-        else EvictExpired();
+        if (!model.IsBusy) EvictExpired();
     }
 
-    /// <summary>
-    /// Unload the models with this name and wait for the end of all uses, because the caller will remove their files. New requests for them wait too. Use <see cref="Expire"/> if only the memory
-    /// is needed.
-    /// </summary>
-    public bool Unload(string modelName)
-    {
-        if (string.IsNullOrWhiteSpace(modelName)) return false;
-        List<LoadedModel> victims;
-        lock (_gate)
-        {
-            victims = FindByName(modelName);
-            foreach (var victim in victims) BeginChange(KeyOf(victim.Entry));
-        }
-        foreach (var victim in victims) Release(victim);
-        return victims.Count > 0;
-    }
-
+    /// <summary>The loaded models, also those that take no new use because a request waits for their end.</summary>
     public List<LoadedModel> GetRunningModels()
     {
         lock (_gate)
-            return _loaded.Values.ToList();
+            return _places.Where(p => p.IsReady).Select(p => p.Model).ToList();
     }
 
     /// <summary>Unload the unused models whose keep-alive time has ended. The timer calls this.</summary>
-    internal void EvictExpired()
-    {
-        var now = DateTimeOffset.UtcNow;
-        List<LoadedModel> expired = null;
-        lock (_gate)
-        {
-            foreach (var m in _loaded.Values)
-            {
-                if (m.ExpiresAtUtc <= now && !m.IsBusy)
-                {
-                    expired ??= [];
-                    expired.Add(m);
-                }
-            }
-            if (expired != null)
-                foreach (var m in expired) BeginChange(KeyOf(m.Entry));
-        }
-        if (expired != null)
-            foreach (var m in expired) Release(m);
-    }
+    internal void EvictExpired() => GiveTurns();
+
+    /// <summary>For tests: the timer also gives the turns, and thus it can hide an event that forgets them.</summary>
+    internal void StopTimer() => _evictionTimer.Change(Timeout.Infinite, Timeout.Infinite);
 
     /// <summary>Release all models. A model that is in use after a time limit, or that is still being loaded, is released later by the request that uses or loads it.</summary>
     public void Dispose()
@@ -287,8 +409,10 @@ public sealed class ModelManager : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            all = _loaded.Values.ToList();
-            _loaded.Clear();
+            all = _places.Where(p => p.Model != null).Select(p => p.Model).ToList(); // Also wait for the releases that have started.
+            _places.Clear();
+            foreach (var request in _waiting) request.Wait.SetException(new ObjectDisposedException(nameof(ModelManager)));
+            _waiting.Clear();
         }
         _evictionTimer.Dispose();
         foreach (var m in all) m.Dispose();

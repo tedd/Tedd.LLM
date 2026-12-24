@@ -373,10 +373,18 @@ public sealed class ModelStore
         return true;
     }
 
-    public bool DeleteModel(string modelName)
+    private string GetManifestPath(string modelName)
     {
         var (reg, ns, model, tag, _) = ParseModelName(modelName);
-        var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+        return GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+    }
+
+    /// <summary>True for a model that <see cref="DeleteModel"/> can delete: not a model file, and not a model of the read-only Ollama store.</summary>
+    public bool Contains(string modelName) => File.Exists(GetManifestPath(modelName));
+
+    public bool DeleteModel(string modelName)
+    {
+        var manifestPath = GetManifestPath(modelName);
         if (!File.Exists(manifestPath))
             return false;
 

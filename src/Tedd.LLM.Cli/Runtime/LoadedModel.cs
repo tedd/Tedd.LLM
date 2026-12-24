@@ -9,7 +9,8 @@ namespace Tedd.LLM.Cli.Runtime;
 
 public sealed class LoadedModel : IDisposable
 {
-    public LocalModelEntry Entry { get; }
+    /// <summary>A model that is created again from the same file gets a new entry, with other default values.</summary>
+    public LocalModelEntry Entry { get; internal set; }
     public LlmWeights Weights { get; }
     public LlmEngine Engine { get; }
     public int ContextLength { get; }
@@ -32,7 +33,6 @@ public sealed class LoadedModel : IDisposable
 
     private readonly object _useGate = new();
     private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private TaskCompletionSource _unused; // Exists while a request waits for the end of the uses.
     private int _users;
     private bool _trimming;
     private bool _closing; // The last use releases the model.
@@ -157,7 +157,7 @@ public sealed class LoadedModel : IDisposable
     {
         lock (_useGate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(_closing && _users == 0, this);
             _users++;
         }
         return new ModelUse(this, freshlyLoaded);
@@ -174,23 +174,27 @@ public sealed class LoadedModel : IDisposable
         }
     }
 
+    /// <summary>Called after each end of the last use. A new use can have started since then.</summary>
+    internal Action Unused { get; set; }
+
     private void EndUse()
     {
-        TaskCompletionSource unused = null;
-        lock (_useGate)
-            if (--_users == 0) (unused, _unused) = (_unused, null);
-        unused?.SetResult();
+        bool unused;
+        lock (_useGate) unused = --_users == 0;
         ReleaseIfUnused();
+        if (unused) Unused?.Invoke();
     }
 
     /// <summary>True while at least one request uses the model, or while old KV caches are removed.</summary>
     public bool IsBusy { get { lock (_useGate) return _users > 0; } }
 
-    /// <summary>Ends when the model is not busy. A new use can start immediately after it, thus the caller must test <see cref="IsBusy"/> again.</summary>
-    internal Task WhenUnused()
+    /// <summary>True when the memory of the model is free.</summary>
+    internal bool IsReleased => _released.Task.IsCompleted;
+
+    /// <summary>Permit no new use, but only if nothing uses the model now. The caller must then call <see cref="DisposeWhenIdle"/>, which releases the memory without a wait.</summary>
+    internal bool TryClose()
     {
-        lock (_useGate)
-            return _users == 0 ? Task.CompletedTask : (_unused ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        lock (_useGate) return _users == 0 && (_closing = true);
     }
 
     /// <summary>Reduce the idle KV caches in the background when they need too much memory.</summary>

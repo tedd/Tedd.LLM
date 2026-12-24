@@ -661,8 +661,7 @@ public sealed class ApiServer : IAsyncDisposable
     {
         using var doc = JsonDocument.Parse(req.Body);
         var name = GetString(doc.RootElement, "model") ?? GetString(doc.RootElement, "name");
-        _manager.Unload(name);
-        if (!_manager.Store.DeleteModel(name))
+        if (!await _manager.DeleteAsync(name, ct))
             throw new FileNotFoundException($"model '{name}' not found");
         await resp.SendStatusAsync(200, ct);
     }
