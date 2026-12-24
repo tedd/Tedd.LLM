@@ -674,20 +674,15 @@ public static unsafe partial class CpuTensorOps
             BlockQ8_1* q81 = null;
             if (acquired)
             {
-                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * (k / 256)) * (nuint)sizeof(BlockQ8_K));
-                else if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchA((nuint)(tokenCount * (k / 32)) * (nuint)sizeof(BlockQ8_1));
-                QuantizeSmallBatch(x, q8k, q81, tokenCount, k);
-
-                if (threads <= 1 || m < MinDispatchRows)
+                if (threads > 1 && m >= MinDispatchRows)
                 {
-                    ComputeSmallBatchRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, m, tokenCount, 0, m);
-                }
-                else
-                {
-                    var task = new SmallBatchTask { X = x, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = m >= 16384 ? 128 : (m >= 2048 ? 64 : 32) };
+                    var task = new SmallBatchTask { K = k, TokenCount = tokenCount, UnitRows = m >= 16384 ? 128 : (m >= 2048 ? 64 : 32) };
                     task.Add(weight, output, bias);
-                    RunSmallBatch(pool, ref task, threads, weight);
+                    RunSmallBatch(pool, x, ref task, threads, weight);
+                    return;
                 }
+                CopySmallBatch(pool, x, tokenCount, k, needsQ8K, needsQ81, needsX: false, out q8k, out q81, out _);
+                ComputeSmallBatchRows(rows.Type, rows.Ptr, rows.RowBytes, x, q81, q8k, output, bias, k, m, tokenCount, 0, m);
                 return;
             }
 
@@ -1030,14 +1025,11 @@ public static unsafe partial class CpuTensorOps
             BlockQ8_K* q8k = null; BlockQ8_1* q81 = null; PanelQ8K_8* p8k = null; PanelQ81_8* p81 = null;
             if (tokenCount < PackedGemm.MinTokens)
             {
-                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
-                if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
-                QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
-                var small = new SmallBatchTask { X = xBatch, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = SmallBatchUnitRows };
+                var small = new SmallBatchTask { K = k, TokenCount = tokenCount, UnitRows = SmallBatchUnitRows };
                 small.Add(wQ, outQ, biasQ);
                 small.Add(wK, outK, biasK);
                 if (wV != null) small.Add(wV, outV, biasV);
-                RunSmallBatch(pool, ref small, threads, wQ);
+                RunSmallBatch(pool, xBatch, ref small, threads, wQ);
                 return;
             }
 
@@ -1180,15 +1172,12 @@ public static unsafe partial class CpuTensorOps
             BlockQ8_K* q8k = null; BlockQ8_1* q81 = null; PanelQ8K_8* p8k = null; PanelQ81_8* p81 = null;
             if (tokenCount < PackedGemm.MinTokens)
             {
-                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
-                if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
-                QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
-                var small = new SmallBatchTask { X = xBatch, Q81 = q81, Q8K = q8k, K = k, TokenCount = tokenCount, UnitRows = SmallBatchUnitRows };
+                var small = new SmallBatchTask { K = k, TokenCount = tokenCount, UnitRows = SmallBatchUnitRows };
                 small.Add(w0, out0);
                 small.Add(w1, out1);
                 small.Add(w2, out2);
                 small.Add(w3, out3);
-                RunSmallBatch(pool, ref small, threads, w0);
+                RunSmallBatch(pool, xBatch, ref small, threads, w0);
                 return;
             }
 
@@ -1714,9 +1703,6 @@ public static unsafe partial class CpuTensorOps
             BlockQ8_K* q8k = null; BlockQ8_1* q81 = null; PanelQ8K_8* p8k = null; PanelQ81_8* p81 = null;
             if (tokenCount < PackedGemm.MinTokens)
             {
-                if (needsQ8K) q8k = (BlockQ8_K*)pool.GetAlignedScratchA((nuint)(tokenCount * blocksPerTokK) * (nuint)sizeof(BlockQ8_K));
-                if (needsQ81) q81 = (BlockQ8_1*)pool.GetAlignedScratchB((nuint)(tokenCount * blocksPerTok0) * (nuint)sizeof(BlockQ8_1));
-                QuantizeSmallBatch(xBatch, q8k, q81, tokenCount, k);
                 // The unit reads both matrices in the same layout.
                 var interleaved = HasInterleaved(wGate) && HasInterleaved(wUp);
                 var rowsGate = new WeightRows(wGate, interleaved);
@@ -1724,11 +1710,10 @@ public static unsafe partial class CpuTensorOps
                 var small = new FusedGateUpTask
                 {
                     WGate = rowsGate.Ptr, RbGate = rowsGate.RowBytes, TGate = rowsGate.Type,
-                    WUp = rowsUp.Ptr, RbUp = rowsUp.RowBytes, TUp = rowsUp.Type,
-                    XBatch = xBatch, Q81 = q81, Q8K = q8k, OutAct = outAct, K = k, M = m, TokenCount = tokenCount,
+                    WUp = rowsUp.Ptr, RbUp = rowsUp.RowBytes, TUp = rowsUp.Type, OutAct = outAct, K = k, M = m, TokenCount = tokenCount,
                     BlocksPerTok0 = blocksPerTok0, BlocksPerTokK = blocksPerTokK, Chunk = SmallBatchUnitRows, IsGelu = isGelu
                 };
-                RunSmallGateUp(pool, ref small, threads, wGate);
+                RunSmallGateUp(pool, xBatch, ref small, threads, wGate, needsQ8K, needsQ81);
                 return;
             }
 

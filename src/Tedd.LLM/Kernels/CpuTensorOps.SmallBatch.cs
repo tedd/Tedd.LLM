@@ -1,6 +1,6 @@
 // Purpose: dispatch of the weight matrices for a batch below PackedGemm.MinTokens tokens (decode, speculation, small server batches).
 // Responsibilities: divide the rows of one to four matrices, or of the gate and up pair, into units, and write the result of each unit in one step.
-// Design intent: a unit only reads quantized activations from the pool scratch and weights, so that the pool can compute it a second time when its worker loses the processor.
+// Design intent: a unit only reads activations from the pool scratch and weights, so that the pool can compute it a second time when its worker loses the processor.
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Tedd.LLM.Gguf;
@@ -45,7 +45,7 @@ public static unsafe partial class CpuTensorOps
         public int UnitRows; // Largest number of rows of a unit
         public int Units; // 0: units of UnitRows rows
         public long Bytes;
-        public bool ReadsFloats; // A matrix without a quantized activation format reads X, which is memory of the engine.
+        public bool NeedsQ8K, NeedsQ81, NeedsX; // The formats of the activations that the kernels read
 
         public void Add(GgufTensorInfo w, float* output, float* bias = null)
         {
@@ -60,20 +60,39 @@ public static unsafe partial class CpuTensorOps
             p.FirstRow = TotalRows;
             TotalRows += p.M;
             Bytes += p.M * p.RowBytes;
-            ReadsFloats |= !InterleavedMatVec.IsTagged(p.Type) && !(SupportsPackedPanel(w.Type) && (NeedsQ8K(w.Type, K) || NeedsQ80(w.Type, K)));
+            NeedsQ8K |= CpuTensorOps.NeedsQ8K(w.Type, K);
+            NeedsQ81 |= NeedsQ80(w.Type, K);
+            NeedsX |= !InterleavedMatVec.IsTagged(p.Type); // Only some types have a kernel for GGUF rows and quantized activations.
         }
     }
 
     /// <summary>
-    /// Run all rows of <paramref name="task"/>. The caller owns the pool, and the quantized activations are in its scratch buffers. <paramref name="first"/>: the first matrix.
+    /// The activations of a small batch in scratch memory of the pool. The workers must not read <paramref name="x"/>, because a late worker still reads the activations
+    /// after the dispatch, when the engine uses that memory for other data. The caller owns the pool.
     /// </summary>
-    private static void RunSmallBatch(CpuWorkerPool pool, ref SmallBatchTask task, int threads, GgufTensorInfo first)
+    private static void CopySmallBatch(
+        CpuWorkerPool pool, float* x, int tokenCount, int k, bool needsQ8K, bool needsQ81, bool needsX, out BlockQ8_K* q8k, out BlockQ8_1* q81, out float* copy)
     {
+        var bytesK = needsQ8K ? ((long)tokenCount * (k / 256) * sizeof(BlockQ8_K) + 63) & ~63L : 0;
+        var bytes1 = needsQ81 ? ((long)tokenCount * (k / 32) * sizeof(BlockQ8_1) + 63) & ~63L : 0;
+        var bytesX = needsX ? (long)tokenCount * k * sizeof(float) : 0;
+        var scratch = pool.GetAlignedScratchA((nuint)(bytesK + bytes1 + bytesX));
+        q8k = needsQ8K ? (BlockQ8_K*)scratch : null;
+        q81 = needsQ81 ? (BlockQ8_1*)(scratch + bytesK) : null;
+        copy = needsX ? (float*)(scratch + bytesK + bytes1) : null;
+        QuantizeSmallBatch(x, q8k, q81, tokenCount, k);
+        if (needsX) Buffer.MemoryCopy(x, copy, bytesX, bytesX);
+    }
+
+    /// <summary>Run all rows of <paramref name="task"/> for the activations <paramref name="x"/>. The caller owns the pool. <paramref name="first"/>: the first matrix.</summary>
+    private static void RunSmallBatch(CpuWorkerPool pool, float* x, ref SmallBatchTask task, int threads, GgufTensorInfo first)
+    {
+        CopySmallBatch(pool, x, task.TokenCount, task.K, task.NeedsQ8K, task.NeedsQ81, task.NeedsX, out task.Q8K, out task.Q81, out task.X);
         Debug.Assert((task.UnitRows + CpuWorkerPool.UnitRowGroup) * task.TokenCount * sizeof(float) <= CpuWorkerPool.MaxUnitResultBytes);
         var ranges = RangesFor(pool, threads, task.TotalRows);
         task.Units = ranges > 1 ? ranges * UnitsPerRange(ranges, task.TotalRows, task.Bytes, task.UnitRows) : 0;
         pool.RunUnitsOwned(threads, task.Units > 0 ? task.Units : (task.TotalRows + task.UnitRows - 1) / task.UnitRows, &ComputeRowsUnit, &CommitRowsUnit, ref task,
-            canRepeat: !task.ReadsFloats, ranges: ranges, weights: GroupOf(first, task.TotalRows, ranges));
+            canRepeat: true, ranges: ranges, weights: GroupOf(first, task.TotalRows, ranges));
     }
 
     /// <summary>The place of a dispatch in the weight sequence. Null if the units have other rows than the look-ahead of the workers.</summary>
@@ -140,12 +159,14 @@ public static unsafe partial class CpuTensorOps
     }
 
     /// <summary>As <see cref="RunSmallBatch"/>, for the gate and up matrices with their activation. <paramref name="gate"/>: the first matrix.</summary>
-    private static void RunSmallGateUp(CpuWorkerPool pool, ref FusedGateUpTask task, int threads, GgufTensorInfo gate)
+    private static void RunSmallGateUp(CpuWorkerPool pool, float* x, ref FusedGateUpTask task, int threads, GgufTensorInfo gate, bool needsQ8K, bool needsQ81)
     {
+        var needsX = !InterleavedMatVec.IsTagged(task.TGate); // The up matrix has the same layout.
+        CopySmallBatch(pool, x, task.TokenCount, task.K, needsQ8K, needsQ81, needsX, out task.Q8K, out task.Q81, out task.XBatch);
         var ranges = RangesFor(pool, threads, task.M);
         task.Units = ranges > 1 ? ranges * UnitsPerRange(ranges, task.M, task.M * (task.RbGate + task.RbUp), 2 * task.Chunk) : 0;
         pool.RunUnitsOwned(threads, task.Units > 0 ? task.Units : (task.M + task.Chunk - 1) / task.Chunk, &ComputeGateUpUnit, &CommitGateUpUnit, ref task,
-            canRepeat: GateUpReadsOnlyQuantized(task), ranges: ranges, weights: GroupOf(gate, task.M, ranges));
+            canRepeat: true, ranges: ranges, weights: GroupOf(gate, task.M, ranges));
     }
 
     private static void ComputeGateUpUnit(void* task, int unit, byte* result)
@@ -163,15 +184,4 @@ public static unsafe partial class CpuTensorOps
         ref var s = ref *(FusedGateUpTask*)task;
         RowsOfUnit(unit, s.Units, s.Chunk, s.M, out var r0, out var r1);
         CopyTokenRows((float*)result, r1 - r0, s.OutAct + r0, s.M, r1 - r0, s.TokenCount);
-    }
-
-    /// <summary>True if <see cref="ComputeGateUpTokenRows"/> reads only quantized activations for this task.</summary>
-    private static bool GateUpReadsOnlyQuantized(in FusedGateUpTask s) =>
-        InterleavedMatVec.IsTagged(s.TGate)
-        || (s.TGate == s.TUp && s.TGate switch
-        {
-            GgmlType.Q4_K or GgmlType.Q6_K => s.Q8K != null,
-            GgmlType.Q5_0 or GgmlType.Q8_0 => s.Q81 != null,
-            _ => false
-        });
-}
+    }}
