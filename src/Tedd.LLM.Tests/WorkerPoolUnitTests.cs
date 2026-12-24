@@ -1,7 +1,8 @@
 // Purpose: verify the unit dispatch of the CPU worker pool, in which the caller completes the units of workers that lost their processor.
 // Responsibilities: prove that each unit is committed exactly once and after the whole preparation, that a late worker neither delays the caller nor writes a result, that the
 // model has the same bits with late workers, and that the pool stays usable.
-// Design intent: the tests hold a worker inside a unit until the dispatch has returned, so that the late case occurs in each run and not only on a loaded computer.
+// Design intent: the tests hold a worker inside a unit until the dispatch has returned, so that the late case occurs in each run and not only on a loaded computer. The tests
+// without such a signal repeat their work until the caller has taken a unit, because workers without a processor get no units.
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -401,7 +402,8 @@ public sealed unsafe class WorkerPoolUnitTests : IDisposable
         var output = stackalloc int[Units * Parts];
         var finished = stackalloc int[Units];
         var repeated = _pool.RepeatedUnits;
-        for (var round = 1; round <= 25; round++)
+        var start = Stopwatch.GetTimestamp();
+        for (var round = 1; round <= 25 || (_pool.RepeatedUnits == repeated && Stopwatch.GetElapsedTime(start) < s_limit); round++)
         {
             var task = new PartTask { Output = output, Finished = finished, Seed = round * 1000, SleepAt = round };
             _pool.RunUnitsOwned(Threads, Units, &ComputeParts, &CommitParts, ref task, canRepeat: true);
@@ -438,14 +440,19 @@ public sealed unsafe class WorkerPoolUnitTests : IDisposable
             var expectedLogits = passes.Select(p => Logits(engine, expected, p)).ToArray();
 
             var repeated = _pool.RepeatedUnits;
-            foreach (var every in new[] { 3, 7 })
+            var start = Stopwatch.GetTimestamp();
+            do
             {
-                _pool.SleepEveryNthUnit = every;
-                using var actual = engine.CreateSequence();
-                for (var i = 0; i < passes.Length; i++)
-                    Assert.True(MemoryMarshal.AsBytes<float>(expectedLogits[i]).SequenceEqual(MemoryMarshal.AsBytes<float>(Logits(engine, actual, passes[i]))), $"{arch} {type}: pass {i} with every {every}");
-                SmallBatchDecodeTests.AssertSameState(expected, actual, $"{arch} {type} with every {every}");
+                foreach (var every in new[] { 3, 7 })
+                {
+                    _pool.SleepEveryNthUnit = every;
+                    using var actual = engine.CreateSequence();
+                    for (var i = 0; i < passes.Length; i++)
+                        Assert.True(MemoryMarshal.AsBytes<float>(expectedLogits[i]).SequenceEqual(MemoryMarshal.AsBytes<float>(Logits(engine, actual, passes[i]))), $"{arch} {type}: pass {i} with every {every}");
+                    SmallBatchDecodeTests.AssertSameState(expected, actual, $"{arch} {type} with every {every}");
+                }
             }
+            while (_pool.RepeatedUnits == repeated && Stopwatch.GetElapsedTime(start) < s_limit);
             Assert.True(_pool.RepeatedUnits > repeated, "the caller completed no unit of a worker");
         }
         finally
