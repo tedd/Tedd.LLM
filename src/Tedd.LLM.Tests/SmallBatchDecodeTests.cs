@@ -185,7 +185,8 @@ public sealed unsafe class SmallBatchDecodeTests
         }
     }
 
-    public static TheoryData<GgmlType> InterleavedTypes() => [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K];
+    public static TheoryData<GgmlType> InterleavedTypes() =>
+        [GgmlType.Q4_0, GgmlType.Q4_1, GgmlType.Q5_0, GgmlType.Q5_1, GgmlType.Q8_0, GgmlType.Q2_K, GgmlType.Q3_K, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K];
 
     [Theory]
     [MemberData(nameof(InterleavedTypes))]

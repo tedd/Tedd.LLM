@@ -26,8 +26,8 @@ internal static unsafe class InterleavedMatVec
     internal static bool Supports(GgmlType type, long k, long m) =>
         Avx2.IsSupported && Fma.IsSupported && m > 0 && m % Rows == 0 && k > 0 && type switch
         {
-            GgmlType.Q4_0 or GgmlType.Q5_0 or GgmlType.Q8_0 => k % 32 == 0,
-            GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K => k % 256 == 0,
+            _ when GgmlTypeInfo.IsBlock32(type) => k % 32 == 0,
+            _ when GgmlTypeInfo.IsKQuant(type) => k % 256 == 0,
             _ => false
         };
 
@@ -35,8 +35,12 @@ internal static unsafe class InterleavedMatVec
     internal static (int Columns, int VectorBytes, int Scales) Shape(GgmlType type) => type switch
     {
         GgmlType.Q4_0 => (32, 128, 1),
+        GgmlType.Q4_1 => (32, 128, 2),
         GgmlType.Q5_0 => (32, 160, 1),
+        GgmlType.Q5_1 => (32, 160, 2),
         GgmlType.Q8_0 => (32, 256, 1),
+        GgmlType.Q2_K => (256, 640, 2),
+        GgmlType.Q3_K => (256, 864, 1),
         GgmlType.Q4_K => (256, 1120, 2),
         GgmlType.Q5_K => (256, 1376, 2),
         GgmlType.Q6_K => (256, 1664, 1),
@@ -98,21 +102,41 @@ internal static unsafe class InterleavedMatVec
             switch (type)
             {
                 case GgmlType.Q4_0:
+                case GgmlType.Q4_1:
                     Scale(src, rowBytes, 0, ref scales);
-                    Dwords(src + 2, rowBytes, 4, panel);
-                    src += sizeof(BlockQ4_0);
+                    if (type == GgmlType.Q4_1) Scale(src, rowBytes, 2, ref scales);
+                    src += 2 * scaleCount;
+                    Dwords(src, rowBytes, 4, panel);
+                    src += 16;
                     break;
                 case GgmlType.Q5_0:
+                case GgmlType.Q5_1:
                     Scale(src, rowBytes, 0, ref scales);
+                    if (type == GgmlType.Q5_1) Scale(src, rowBytes, 2, ref scales);
+                    src += 2 * scaleCount;
                     for (var r = 0; r < Rows; r++)
-                        ((uint*)panel)[r] = SpreadHighBits(Unsafe.ReadUnaligned<uint>(src + r * rowBytes + 2));
-                    Dwords(src + 6, rowBytes, 4, panel + 32);
-                    src += sizeof(BlockQ5_0);
+                        ((uint*)panel)[r] = SpreadHighBits(Unsafe.ReadUnaligned<uint>(src + r * rowBytes));
+                    Dwords(src + 4, rowBytes, 4, panel + 32);
+                    src += 20;
                     break;
                 case GgmlType.Q8_0:
                     Scale(src, rowBytes, 0, ref scales);
                     Dwords(src + 2, rowBytes, 8, panel);
                     src += sizeof(BlockQ8_0);
+                    break;
+                case GgmlType.Q2_K:
+                    // 16 bytes with a scale and a minimum of 4 bits each, then the values.
+                    Scale(src, rowBytes, 80, ref scales);
+                    Scale(src, rowBytes, 82, ref scales);
+                    Dwords(src, rowBytes, 20, panel);
+                    src += sizeof(BlockQ2_K);
+                    break;
+                case GgmlType.Q3_K:
+                    // 12 bytes of 6-bit scales, the high bits, then the low bits of the values.
+                    Scale(src, rowBytes, 108, ref scales);
+                    Dwords(src + 96, rowBytes, 3, panel);
+                    Dwords(src, rowBytes, 24, panel + 96);
+                    src += sizeof(BlockQ3_K);
                     break;
                 case GgmlType.Q4_K:
                 case GgmlType.Q5_K:
@@ -156,7 +180,7 @@ internal static unsafe class InterleavedMatVec
                 *d++ = Unsafe.ReadUnaligned<uint>(src + r * rowBytes);
     }
 
-    /// <summary>Q5_0 bit c is the high bit of column c. In a panel, byte b has the columns b + 4 s (bit 2 s) and b + 4 s + 16 (bit 2 s + 1).</summary>
+    /// <summary>Q5_0 and Q5_1: bit c is the high bit of column c. In a panel, byte b has the columns b + 4 s (bit 2 s) and b + 4 s + 16 (bit 2 s + 1).</summary>
     private static uint SpreadHighBits(uint bits)
     {
         var result = 0u;
@@ -203,9 +227,13 @@ internal static unsafe class InterleavedMatVec
     {
         switch ((GgmlType)((int)tagged & ~Tag))
         {
-            case GgmlType.Q4_0: PanelQ40(w, last, q81, k / 32, dst); break;
-            case GgmlType.Q5_0: PanelQ50(w, last, q81, k / 32, dst); break;
+            case GgmlType.Q4_0: PanelQ4<Symmetric>(w, last, q81, k / 32, dst); break;
+            case GgmlType.Q4_1: PanelQ4<WithMinimum>(w, last, q81, k / 32, dst); break;
+            case GgmlType.Q5_0: PanelQ5<Symmetric>(w, last, q81, k / 32, dst); break;
+            case GgmlType.Q5_1: PanelQ5<WithMinimum>(w, last, q81, k / 32, dst); break;
             case GgmlType.Q8_0: PanelQ80(w, last, q81, k / 32, dst); break;
+            case GgmlType.Q2_K: PanelLowBits<WithMinimum>(w, last, q8k, k / 256, dst); break;
+            case GgmlType.Q3_K: PanelLowBits<Symmetric>(w, last, q8k, k / 256, dst); break;
             case GgmlType.Q4_K: PanelQ4K(w, last, q8k, k / 256, dst); break;
             case GgmlType.Q5_K: PanelQ5K(w, last, q8k, k / 256, dst); break;
             case GgmlType.Q6_K: PanelQ6K(w, last, q8k, k / 256, dst); break;
@@ -242,18 +270,37 @@ internal static unsafe class InterleavedMatVec
         return Avx.Or(Avx.BlendVariable(normal, subnormal, isSubnormal), sign);
     }
 
+    /// <summary>The two kinds of blocks: the values have a constant offset (Q4_0, Q5_0, Q3_K), or a minimum in the file (Q4_1, Q5_1, Q2_K).</summary>
+    private interface IOffset { static abstract bool HasMinimum { get; } }
+    private readonly struct Symmetric : IOffset { public static bool HasMinimum => false; }
+    private readonly struct WithMinimum : IOffset { public static bool HasMinimum => true; }
+
     // =========================================================================
     // 32-column blocks
     // =========================================================================
 
+    /// <summary>acc + (the products of a block) * its scales, where <paramref name="sum"/> has the products of the stored values, and <paramref name="offset"/> is their constant offset.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> AddBlock<T>(Vector256<float> acc, ref ushort* scales, BlockQ8_1* y, Vector256<float> sum, [ConstantExpected] float offset) where T : struct, IOffset
+    {
+        var d = Avx.BroadcastScalarToVector256(&y->D);
+        var value = T.HasMinimum ? Avx.Multiply(sum, d) : Fma.MultiplySubtract(sum, d, Vector256.Create(offset * y->S));
+        acc = Fma.MultiplyAdd(Halves(scales), value, acc);
+        scales += Rows;
+        if (!T.HasMinimum) return acc;
+        acc = Fma.MultiplyAdd(Halves(scales), Avx.BroadcastScalarToVector256(&y->S), acc);
+        scales += Rows;
+        return acc;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void PanelQ40(byte* w, byte* last, BlockQ8_1* y, int n, float* dst)
+    private static void PanelQ4<T>(byte* w, byte* last, BlockQ8_1* y, int n, float* dst) where T : struct, IOffset
     {
         var scales = (ushort*)w;
-        w = Vectors(w, ScaleBytes(n, 1), last);
+        w = Vectors(w, ScaleBytes(n, T.HasMinimum ? 2 : 1), last);
         var low = Vector256.Create((byte)0x0F);
         var acc = Vector256<float>.Zero;
-        for (; n > 0; n--, w += 128, y++, scales += Rows)
+        for (; n > 0; n--, w += 128, y++)
         {
             PrefetchBlock(w, last, 128);
             var q = y->Qs;
@@ -270,21 +317,19 @@ internal static unsafe class InterleavedMatVec
             b = Avx2.Add(b, Avx2.MultiplyAddAdjacent(High(v0), Four(q + 24)));
             a = Avx2.Add(a, Avx2.MultiplyAddAdjacent(Avx2.And(v1, low), Four(q + 12)));
             b = Avx2.Add(b, Avx2.MultiplyAddAdjacent(High(v1), Four(q + 28)));
-            var sum = Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.Add(a, b), Vector256<short>.One));
-            var value = Fma.MultiplySubtract(sum, Avx.BroadcastScalarToVector256(&y->D), Vector256.Create(8f * y->S));
-            acc = Fma.MultiplyAdd(Halves(scales), value, acc);
+            acc = AddBlock<T>(acc, ref scales, y, Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.Add(a, b), Vector256<short>.One)), 8f);
         }
         Avx.Store(dst, acc);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void PanelQ50(byte* w, byte* last, BlockQ8_1* y, int n, float* dst)
+    private static void PanelQ5<T>(byte* w, byte* last, BlockQ8_1* y, int n, float* dst) where T : struct, IOffset
     {
         var scales = (ushort*)w;
-        w = Vectors(w, ScaleBytes(n, 1), last);
+        w = Vectors(w, ScaleBytes(n, T.HasMinimum ? 2 : 1), last);
         var low = Vector256.Create((byte)0x0F);
         var acc = Vector256<float>.Zero;
-        for (; n > 0; n--, w += 160, y++, scales += Rows)
+        for (; n > 0; n--, w += 160, y++)
         {
             PrefetchBlock(w, last, 192);
             var q = y->Qs;
@@ -302,9 +347,8 @@ internal static unsafe class InterleavedMatVec
             v = Avx.LoadVector256(w + 128);
             a = Avx2.Add(a, Avx2.MultiplyAddAdjacent(Avx2.Or(Avx2.And(v, low), Right(h, 2, 0x10)), Four(q + 12)));
             b = Avx2.Add(b, Avx2.MultiplyAddAdjacent(Avx2.Or(High(v), Right(h, 3, 0x10)), Four(q + 28)));
-            var sum = Avx.ConvertToVector256Single(Avx2.Add(Avx2.MultiplyAddAdjacent(a, Vector256<short>.One), Avx2.MultiplyAddAdjacent(b, Vector256<short>.One)));
-            var value = Fma.MultiplySubtract(sum, Avx.BroadcastScalarToVector256(&y->D), Vector256.Create(16f * y->S));
-            acc = Fma.MultiplyAdd(Halves(scales), value, acc);
+            var sum = Avx2.Add(Avx2.MultiplyAddAdjacent(a, Vector256<short>.One), Avx2.MultiplyAddAdjacent(b, Vector256<short>.One));
+            acc = AddBlock<T>(acc, ref scales, y, Avx.ConvertToVector256Single(sum), 16f);
         }
         Avx.Store(dst, acc);
     }
@@ -482,12 +526,15 @@ internal static unsafe class InterleavedMatVec
 
     /// <summary>Copy signed byte (index) of each 4-byte lane into both int16 values of the lane.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<short> SignedScale(byte* scales, [ConstantExpected] uint index)
+    private static Vector256<short> SignedScale(byte* scales, [ConstantExpected] uint index) => SignedScale(Avx.LoadVector256(scales), index);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> SignedScale(Vector256<byte> scales, [ConstantExpected] uint index)
     {
         var pick = Vector256.Create(
             0x00800080u + index * 0x01000100u, 0x04800480u + index * 0x01000100u, 0x08800880u + index * 0x01000100u, 0x0C800C80u + index * 0x01000100u,
             0x00800080u + index * 0x01000100u, 0x04800480u + index * 0x01000100u, 0x08800880u + index * 0x01000100u, 0x0C800C80u + index * 0x01000100u).AsByte();
-        return Avx2.ShiftRightArithmetic(Avx2.Shuffle(Avx.LoadVector256(scales), pick).AsInt16(), 8);
+        return Avx2.ShiftRightArithmetic(Avx2.Shuffle(scales, pick).AsInt16(), 8);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -508,19 +555,19 @@ internal static unsafe class InterleavedMatVec
     /// The sums can wrap before the last product, but the addition is modular, so that the last value is exact.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<int> HalfQ6K(byte* h, byte* l, sbyte* q, int* start, byte* scales, [ConstantExpected] uint odd)
+    private static Vector256<int> HalfQ6K(byte* h, byte* l, sbyte* q, int* start, byte* scales, [ConstantExpected] uint first, [ConstantExpected] uint second)
     {
-        var t0 = Avx2.BroadcastScalarToVector256(start + odd).AsInt16();
-        var t1 = Avx2.BroadcastScalarToVector256(start + 2 + odd).AsInt16();
-        var t2 = Avx2.BroadcastScalarToVector256(start + 4 + odd).AsInt16();
-        var t3 = Avx2.BroadcastScalarToVector256(start + 6 + odd).AsInt16();
+        var t0 = Avx2.BroadcastScalarToVector256(start + first).AsInt16();
+        var t1 = Avx2.BroadcastScalarToVector256(start + second).AsInt16();
+        var t2 = Avx2.BroadcastScalarToVector256(start + 4 + first).AsInt16();
+        var t3 = Avx2.BroadcastScalarToVector256(start + 4 + second).AsInt16();
         StepQ6K(h, l, q, ref t0, ref t1, ref t2, ref t3);
         StepQ6K(h + 32, l + 32, q + 4, ref t0, ref t1, ref t2, ref t3);
         StepQ6K(h + 64, l + 64, q + 8, ref t0, ref t1, ref t2, ref t3);
         StepQ6K(h + 96, l + 96, q + 12, ref t0, ref t1, ref t2, ref t3);
         return Avx2.Add(
-            Avx2.Add(Avx2.MultiplyAddAdjacent(t0, SignedScale(scales, odd)), Avx2.MultiplyAddAdjacent(t1, SignedScale(scales, odd + 2))),
-            Avx2.Add(Avx2.MultiplyAddAdjacent(t2, SignedScale(scales + 32, odd)), Avx2.MultiplyAddAdjacent(t3, SignedScale(scales + 32, odd + 2))));
+            Avx2.Add(Avx2.MultiplyAddAdjacent(t0, SignedScale(scales, first)), Avx2.MultiplyAddAdjacent(t1, SignedScale(scales, second))),
+            Avx2.Add(Avx2.MultiplyAddAdjacent(t2, SignedScale(scales + 32, first)), Avx2.MultiplyAddAdjacent(t3, SignedScale(scales + 32, second))));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -551,10 +598,154 @@ internal static unsafe class InterleavedMatVec
                 PrefetchBlock(h, last, 256);
                 PrefetchBlock(l, last, 256);
                 PrefetchBlock(l + 256, last, 256);
-                sum = Avx2.Add(sum, HalfQ6K(h, l, y->Qs + g * 128, start + g * 8, w + g * 64, 0));
-                sum = Avx2.Add(sum, HalfQ6K(h + 128, l + 128, y->Qs + g * 128 + 16, start + g * 8, w + g * 64, 1));
+                sum = Avx2.Add(sum, HalfQ6K(h, l, y->Qs + g * 128, start + g * 8, w + g * 64, 0, 2));
+                sum = Avx2.Add(sum, HalfQ6K(h + 128, l + 128, y->Qs + g * 128 + 16, start + g * 8, w + g * 64, 1, 3));
             }
             acc = Fma.MultiplyAdd(Avx.Multiply(Halves(scales), Avx.BroadcastScalarToVector256(&y->D)), Avx.ConvertToVector256Single(sum), acc);
+        }
+        Avx.Store(dst, acc);
+    }
+
+    // Q2_K and Q3_K. Byte (c % 4) of dword (c % 32 / 4) has the low bits of column c, for four columns with a distance of 32. 16 columns have one scale.
+
+    /// <summary>The four vectors with the 6-bit scales of a Q3_K super-block as signed bytes: scales 0-3, 4-7, 8-11 and 12-15 of each row.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ScalesQ3K(byte* w, out Vector256<byte> s0, out Vector256<byte> s1, out Vector256<byte> s2, out Vector256<byte> s3)
+    {
+        var low = Vector256.Create((byte)0x0F);
+        var offset = Vector256.Create((byte)32);
+        var u0 = Avx.LoadVector256(w);
+        var u1 = Avx.LoadVector256(w + 32);
+        var high = Avx.LoadVector256(w + 64);
+        s0 = Avx2.Subtract(Avx2.Or(Avx2.And(u0, low), Left(high, 4, 0x30)), offset);
+        s1 = Avx2.Subtract(Avx2.Or(Avx2.And(u1, low), Left(high, 2, 0x30)), offset);
+        s2 = Avx2.Subtract(Avx2.Or(High(u0), Avx2.And(high, Vector256.Create((byte)0x30))), offset);
+        s3 = Avx2.Subtract(Avx2.Or(High(u1), Right(high, 2, 0x30)), offset);
+    }
+
+    /// <summary>For each row: the sum of the products of 4 signed bytes with 4 sums of 16 activations.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> TimesSums(Vector256<byte> values, short* sums)
+    {
+        // Bytes 0, 1 and bytes 2, 3 of each lane in the high halves of two int16 values.
+        var first = Vector256.Create(0x01800080u, 0x05800480u, 0x09800880u, 0x0D800C80u, 0x01800080u, 0x05800480u, 0x09800880u, 0x0D800C80u).AsByte();
+        var second = first + Vector256.Create(0x02000200u).AsByte();
+        return Avx2.Add(
+            Avx2.MultiplyAddAdjacent(Avx2.ShiftRightArithmetic(Avx2.Shuffle(values, first).AsInt16(), 8), Avx2.BroadcastScalarToVector256((int*)sums).AsInt16()),
+            Avx2.MultiplyAddAdjacent(Avx2.ShiftRightArithmetic(Avx2.Shuffle(values, second).AsInt16(), 8), Avx2.BroadcastScalarToVector256((int*)sums + 1).AsInt16()));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StepLowBits<T>(byte* v, byte* high, [ConstantExpected] byte shift, sbyte* q, ref Vector256<short> t0, ref Vector256<short> t1, ref Vector256<short> t2, ref Vector256<short> t3)
+        where T : struct, IOffset
+    {
+        var x = Avx.LoadVector256(v);
+        var u0 = Avx2.And(x, Vector256.Create((byte)3));
+        var u1 = Right(x, 2, 3);
+        var u2 = Right(x, 4, 3);
+        var u3 = Right(x, 6, 3);
+        if (!T.HasMinimum)
+        {
+            // Q3_K has a third bit.
+            var bits = Avx.LoadVector256(high);
+            if (shift != 0) bits = Avx2.ShiftRightLogical(bits.AsUInt16(), shift).AsByte();
+            u0 = Avx2.Or(u0, Left(bits, 2, 4));
+            u1 = Avx2.Or(u1, Left(bits, 1, 4));
+            u2 = Avx2.Or(u2, Avx2.And(bits, Vector256.Create((byte)4)));
+            u3 = Avx2.Or(u3, Right(bits, 1, 4));
+        }
+        t0 = Avx2.Add(t0, Avx2.MultiplyAddAdjacent(u0, Four(q)));
+        t1 = Avx2.Add(t1, Avx2.MultiplyAddAdjacent(u1, Four(q + 32)));
+        t2 = Avx2.Add(t2, Avx2.MultiplyAddAdjacent(u2, Four(q + 64)));
+        t3 = Avx2.Add(t3, Avx2.MultiplyAddAdjacent(u3, Four(q + 96)));
+    }
+
+    /// <summary>4 scale groups of 16 columns with a distance of 32 columns. 4 products of 2 * 7 * 127 fit in int16.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> HalfLowBits<T>(byte* v, byte* high, [ConstantExpected] byte shift, sbyte* q, Vector256<byte> scales0, Vector256<byte> scales1,
+        [ConstantExpected] uint first, [ConstantExpected] uint second)
+        where T : struct, IOffset
+    {
+        var t0 = Vector256<short>.Zero;
+        var t1 = Vector256<short>.Zero;
+        var t2 = Vector256<short>.Zero;
+        var t3 = Vector256<short>.Zero;
+        StepLowBits<T>(v, high, shift, q, ref t0, ref t1, ref t2, ref t3);
+        StepLowBits<T>(v + 32, high + 32, shift, q + 4, ref t0, ref t1, ref t2, ref t3);
+        StepLowBits<T>(v + 64, high + 64, shift, q + 8, ref t0, ref t1, ref t2, ref t3);
+        StepLowBits<T>(v + 96, high + 96, shift, q + 12, ref t0, ref t1, ref t2, ref t3);
+        return Avx2.Add(
+            Avx2.Add(Avx2.MultiplyAddAdjacent(t0, SignedScale(scales0, first)), Avx2.MultiplyAddAdjacent(t1, SignedScale(scales0, second))),
+            Avx2.Add(Avx2.MultiplyAddAdjacent(t2, SignedScale(scales1, first)), Avx2.MultiplyAddAdjacent(t3, SignedScale(scales1, second))));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PanelLowBits<T>(byte* w, byte* last, BlockQ8_K* y, int n, float* dst) where T : struct, IOffset
+    {
+        var scales = (ushort*)w;
+        w = Vectors(w, ScaleBytes(n, T.HasMinimum ? 2 : 1), last);
+        var acc = Vector256<float>.Zero;
+        for (; n > 0; n--, y++)
+        {
+            PrefetchBlock(w, last, 256);
+            PrefetchBlock(w + 256, last, 256);
+            if (T.HasMinimum)
+            {
+                PrefetchBlock(w + 512, last, 128);
+            }
+            else
+            {
+                PrefetchBlock(w + 512, last, 256);
+                PrefetchBlock(w + 768, last, 128);
+            }
+
+            Vector256<byte> s0, s1, s2, s3;
+            Vector256<int> offsets;
+            byte* v;
+            var high = w + 96;
+            if (T.HasMinimum)
+            {
+                var u0 = Avx.LoadVector256(w);
+                var u1 = Avx.LoadVector256(w + 32);
+                var u2 = Avx.LoadVector256(w + 64);
+                var u3 = Avx.LoadVector256(w + 96);
+                offsets = Avx2.Add(
+                    Avx2.Add(TimesSums(High(u0), y->Bsums), TimesSums(High(u1), y->Bsums + 4)),
+                    Avx2.Add(TimesSums(High(u2), y->Bsums + 8), TimesSums(High(u3), y->Bsums + 12)));
+                var low = Vector256.Create((byte)0x0F);
+                s0 = Avx2.And(u0, low);
+                s1 = Avx2.And(u1, low);
+                s2 = Avx2.And(u2, low);
+                s3 = Avx2.And(u3, low);
+                v = w + 128;
+            }
+            else
+            {
+                // The values have an offset of 4.
+                ScalesQ3K(w, out s0, out s1, out s2, out s3);
+                offsets = Avx2.ShiftLeftLogical(Avx2.Add(
+                    Avx2.Add(TimesSums(s0, y->Bsums), TimesSums(s1, y->Bsums + 4)),
+                    Avx2.Add(TimesSums(s2, y->Bsums + 8), TimesSums(s3, y->Bsums + 12))), 2);
+                v = w + 96 + 256;
+            }
+
+            var q = y->Qs;
+            var sum = HalfLowBits<T>(v, high, 0, q, s0, s1, 0, 2);
+            sum = Avx2.Add(sum, HalfLowBits<T>(v + 128, high + 128, 0, q + 16, s0, s1, 1, 3));
+            sum = Avx2.Add(sum, HalfLowBits<T>(v + 256, high, 4, q + 128, s2, s3, 0, 2));
+            sum = Avx2.Add(sum, HalfLowBits<T>(v + 384, high + 128, 4, q + 144, s2, s3, 1, 3));
+            if (T.HasMinimum)
+            {
+                acc = Accumulate(acc, scales, y->D, sum, offsets);
+                scales += 2 * Rows;
+                w += 640;
+            }
+            else
+            {
+                acc = Fma.MultiplyAdd(Avx.Multiply(Halves(scales), Avx.BroadcastScalarToVector256(&y->D)), Avx.ConvertToVector256Single(Avx2.Subtract(sum, offsets)), acc);
+                scales += Rows;
+                w += 864;
+            }
         }
         Avx.Store(dst, acc);
     }

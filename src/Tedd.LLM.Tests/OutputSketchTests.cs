@@ -466,7 +466,8 @@ public sealed unsafe class OutputSketchTests
 
     public static TheoryData<string, GgmlType> Models() => new()
     {
-        { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q6_K }, { "qwen35", GgmlType.Q4_K }, { "lfm2", GgmlType.Q4_0 }, { "gemma4", GgmlType.Q5_K }
+        { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q6_K }, { "qwen35", GgmlType.Q4_K }, { "lfm2", GgmlType.Q4_0 }, { "gemma4", GgmlType.Q5_K },
+        { "qwen3", GgmlType.Q3_K }, { "llama", GgmlType.Q4_1 }
     };
 
     [Theory]

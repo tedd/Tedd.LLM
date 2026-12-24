@@ -43,6 +43,12 @@ public static class GgmlTypeInfo
     public const int QkK = 256;
     public const int Qk0 = 32;
 
+    /// <summary>True for the types with super-blocks of 256 columns. The CPU kernels multiply them with activations in the Q8_K format.</summary>
+    internal static bool IsKQuant(GgmlType type) => type is GgmlType.Q2_K or GgmlType.Q3_K or GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K;
+
+    /// <summary>True for the types with blocks of 32 columns. The CPU kernels multiply them with activations in blocks of 32 columns with one scale.</summary>
+    internal static bool IsBlock32(GgmlType type) => type is GgmlType.Q4_0 or GgmlType.Q4_1 or GgmlType.Q5_0 or GgmlType.Q5_1 or GgmlType.Q8_0;
+
     /// <summary>Number of logical scalar elements packed in one quantization block.</summary>
     public static int BlockSize(GgmlType type) => type switch
     {

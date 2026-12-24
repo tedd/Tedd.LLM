@@ -10,9 +10,12 @@ namespace Tedd.LLM.Tests;
 
 public sealed unsafe class InterleavedMatVecTests
 {
-    private static readonly GgmlType[] Types = [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K];
+    private static readonly GgmlType[] Types =
+    [
+        GgmlType.Q4_0, GgmlType.Q4_1, GgmlType.Q5_0, GgmlType.Q5_1, GgmlType.Q8_0, GgmlType.Q2_K, GgmlType.Q3_K, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K
+    ];
 
-    private static bool IsK(GgmlType type) => type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K;
+    private static bool IsK(GgmlType type) => GgmlTypeInfo.IsKQuant(type);
 
     private static int[] Widths(GgmlType type) => IsK(type) ? [256, 1024, 2560] : [32, 96, 896, 960, 1024];
 
@@ -58,11 +61,8 @@ public sealed unsafe class InterleavedMatVecTests
     {
         var size = GgmlTypeInfo.TypeSize(type);
         for (int o = 0, i = 0; o < raw.Length; o += size)
-        {
-            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + (type == GgmlType.Q6_K ? 208 : 0), 2), scale(i++));
-            if (type is GgmlType.Q4_K or GgmlType.Q5_K)
-                BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + 2, 2), scale(i++));
-        }
+            foreach (var offset in PackedGemmTests.ScaleOffsets(type))
+                BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + offset, 2), scale(i++));
     }
 
     [Fact]

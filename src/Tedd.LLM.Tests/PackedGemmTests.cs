@@ -11,6 +11,16 @@ namespace Tedd.LLM.Tests;
 
 public sealed unsafe class PackedGemmTests
 {
+    /// <summary>The positions of the half-precision scale, and of the minimum if the type has one, in a block.</summary>
+    internal static int[] ScaleOffsets(GgmlType type) => type switch
+    {
+        GgmlType.Q2_K => [80, 82],
+        GgmlType.Q3_K => [108],
+        GgmlType.Q6_K => [208],
+        GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q4_1 or GgmlType.Q5_1 => [0, 2],
+        _ => [0]
+    };
+
     internal static byte[] RandomRows(GgmlType type, int rows, int k, int seed)
     {
         var rng = new Random(seed);
@@ -19,11 +29,11 @@ public sealed unsafe class PackedGemmTests
         var ts = GgmlTypeInfo.TypeSize(type);
         for (var o = 0; o < raw.Length; o += ts)
         {
-            // Q6_K keeps its scale after the scales and the quants; the other types start with it.
+            var offsets = ScaleOffsets(type);
             var scale = GgmlQuant.Fp32ToFp16((float)(0.05 + rng.NextDouble() * 0.15) * (rng.Next(2) == 0 ? 1 : -1));
-            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + (type == GgmlType.Q6_K ? 208 : 0), 2), scale);
-            if (type is GgmlType.Q4_K or GgmlType.Q5_K)
-                BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + 2, 2), GgmlQuant.Fp32ToFp16((float)(0.02 + rng.NextDouble() * 0.08)));
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + offsets[0], 2), scale);
+            if (offsets.Length > 1)
+                BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o + offsets[1], 2), GgmlQuant.Fp32ToFp16((float)(0.02 + rng.NextDouble() * 0.08)));
         }
         return raw;
     }
@@ -37,7 +47,18 @@ public sealed unsafe class PackedGemmTests
         return x;
     }
 
-    /// <summary>Per-token, per-row results of the single-row kernels, which the other tests check against dequantized rows.</summary>
+    /// <summary>The product of a row and the quantized activations, from their exact values.</summary>
+    private static float Exact(GgmlType type, byte* w, BlockQ8_K* q8k, BlockQ8_1* q81, int k)
+    {
+        var row = new float[k];
+        fixed (float* p = row) GgmlQuant.DequantizeRow(type, w, p, k);
+        var sum = 0.0;
+        for (var i = 0; i < k; i++)
+            sum += (double)row[i] * (GgmlTypeInfo.IsKQuant(type) ? (double)q8k[i / 256].D * q8k[i / 256].Qs[i % 256] : (double)q81[i / 32].D * q81[i / 32].Qs[i % 32]);
+        return (float)sum;
+    }
+
+    /// <summary>Per-token, per-row results of the single-row kernels, which the other tests check against dequantized rows. Types without such a kernel use the exact values.</summary>
     internal static float[] Reference(GgmlType type, byte* w, int rows, float* x, int tokens, int k)
     {
         var rowBytes = (int)GgmlTypeInfo.RowBytes(type, k);
@@ -49,7 +70,7 @@ public sealed unsafe class PackedGemmTests
         {
             for (var t = 0; t < tokens; t++)
             {
-                if (type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K) GgmlQuant.QuantizeRowQ8_K(x + (long)t * k, pk, k);
+                if (GgmlTypeInfo.IsKQuant(type)) GgmlQuant.QuantizeRowQ8_K(x + (long)t * k, pk, k);
                 else GgmlQuant.QuantizeRowQ8_1(x + (long)t * k, p1, k);
                 for (var r = 0; r < rows; r++)
                 {
@@ -62,7 +83,7 @@ public sealed unsafe class PackedGemmTests
                         GgmlType.Q8_0 => GgmlQuant.VecDotQ8_0_Q8_1((BlockQ8_0*)wp, p1, k),
                         GgmlType.Q5_0 => GgmlQuant.VecDotQ5_0_Q8_1((BlockQ5_0*)wp, p1, k),
                         GgmlType.Q4_0 => GgmlQuant.VecDotQ4_0_Q8_1((BlockQ4_0*)wp, p1, k),
-                        _ => throw new NotSupportedException()
+                        _ => Exact(type, wp, pk, p1, k)
                     };
                 }
             }
@@ -79,11 +100,15 @@ public sealed unsafe class PackedGemmTests
     }
 
     [Theory]
+    [InlineData(GgmlType.Q2_K, 1280)]
+    [InlineData(GgmlType.Q3_K, 1280)]
     [InlineData(GgmlType.Q4_K, 1280)]
     [InlineData(GgmlType.Q5_K, 1280)]
     [InlineData(GgmlType.Q6_K, 1280)]
     [InlineData(GgmlType.Q4_0, 1120)]
+    [InlineData(GgmlType.Q4_1, 1120)]
     [InlineData(GgmlType.Q5_0, 1120)]
+    [InlineData(GgmlType.Q5_1, 1120)]
     [InlineData(GgmlType.Q8_0, 1120)]
     public void MatchesSingleRowKernelsForAllShapes(GgmlType type, int k)
     {
@@ -112,11 +137,15 @@ public sealed unsafe class PackedGemmTests
 
     /// <summary>Weights and activations at their limits give the largest int16 sums. The result must be exact, so a wrapped or saturated sum fails.</summary>
     [Theory]
+    [InlineData(GgmlType.Q2_K)]
+    [InlineData(GgmlType.Q3_K)]
     [InlineData(GgmlType.Q4_K)]
     [InlineData(GgmlType.Q5_K)]
     [InlineData(GgmlType.Q6_K)]
     [InlineData(GgmlType.Q4_0)]
+    [InlineData(GgmlType.Q4_1)]
     [InlineData(GgmlType.Q5_0)]
+    [InlineData(GgmlType.Q5_1)]
     [InlineData(GgmlType.Q8_0)]
     public void ExtremeValuesDoNotOverflow(GgmlType type)
     {
@@ -127,10 +156,14 @@ public sealed unsafe class PackedGemmTests
         var rowBytes = (int)GgmlTypeInfo.RowBytes(type, k);
         var raw = RandomRows(type, rows, k, 1);
         var ts = GgmlTypeInfo.TypeSize(type);
-        var header = type switch { GgmlType.Q4_K or GgmlType.Q5_K => 4, GgmlType.Q6_K => 0, _ => 2 };
         for (var r = 0; r < rows; r++)
         for (var o = r * rowBytes; o < (r + 1) * rowBytes; o += ts)
-            raw.AsSpan(o + header, (type == GgmlType.Q6_K ? 208 : ts) - header).Fill(fills[r % fills.Length]);
+        {
+            var block = raw.AsSpan(o, ts);
+            var before = block.ToArray();
+            block.Fill(fills[r % fills.Length]);
+            foreach (var scale in ScaleOffsets(type)) before.AsSpan(scale, 2).CopyTo(block[scale..]);
+        }
         // Activations of +1 and -1 quantize to +127 and -127 without a rounding error.
         var x = new float[tokens * k];
         for (var t = 0; t < tokens; t++)
@@ -156,12 +189,13 @@ public sealed unsafe class PackedGemmTests
         }
     }
 
-    [Fact]
-    public void MixedProjectionsShareOneActivationPass()
+    [Theory]
+    [InlineData(GgmlType.Q4_K, GgmlType.Q8_0, GgmlType.Q6_K, GgmlType.Q5_0)]
+    [InlineData(GgmlType.Q3_K, GgmlType.Q4_1, GgmlType.Q2_K, GgmlType.Q5_1)]
+    public void MixedProjectionsShareOneActivationPass(params GgmlType[] types)
     {
         if (!Avx2.IsSupported || !Fma.IsSupported) return;
         const int k = 512, tokens = 13;
-        GgmlType[] types = [GgmlType.Q4_K, GgmlType.Q8_0, GgmlType.Q6_K, GgmlType.Q5_0];
         int[] rows = [48, 17, 33, 5];
         var x = RandomActivations(tokens, k, 7);
         var raw = types.Select((t, i) => RandomRows(t, rows[i], k, 300 + i)).ToArray();

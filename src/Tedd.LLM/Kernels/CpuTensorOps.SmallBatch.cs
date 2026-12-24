@@ -60,7 +60,7 @@ public static unsafe partial class CpuTensorOps
             p.FirstRow = TotalRows;
             TotalRows += p.M;
             Bytes += p.M * p.RowBytes;
-            ReadsFloats |= !NeedsQ8K(w.Type, K) && !NeedsQ80(w.Type, K);
+            ReadsFloats |= !InterleavedMatVec.IsTagged(p.Type) && !(SupportsPackedPanel(w.Type) && (NeedsQ8K(w.Type, K) || NeedsQ80(w.Type, K)));
         }
     }
 

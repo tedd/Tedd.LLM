@@ -27,11 +27,11 @@ public static unsafe partial class CpuTensorOps
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool NeedsQ8K(GgmlType type, int k) =>
-        !UseExactFloat32Dot && type is GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K && (k % 256 == 0);
+        !UseExactFloat32Dot && GgmlTypeInfo.IsKQuant(type) && (k % 256 == 0);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool NeedsQ80(GgmlType type, int k) =>
-        !UseExactFloat32Dot && type is GgmlType.Q8_0 or GgmlType.Q5_0 or GgmlType.Q4_0 && (k % 32 == 0);
+        !UseExactFloat32Dot && GgmlTypeInfo.IsBlock32(type) && (k % 32 == 0);
 
     // Prefetch lead (bytes): ~2 KB covers DRAM latency at 10-17 GB/s per core; 1 KB is late at 16 threads, 8 KB evicts L1 lines before use.
     private const int PrefetchLeadBytes = 2048;
