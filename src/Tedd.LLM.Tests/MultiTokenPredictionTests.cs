@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Kernels;
 using Tedd.LLM.Model;
 using Xunit;
 using static Tedd.LLM.Tests.DraftModelTests;
@@ -15,12 +16,12 @@ public sealed class MultiTokenPredictionTests
 {
     private const int Context = 160;
 
-    private static void WithModel(string arch, GgmlType type, Action<LlmWeights> test, Action<byte[]> change = null)
+    private static void WithModel(string arch, GgmlType type, Action<LlmWeights> test, Action<byte[]> change = null, int vocab = 64)
     {
         var path = Path.Combine(AppContext.BaseDirectory, $"mtp-{arch}-{type}-{Guid.NewGuid():N}.gguf");
         try
         {
-            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type, vocab: vocab);
             if (change != null)
             {
                 var data = File.ReadAllBytes(path);
@@ -207,7 +208,12 @@ public sealed class MultiTokenPredictionTests
 
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(seq, tokens.AsSpan(0, 20), logits);
-        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 0);
+        using (var fork = engine.ForkSequence(seq))
+        {
+            Check(fork, states, 0);
+            Assert.NotNull(fork.Vocabulary);
+            Assert.NotSame(seq.Vocabulary, fork.Vocabulary);
+        }
 
         // A shared pass of several sequences leaves the hidden states, but it writes no rows.
         using var other = engine.CreateSequence();
@@ -245,6 +251,129 @@ public sealed class MultiTokenPredictionTests
     });
 
     // =========================================================================
+    // Part of the vocabulary
+    // =========================================================================
+
+    [Fact]
+    public void TheSearchReadsAsManyRowsAsATextNeeds()
+    {
+        const int count = 248_320, small = 1 << 16, large = 1 << 17;
+        const double time = 0.15 / count; // As with Qwen3.5-0.8B: a search in all rows needs 15 % of the time of a pass.
+        static VocabularyUse Use(Func<int, int> token, int tokens = 400)
+        {
+            var use = new VocabularyUse();
+            for (var i = 0; i < tokens; i++) use.Add(token(i));
+            return use;
+        }
+        Assert.Equal(small, new VocabularyUse().GetRows(count, time));
+        Assert.Equal(small, Use(i => i).GetRows(count, time));
+        Assert.Equal(small, Use(i => i % 10 == 0 ? small + i : i).GetRows(count, time));
+        Assert.Equal(large, Use(i => i % 2 == 0 ? small + i : i).GetRows(count, time));
+        Assert.Equal(count, Use(i => i % 2 == 0 ? large + i : i).GetRows(count, time));
+        Assert.Equal(small, Use(i => i % 2 == 0 ? large + i : i).GetRows(count, 10 * time)); // The time of the search is more important than all drafts.
+        Assert.Equal(count, Use(i => i % 10 == 0 ? large + i : i).GetRows(count, time / 10));
+        Assert.Equal(small, Use(i => large + i % 200).GetRows(count, time)); // A few tokens again and again
+        Assert.Equal(count, Use(i => large + i % 300, 3000).GetRows(count, time)); // More than the list can keep
+
+        // The language of a text can change.
+        Assert.Equal(count, Use(i => i < 200 ? i : large + i, 250).GetRows(count, time));
+        Assert.Equal(small, Use(i => i > 200 ? i : large + i).GetRows(count, time));
+
+        foreach (var rows in new[] { 1000, small, small + 8, large, large + 8 }) Assert.InRange(Use(i => large + i).GetRows(rows, time), rows - 8, rows);
+    }
+
+    [Fact]
+    public void TheLastRareTokensAreKept()
+    {
+        const int small = VocabularyUse.SmallPart, large = VocabularyUse.LargePart;
+        static int[] Kept(VocabularyUse use, int rows)
+        {
+            var list = new int[VocabularyUse.MaxTokens];
+            return [.. list[..use.CopyTokens(rows, list)].Order()];
+        }
+        var use = new VocabularyUse();
+        foreach (var token in new[] { 5, small - 1, small, large - 1, large, large + 5, large, small }) use.Add(token);
+        Assert.Equal([small, large - 1, large, large + 5], Kept(use, small));
+        Assert.Equal([large, large + 5], Kept(use, large));
+        Assert.Empty(Kept(use, 200_000));
+
+        var copy = use.Clone();
+        Assert.Equal(Kept(use, small), Kept(copy, small));
+        Assert.Equal((large, small), (copy.GetRows(large, 2e-6), new VocabularyUse().GetRows(large, 2e-6)));
+        for (var i = 0; i < 1000; i++) copy.Add(large + 10 + i);
+        Assert.Equal(Enumerable.Range(large + 754, 256), Kept(copy, small));
+        copy.Add(small); // It is not in the list any more, thus it replaces the oldest one.
+        Assert.Equal([small, .. Enumerable.Range(large + 755, 255)], Kept(copy, small));
+        Assert.Equal([small, large - 1, large, large + 5], Kept(use, small));
+        Assert.Equal((small, large), (use.GetRows(large, 3e-6), copy.GetRows(large, 3e-6))); // The copy has its own statistics.
+    }
+
+    [Fact]
+    public void ASearchInTheFirstRowsAlsoFindsTheKeptTokens() => WithModel("qwen35-mtp", GgmlType.Q8_0, weights =>
+    {
+        const int part = VocabularyUse.SmallPart;
+        using var engine = CreateEngine(weights);
+        using var full = CreateEngine(weights);
+        full.NextnRows = weights.Params.VocabSize;
+        var rng = new Random(4);
+        var (logits, all) = (new float[weights.Params.VocabSize], new float[weights.Params.VocabSize]);
+        int kept = 0, first = 0, wrong = 0, parts = 0;
+        for (var run = 0; run < 24; run++)
+        {
+            // Few different tokens at first, so that the sketch does not exist. A half of them is not in the first rows.
+            var prompt = Enumerable.Range(0, 20).Select(i => i % 2 == 0 ? 4 + i : weights.Params.VocabSize - 1 - i).ToArray();
+            if (run >= 12) prompt = [.. prompt, .. RandomTokens(weights, 40, rng)];
+            // The automatic number of rows is the first part only if a text does not often use other tokens for the first time.
+            engine.NextnRows = run % 2 != 0 ? null : run % 4 == 0 ? part : 2048;
+            if (run % 2 != 0) prompt = [.. prompt, .. Enumerable.Range(0, 96).Select(i => 4 + i % 10 * 2)];
+            using var seq = engine.CreateSequence();
+            using var other = full.CreateSequence();
+            engine.ForwardTokens(seq, prompt, logits);
+            full.ForwardTokens(other, prompt, logits);
+            Assert.Equal(run >= 12, weights.OutputSketches.IsComplete);
+            if (run == 12) weights.OutputSketches.WaitForBuild();
+            Assert.Equal(run >= 12, weights.OutputSketches.Sketch != null);
+            var list = prompt.Where(t => t >= part).ToHashSet();
+            for (var step = 0; step < 4; step++)
+            {
+                var token = rng.Next(4, 60);
+                Assert.True(full.BeginNextn(other, token, 1));
+                var complete = full.NextNextn([], 4, out _);
+                MatVec(weights, full.NextnState, all);
+                if (run < 12) Assert.Equal(all.AsSpan().IndexOf(all.Max()), complete);
+                if (step % 2 == 0) // The text had the best token of the other rows.
+                {
+                    var rare = Enumerable.Range(part, all.Length - part).MaxBy(t => all[t]);
+                    seq.Vocabulary.Add(rare);
+                    list.Add(rare);
+                }
+                Assert.True(engine.BeginNextn(seq, token, 1));
+                var actual = engine.NextNextn([], 4, out var probability);
+                Assert.True(SameBits(full.NextnState, engine.NextnState)); // The search has no effect on the block.
+                var rows = engine.LastNextnRows;
+                Assert.Equal(engine.NextnRows ?? (rows == all.Length ? rows : part), rows);
+                if (rows < all.Length) parts++;
+                var best = Enumerable.Range(0, rows).Concat(list).OrderByDescending(t => all[t]).Take(10).ToArray();
+                var expected = 1 / best.Sum(t => Math.Exp(all[t] - all[best[0]]));
+                Assert.True(actual < rows || list.Contains(actual));
+                if (actual != best[0]) wrong++;
+                else Assert.InRange(probability, expected * 0.9999, run < 12 ? expected * 1.0001 : 1);
+                if (best[0] >= part) kept++;
+                else first++;
+            }
+        }
+        Assert.InRange(parts, 72, 95);
+        Assert.InRange(kept, 10, 86);
+        Assert.InRange(first, 10, 86);
+        Assert.InRange(wrong, 0, 4); // Only the sketch can hide the best token of a random model.
+    }, vocab: VocabularyUse.SmallPart + 4096);
+
+    private static unsafe void MatVec(LlmWeights weights, ReadOnlySpan<float> state, float[] logits)
+    {
+        fixed (float* x = state, y = logits) CpuTensorOps.MatVec(weights.OutputWeight, x, y, threads: 4);
+    }
+
+    // =========================================================================
     // Use in the decoder
     // =========================================================================
 
@@ -253,7 +382,8 @@ public sealed class MultiTokenPredictionTests
     [InlineData("qwen35-mtp", GgmlType.Q8_0, KvCacheType.F16, true)]
     [InlineData("qwen35-equal-mtp", GgmlType.Q4_K, KvCacheType.F32, true)]
     [InlineData("qwen35-equal-mtp", GgmlType.Q4_K, KvCacheType.F32, false)]
-    public void TheModelKeepsItsBitsAndTheRowsDoNotDependOnTheDrafts(string arch, GgmlType type, KvCacheType kv, bool repack) => WithModel(arch, type, weights =>
+    [InlineData("qwen35-mtp", GgmlType.Q8_0, KvCacheType.F32, true, VocabularyUse.SmallPart + 4096)] // Searches a part of the vocabulary, and uses a sketch
+    public void TheModelKeepsItsBitsAndTheRowsDoNotDependOnTheDrafts(string arch, GgmlType type, KvCacheType kv, bool repack, int size = 64) => WithModel(arch, type, weights =>
     {
         using var plain = CreateEngine(weights, prediction: false, kv, repack);
         using var engine = CreateEngine(weights, kv: kv, repack: repack);
@@ -306,7 +436,8 @@ public sealed class MultiTokenPredictionTests
             }
         }
         Assert.InRange(accepted, 100, drafted - 100); // Both outcomes of a draft occurred.
-    });
+        Assert.Equal(size > 64, weights.OutputSketches?.IsComplete == true);
+    }, vocab: size);
 
     [Theory]
     [InlineData("nextn.eh_proj")]

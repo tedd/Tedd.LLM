@@ -195,6 +195,9 @@ public sealed class LlmSequenceState : IDisposable
     internal int NextnStart { get; set; }
     internal int NextnEnd { get; set; }
 
+    /// <summary>Statistics of the text for the drafts of this block, or null.</summary>
+    internal VocabularyUse Vocabulary { get; set; }
+
     // Normalized hidden states of successive tokens: those whose logits the last pass calculated. A draft model starts from them.
     private float[] _hidden = [];
     private int _hiddenStart, _hiddenCount;
@@ -331,6 +334,7 @@ public sealed class LlmSequenceState : IDisposable
             (copy.NextnStart, copy.NextnEnd) = (NextnStart, prefixTokens);
         }
         if (prefixTokens == TokenCount && !LastHidden.IsEmpty) copy.KeepHidden(TokenCount - 1, LastHidden);
+        copy.Vocabulary = Vocabulary?.Clone();
         return copy;
     }
 

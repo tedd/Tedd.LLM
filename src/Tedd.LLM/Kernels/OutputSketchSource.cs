@@ -27,6 +27,9 @@ internal sealed unsafe class OutputSketchSource : IDisposable
     /// <summary>The sketch, or null as long as it does not exist.</summary>
     public OutputSketch Sketch => _sketch;
 
+    /// <summary>True if <see cref="Add"/> does not need more states.</summary>
+    public bool IsComplete => _complete;
+
     /// <summary>For tests: starts the thread of the build.</summary>
     internal Action<Thread> StartThread { get; init; } = static thread => thread.Start();
 

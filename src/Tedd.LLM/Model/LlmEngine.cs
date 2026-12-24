@@ -124,7 +124,13 @@ public sealed unsafe partial class LlmEngine : IDisposable
     {
         _kvCacheType = options.EffectiveKvCacheType;
         if (!options.ShareLookup) SharedNgrams = null;
-        if (options.MultiTokenPrediction && !IsGpuActive) _nextn = weights.Nextn;
+        if (options.MultiTokenPrediction && !IsGpuActive && weights.Nextn != null)
+        {
+            _nextn = weights.Nextn;
+            (_nextnSmallOutput, _nextnLargeOutput) = (FirstRows(weights.OutputWeight, VocabularyUse.SmallPart), FirstRows(weights.OutputWeight, VocabularyUse.LargePart));
+            _nextnPassBytes = weights.File.Tensors.Values.Sum(t => (double)t.ByteLength);
+            if (weights.OutputWeight != weights.TokenEmbd) _nextnPassBytes -= weights.TokenEmbd.ByteLength; // A pass reads only one row of it for each token.
+        }
         if (options.DraftModel == null) return;
         if (!ReferenceEquals(options.DraftModel.Target, weights)) throw new ArgumentException("The draft model was loaded for other weights.", nameof(options));
         if (!IsGpuActive) DraftModel = options.DraftModel;

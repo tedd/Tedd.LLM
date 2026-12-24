@@ -5,6 +5,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Grammar;
 using Tedd.LLM.Kernels;
 using Tedd.LLM.Model;
 using Xunit;
@@ -318,6 +319,11 @@ public sealed unsafe class OutputSketchTests
         try { Assert.Equal(0u, Run(sketch, states, 3, actual, selections, threads: 4)); }
         finally { CpuWorkerPool.Shared.Release(); }
         Assert.Equal(expected, actual);
+
+        var draft = FindDraft(sketch, states[..512], 8192, [8192, 9000], threads: 4);
+        Assert.True(CpuWorkerPool.Shared.TryAcquire());
+        try { Assert.Equal(draft, FindDraft(sketch, states[..512], 8192, [8192, 9000], threads: 4)); }
+        finally { CpuWorkerPool.Shared.Release(); }
     }
 
     [Theory]
@@ -331,6 +337,97 @@ public sealed unsafe class OutputSketchTests
         states[512 + 100] = value;
         Assert.Equal(0b010u, Run(sketch, states, 3, new float[3 * Rows], [LogitSelection.Top(10)], threads: 4));
         Assert.Equal(1, sketch.StatesOpen);
+        Assert.All(FindDraft(sketch, states[512..1024], Rows, [], threads: 4), c => Assert.InRange(c.Id, 0, Rows - 1)); // A draft can have any token.
+    }
+
+    // =========================================================================
+    // Drafts
+    // =========================================================================
+
+    private static TokenCandidate[] FindDraft(OutputSketch sketch, float[] state, int rowCount, int[] more, int threads)
+    {
+        var best = new TokenCandidate[10];
+        fixed (float* x = state) return best[..sketch.FindDraft(x, rowCount, more, best, threads)];
+    }
+
+    [Theory]
+    [MemberData(nameof(Matrices))]
+    public void DraftsHaveTheBestTokenOfAPartOfTheRows(GgmlType type, int k)
+    {
+        const int count = 24;
+        using var w = new Matrix(type, Rows, k, seed: 3, interleave: true);
+        using var sketch = OutputSketch.TryBuild(w.Info, States(w.Info, OutputSketch.StateCount, seed: 2));
+        var states = States(w.Info, count, seed: 4);
+        var all = AllLogits(w.Info, states);
+        var rng = new Random(6);
+        var missing = 0;
+        foreach (var rowCount in new[] { Rows, 8192, 1000, 8 })
+            for (var p = 0; p < count; p++)
+            {
+                var logits = all[(p * Rows)..((p + 1) * Rows)];
+                // For three of four states, the list has some rows after the part, and the best one of them.
+                int[] more = p % 4 == 0 || rowCount == Rows
+                    ? []
+                    : [.. Enumerable.Range(0, p % 4 * 30).Select(_ => rng.Next(rowCount, Rows)).Append(Enumerable.Range(rowCount, Rows - rowCount).MaxBy(r => logits[r])).Distinct()];
+                int[] permitted = [.. Enumerable.Range(0, rowCount), .. more];
+                var best = FindDraft(sketch, states[(p * k)..((p + 1) * k)], rowCount, more, threads: 1 + p % 3 * 3);
+                Assert.Equal(Math.Min(10, permitted.Length), best.Length);
+                Assert.Equal(best.Select(c => logits[c.Id]), best.Select(c => c.Logit)); // Equal bits
+                Assert.Equal(best.OrderByDescending(c => c.Logit).ThenBy(c => Array.IndexOf(best, c)), best);
+                Assert.Equal(best.Length, best.DistinctBy(c => c.Id).Count());
+                Assert.Empty(best.Select(c => c.Id).Except(permitted));
+                if (permitted.MaxBy(r => logits[r]) != best[0].Id) missing++;
+            }
+        Assert.InRange(missing, 0, 2); // Of 96. Only the estimates of rows with nearly equal logits can hide the best one.
+    }
+
+    [Fact]
+    public void TheNumberOfThreadsOfTheConstructionHasNoEffect()
+    {
+        using var w = new Matrix(GgmlType.Q6_K, Rows, 512, seed: 5, interleave: true);
+        var statistics = States(w.Info, OutputSketch.StateCount, seed: 2);
+        var states = States(w.Info, 7, seed: 4);
+        (float[], TokenCandidate[]) Results(int threads)
+        {
+            var before = OutputSketch.BuildThreads;
+            OutputSketch.BuildThreads = threads;
+            try
+            {
+                using var sketch = OutputSketch.TryBuild(w.Info, statistics);
+                var logits = new float[7 * Rows];
+                Assert.Equal(0u, Run(sketch, states, 7, logits, [LogitSelection.Top(40)], threads: 4));
+                return (logits, FindDraft(sketch, states, 8192, [], threads: 4));
+            }
+            finally { OutputSketch.BuildThreads = before; }
+        }
+        var (expected, draft) = Results(1);
+        foreach (var threads in new[] { 2, 8 })
+        {
+            var (actual, other) = Results(threads);
+            Assert.Equal(expected, actual); // The rows with exact logits depend on all bits of the estimates.
+            Assert.Equal(draft, other);
+        }
+    }
+
+    [Theory]
+    [InlineData(GgmlType.Q8_0, 160)]
+    [InlineData(GgmlType.Q4_K, 512)]
+    [InlineData(GgmlType.Q6_K, 1024)]
+    public void SomeRowsHaveTheBitsOfAllLogits(GgmlType type, int k)
+    {
+        using var w = new Matrix(type, Rows, k, seed: 3, interleave: true);
+        var state = States(w.Info, 1, seed: 4);
+        var logits = AllLogits(w.Info, state);
+        var rng = new Random(6);
+        foreach (var count in new[] { 0, 1, 7, 8, 9, 33, 256, OutputSketch.MaxGivenRows })
+            foreach (var threads in new[] { 1, 4 })
+            {
+                var rows = Enumerable.Range(0, count).Select(_ => rng.Next(Rows)).ToArray();
+                var values = new float[count + 1];
+                values[count] = 5f;
+                fixed (float* x = state) OutputSketch.ComputeRows(w.Info, x, rows, values, threads);
+                Assert.Equal([.. rows.Select(r => logits[r]), 5f], values);
+            }
     }
 
     [Fact]

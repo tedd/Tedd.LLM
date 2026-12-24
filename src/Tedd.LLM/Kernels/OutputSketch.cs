@@ -29,10 +29,12 @@ namespace Tedd.LLM.Kernels;
 /// the part of the state that is perpendicular to the row gives an error.
 /// </para>
 /// </summary>
-internal sealed unsafe class OutputSketch : IDisposable
+internal sealed unsafe partial class OutputSketch : IDisposable
 {
-    /// <summary>Hidden states that <see cref="TryBuild"/> needs for good statistics.</summary>
-    public const int StateCount = 64;
+    /// <summary>
+    /// Hidden states that <see cref="TryBuild"/> needs. More states come later, and give only slightly better estimates: with 64 states, 5 % less rows need exact logits.
+    /// </summary>
+    public const int StateCount = 32;
 
     /// <summary>Limits of <see cref="Run"/>: best tokens, tokens that are always necessary, and hidden states.</summary>
     public const int MaxTop = 128, MaxAlways = 512, MaxPositions = PackedGemm.MinTokens - 1;
@@ -52,6 +54,7 @@ internal sealed unsafe class OutputSketch : IDisposable
     private const int ProbeRows = 64;      // Rows that measure the error of the estimates
     private const int MaxFirstRows = ProbeRows + MaxAlways + 512;
     private const int FirstUnitGroups = 2; // Groups of 8 rows in a unit of the second step
+    private const int BuildRows = 1024;    // Rows in a part of the construction
 
     // A row is a candidate if its estimate plus 6 standard deviations is at least the exact logit of the last of the best tokens. With normal errors, this leaves one
     // in 10^9 of the best tokens out. If the measured error is more than twice the prediction, a value is outside of its number range, and the caller must read the
@@ -105,6 +108,11 @@ internal sealed unsafe class OutputSketch : IDisposable
     public static bool Supports(GgufTensorInfo weight) =>
         Avx2.IsSupported && Fma.IsSupported && weight.Interleaved != null && weight.Ne0 is >= 128 and <= 8192 && weight.Ne0 % 32 == 0 && weight.Ne1 >= MinRows && weight.Ne1 % Rows == 0;
 
+    /// <summary>
+    /// Threads of a construction. It runs beside the decode of the first texts, which waits for the memory most of the time. The construction calculates more than it reads.
+    /// </summary>
+    internal static int BuildThreads { get; set; } = Math.Clamp(Environment.ProcessorCount / 4, 1, 8);
+
     /// <summary>Limits of the measured error and of the average part of the rows with exact logits. Tests change them.</summary>
     internal float MaxSpread { get; set; } = DefaultMaxSpread;
 
@@ -143,8 +151,8 @@ internal sealed unsafe class OutputSketch : IDisposable
     // =========================================================================
 
     /// <summary>
-    /// Make the sketch of <paramref name="weight"/> on the calling thread. <paramref name="states"/>: hidden states after the final norm, [state, column]. Returns null
-    /// after a cancellation, without sufficient memory, or if the values are not useful.
+    /// Make the sketch of <paramref name="weight"/> on the calling thread and on threads of the thread pool. <paramref name="states"/>: hidden states after the final norm,
+    /// [state, column]. Returns null after a cancellation, without sufficient memory, or if the values are not useful.
     /// </summary>
     public static OutputSketch TryBuild(GgufTensorInfo weight, ReadOnlySpan<float> states, CancellationToken cancel = default)
     {
@@ -153,9 +161,20 @@ internal sealed unsafe class OutputSketch : IDisposable
         {
             if (sketch.Build(states, cancel)) return sketch;
         }
-        catch (OutOfMemoryException) { }
+        catch (Exception e) when (e is OutOfMemoryException or AggregateException { InnerException: OutOfMemoryException }) { }
         sketch.Dispose();
         return null;
+    }
+
+    /// <summary>Call <paramref name="action"/>(first row, number of rows) for all parts of the matrix. Returns false after a cancellation.</summary>
+    private bool ForEachPart(Action<int, int> action, CancellationToken cancel)
+    {
+        Parallel.For(0, (_rows + BuildRows - 1) / BuildRows, new ParallelOptions { MaxDegreeOfParallelism = BuildThreads }, (part, loop) =>
+        {
+            if (cancel.IsCancellationRequested) loop.Stop();
+            else action(part * BuildRows, Math.Min(BuildRows, _rows - part * BuildRows));
+        });
+        return !cancel.IsCancellationRequested;
     }
 
     private bool Build(ReadOnlySpan<float> states, CancellationToken cancel)
@@ -246,47 +265,61 @@ internal sealed unsafe class OutputSketch : IDisposable
     /// <summary>The sum of squares and the largest absolute value of each column of the matrix.</summary>
     private bool SumColumns(double[] squares, float[] largest, CancellationToken cancel)
     {
-        var k = _columns;
-        var row = new float[k];
-        var sums = new float[k];
-        fixed (float* pRow = row, pSums = sums, pLargest = largest)
-        {
-            for (var r0 = 0; r0 < _rows; r0 += 256)
+        var parts = new float[(_rows + BuildRows - 1) / BuildRows][];
+        if (!ForEachPart((first, count) => parts[first / BuildRows] = SumColumns(first, count), cancel)) return false;
+        foreach (var part in parts) // In this order, thus the result does not depend on the threads.
+            for (var j = 0; j < _columns; j++)
             {
-                if (cancel.IsCancellationRequested) return false;
-                Array.Clear(sums);
-                for (var r = r0; r < Math.Min(_rows, r0 + 256); r++)
-                {
-                    GgmlQuant.DequantizeRow(_weight.Type, _weight.GetRowPointer(r), pRow, k);
-                    for (var j = 0; j < k; j += 8)
-                    {
-                        var w = Avx.LoadVector256(pRow + j);
-                        Avx.Store(pSums + j, Fma.MultiplyAdd(w, w, Avx.LoadVector256(pSums + j)));
-                        Avx.Store(pLargest + j, Avx.Max(Avx.LoadVector256(pLargest + j), Vector256.Abs(w)));
-                    }
-                }
-                for (var j = 0; j < k; j++) squares[j] += sums[j];
+                squares[j] += part[j];
+                largest[j] = MathF.Max(largest[j], part[_columns + j]);
             }
-        }
         return true;
     }
 
-    /// <summary>Write the panels without the scales, and return the scale of each row and its error for a state with the norm 1.</summary>
+    /// <summary>The sums and the largest values for some of the rows, followed by memory without meaning.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private float[] SumColumns(int first, int count)
+    {
+        var k = _columns;
+        var result = new float[3 * k];
+        fixed (float* pSums = result)
+        {
+            var pLargest = pSums + k;
+            var pRow = pSums + 2 * k;
+            for (var r = first; r < first + count; r++)
+            {
+                GgmlQuant.DequantizeRow(_weight.Type, _weight.GetRowPointer(r), pRow, k);
+                for (var j = 0; j < k; j += 8)
+                {
+                    var w = Avx.LoadVector256(pRow + j);
+                    Avx.Store(pSums + j, Fma.MultiplyAdd(w, w, Avx.LoadVector256(pSums + j)));
+                    Avx.Store(pLargest + j, Avx.Max(Avx.LoadVector256(pLargest + j), Vector256.Abs(w)));
+                }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Write the panels without the scales, and return the scale of each row and its error for a state with the norm 1.</summary>
     private bool EncodeRows(float[] scales, float[] errors, CancellationToken cancel)
+    {
+        var inverse = Array.ConvertAll(_scale, s => s > 0 ? 1f / s : 0f);
+        return ForEachPart((first, count) => EncodeRows(first, count, inverse, scales, errors), cancel);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void EncodeRows(int first, int count, float[] inverse, float[] scales, float[] errors)
     {
         var k = _columns;
         var narrow = k - WideColumns;
-        var inverse = Array.ConvertAll(_scale, s => s > 0 ? 1f / s : 0f);
         var row = new float[k];
         var sorted = new float[k];
         var shift0 = Vector256.Create(0u, 8, 16, 24, 2, 10, 18, 26);
         var shift1 = Vector256.Create(4u, 12, 20, 28, 6, 14, 22, 30);
         fixed (float* pRow = row, pW = sorted, pInverse = inverse, pMean = _mean)
         {
-            for (var r = 0; r < _rows; r++)
+            for (var r = first; r < first + count; r++)
             {
-                if (r % 256 == 0 && cancel.IsCancellationRequested) return false;
                 GgmlQuant.DequantizeRow(_weight.Type, _weight.GetRowPointer(r), pRow, k);
                 for (var n = 0; n < k; n++) pW[n] = pRow[_order[n]];
 
@@ -333,7 +366,6 @@ internal sealed unsafe class OutputSketch : IDisposable
                 errors[r] = MathF.Sqrt(MathF.Max(0f, scales[r] * scales[r] * Vector256.Sum(qq) - squares) / narrow);
             }
         }
-        return true;
     }
 
     private static float Dot(float* a, float* b, int n)
@@ -798,12 +830,12 @@ internal sealed unsafe class OutputSketch : IDisposable
         }
     }
 
-    private static void RunUnits<TTask>(CpuWorkerPool pool, int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, ref TTask task)
-        where TTask : unmanaged
+    private static void RunUnits<TTask>(CpuWorkerPool pool, int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, ref TTask task,
+        int ranges = 1) where TTask : unmanaged
     {
         if (pool != null)
         {
-            pool.RunUnitsOwned(threads, units, compute, commit, ref task, canRepeat: true);
+            pool.RunUnitsOwned(threads, units, compute, commit, ref task, canRepeat: true, ranges: ranges);
             return;
         }
         var buffer = PackedGemm.ThreadScratch.Get(0, CpuWorkerPool.MaxUnitResultBytes);

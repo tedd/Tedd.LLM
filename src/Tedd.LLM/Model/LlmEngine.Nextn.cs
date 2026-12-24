@@ -2,8 +2,10 @@
 // Responsibilities: write the KV rows of the block for each token of a sequence, and calculate drafts one at a time with an estimate of their probability.
 // Design intent: the block has the form of the attention blocks of the model, thus it uses their functions and work memory. Row p of its KV cache comes from the token at
 // position p and the hidden state of the token before it. A row that is not exact, or that is missing, costs drafts only: the model checks each of them.
+using Tedd.LLM.Gguf;
 using Tedd.LLM.Grammar;
 using Tedd.LLM.Kernels;
+using Tedd.LLM.Tokenizer;
 
 namespace Tedd.LLM.Model;
 
@@ -12,6 +14,8 @@ public sealed unsafe partial class LlmEngine
     private const int NextnBestTokens = 10; // The probability of a draft is its softmax value among this number of best tokens.
 
     private readonly NextnWeights _nextn; // Null if the engine does not use the block
+    private readonly GgufTensorInfo _nextnSmallOutput, _nextnLargeOutput; // The first rows of the output matrix, see VocabularyUse. Null if it does not have more rows.
+    private readonly double _nextnPassBytes; // About the weights that a pass reads
     private WorkBuffer _nextnInput, _nextnState, _nextnLogits;
     private readonly TokenCandidate[] _nextnBest = new TokenCandidate[NextnBestTokens];
     private LlmSequenceState _nextnSeq;       // For the running calls of NextNextn: the sequence, the last token, and its position
@@ -21,6 +25,24 @@ public sealed unsafe partial class LlmEngine
     /// True if a model makes the drafts of <see cref="SpeculativeDecoder"/>: <see cref="DraftModel"/>, or the block for multi-token prediction. False if they come from n-gram lookup.
     /// </summary>
     public bool HasDraftModel => DraftModel != null || _nextn != null;
+
+    /// <summary>For tests: the draft steps search in so many rows of the output matrix.</summary>
+    internal int? NextnRows { get; set; }
+
+    /// <summary>For tests: the number of rows that the last draft step used, without the kept tokens.</summary>
+    internal int LastNextnRows { get; private set; }
+
+    /// <summary>The hidden state after the last draft, for tests.</summary>
+    internal ReadOnlySpan<float> NextnState => new(_nextnState.Pointer, _hp.EmbeddingLength);
+
+    private static GgufTensorInfo FirstRows(GgufTensorInfo weight, int count)
+    {
+        if (weight.Ne1 <= count) return null;
+        var part = weight.Rows(0, count);
+        part.Interleaved = weight.Interleaved;
+        part.InterleavedRowBytes = weight.InterleavedRowBytes;
+        return part;
+    }
 
     /// <summary>
     /// Write the KV rows of the prediction block for the <paramref name="tokens"/> of a pass that started at <paramref name="startPos"/>, and keep the hidden states that a
@@ -43,17 +65,20 @@ public sealed unsafe partial class LlmEngine
         else fixed (float* p = before) CpuTensorOps.RmsNorm(p, hiddenNorm, input + embd, embd, _hp.RmsNormEps);
 
         // The hidden states of the tokens from "first" on
-        void AddStates(float* values, int first, int n)
+        void AddStates(ReadOnlySpan<int> tokens, float* values, int first)
         {
-            for (var t = first; t < Math.Min(first + n, count - 1); t++) CpuTensorOps.RmsNorm(values + (long)(t - first) * embd, hiddenNorm, input + (t + 1) * stride + embd, embd, _hp.RmsNormEps);
+            for (var t = 0; t < Math.Min(tokens.Length, count - 1 - first); t++)
+                CpuTensorOps.RmsNorm(values + (long)t * embd, hiddenNorm, input + (first + t + 1) * stride + embd, embd, _hp.RmsNormEps);
+            if (_weights.OutputSketches is { IsComplete: false } source)
+                for (var t = 0; t < tokens.Length; t++) source.Add(tokens[t], values + (long)t * embd);
         }
         if (stateCount > 0) seq.KeepHidden(startPos + without, new ReadOnlySpan<float>(states, stateCount * embd));
-        AddStates(states, without, stateCount);
+        AddStates(tokens[without..], states, without);
         if (without > 0)
         {
             states = CompleteLastBlock(seq, without, startPos, threads);
             if (stateCount == 0) seq.KeepHidden(startPos + count - 1, new ReadOnlySpan<float>(states + (long)(count - 1) * embd, embd));
-            AddStates(states, 0, without);
+            AddStates(tokens[..without], states, 0);
         }
 
         var x = _x.Pointer;
@@ -63,6 +88,11 @@ public sealed unsafe partial class LlmEngine
         RunAttentionCpu(seq, _nextn.Block, _norm.Pointer, _q.Pointer, _k.Pointer, _v.Pointer, _gate.Pointer, _attnOut.Pointer, _proj.Pointer, startPos, count, threads,
             Prologue(x, null, _nextn.Block.AttnNorm), firstOut: count);
         seq.NextnEnd = startPos + count;
+
+        seq.Vocabulary ??= new VocabularyUse();
+        var tokenizer = _weights.Tokenizer;
+        foreach (var token in tokens[Math.Max(0, count - 1024)..])
+            if (tokenizer.GetTokenType(token) == LlmTokenType.Normal) seq.Vocabulary.Add(token); // The other types are a part of the chat format.
     }
 
     private void ReadNextnEmbedding(int token, float* output)
@@ -136,7 +166,7 @@ public sealed unsafe partial class LlmEngine
         return _norm.Pointer;
     }
 
-    private void AddAndNorm(float* x, float* residual, Gguf.GgufTensorInfo norm, float* output, int count, int threads)
+    private void AddAndNorm(float* x, float* residual, GgufTensorInfo norm, float* output, int count, int threads)
     {
         var weight = (float*)norm.DataPointer;
         if (residual != null) CpuTensorOps.AddAndRmsNormBatch(x, residual, weight, output, count, _hp.EmbeddingLength, _hp.RmsNormEps, threads);
@@ -154,7 +184,7 @@ public sealed unsafe partial class LlmEngine
         EnsureScratch(1);
         WorkBuffer.Ensure(ref _nextnInput, 2 * _hp.EmbeddingLength);
         WorkBuffer.Ensure(ref _nextnState, _hp.EmbeddingLength);
-        WorkBuffer.Ensure(ref _nextnLogits, _hp.VocabSize);
+        WorkBuffer.Ensure(ref _nextnLogits, _hp.VocabSize + VocabularyUse.MaxTokens);
         hidden.CopyTo(new Span<float>(_nextnState.Pointer, _hp.EmbeddingLength));
         PrepareNextnRows(seq, seq.TokenCount, seq.TokenCount + steps);
         (_nextnSeq, _nextnToken, _nextnPosition) = (seq, token, seq.TokenCount);
@@ -181,25 +211,38 @@ public sealed unsafe partial class LlmEngine
 
         probability = 1f;
         if (accepted.Length == 1 && (uint)accepted[0] < (uint)_hp.VocabSize) return _nextnToken = accepted[0];
-        ComputeNextnLogits(state, accepted, threads);
-        var count = GreedyGrammarSampler.SimdTopK(new ReadOnlySpan<float>(_nextnLogits.Pointer, _hp.VocabSize), _nextnBest);
+        var count = FindNextnTokens(state, accepted, threads);
         var sum = 0f;
         for (var i = 0; i < count; i++) sum += MathF.Exp(_nextnBest[i].Logit - _nextnBest[0].Logit); // 0 for a token that is not in the list
         probability = 1f / sum;
         return _nextnToken = _nextnBest[0].Id;
     }
 
-    private void ComputeNextnLogits(float* state, ReadOnlySpan<int> accepted, int threads)
+    /// <summary>Write probable best tokens after the hidden state <paramref name="state"/> to <see cref="_nextnBest"/> in descending order, and return their number.</summary>
+    private int FindNextnTokens(float* state, ReadOnlySpan<int> accepted, int threads)
     {
         var weight = _weights.OutputWeight;
         var logits = _nextnLogits.Pointer;
         if (!accepted.IsEmpty)
         {
             CpuTensorOps.MatVecSelected(weight, state, logits, accepted, threads);
-            return;
+            return GreedyGrammarSampler.SimdTopK(new ReadOnlySpan<float>(logits, _hp.VocabSize), _nextnBest);
         }
-        var sketch = CpuTensorOps.HasInterleaved(weight) ? _weights.OutputSketches?.Sketch : null;
-        if (sketch != null && sketch.IsUseful() && sketch.Run(state, 1, logits, [LogitSelection.Top(NextnBestTokens)], threads) == 0) return;
-        CpuTensorOps.MatMul(weight, state, logits, 1, threads);
+
+        var hasCopy = CpuTensorOps.HasInterleaved(weight);
+        var sketch = hasCopy ? _weights.OutputSketches?.Sketch : null;
+        var rowBytes = sketch?.RowBytes ?? (hasCopy ? weight.InterleavedRowBytes : weight.RowBytes);
+        var rows = NextnRows ?? _nextnSeq.Vocabulary?.GetRows(_hp.VocabSize, rowBytes / _nextnPassBytes) ?? _hp.VocabSize;
+        LastNextnRows = rows;
+        Span<int> more = stackalloc int[VocabularyUse.MaxTokens];
+        more = more[..(hasCopy && _nextnSeq.Vocabulary != null ? _nextnSeq.Vocabulary.CopyTokens(rows, more) : 0)];
+        if (sketch != null) return sketch.FindDraft(state, rows, more, _nextnBest, threads);
+
+        CpuTensorOps.MatMul(rows <= _nextnSmallOutput?.Ne1 ? _nextnSmallOutput : rows <= _nextnLargeOutput?.Ne1 ? _nextnLargeOutput : weight, state, logits, 1, threads);
+        if (more.Length > 0) OutputSketch.ComputeRows(weight, state, more, new Span<float>(logits + rows, more.Length), threads);
+        var count = GreedyGrammarSampler.SimdTopK(new ReadOnlySpan<float>(logits, rows + more.Length), _nextnBest);
+        for (var i = 0; i < count; i++)
+            if (_nextnBest[i].Id >= rows) _nextnBest[i] = new TokenCandidate(more[_nextnBest[i].Id - rows], _nextnBest[i].Logit);
+        return count;
     }
 }
