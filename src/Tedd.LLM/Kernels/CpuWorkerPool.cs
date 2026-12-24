@@ -103,6 +103,9 @@ internal sealed unsafe partial class CpuWorkerPool
         cap = (nuint)newCap;
     }
 
+    /// <summary>The number of dispatches since the start of the program, for tests.</summary>
+    internal long Dispatches => Volatile.Read(ref _dispatch.Generation) >> ActiveBits;
+
     /// <summary>Acquire exclusive ownership of the shared worker pool; returns false if another thread currently owns it.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryAcquire() => Interlocked.CompareExchange(ref _owner.Busy, 1, 0) == 0;

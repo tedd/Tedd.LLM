@@ -1,8 +1,10 @@
 // Purpose: prove that speculative decoding by n-gram lookup is invisible except for its speed.
 // Responsibilities: compare the drafter with a dictionary reference, and compare logits, KV rows and token counts of the decoder with token-by-token decode.
 // Design intent: the choices of the caller are free, so scripted token sequences cover accepted, partly accepted and rejected drafts at every length.
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Kernels;
 using Tedd.LLM.Model;
 using Xunit;
 
@@ -279,8 +281,11 @@ public sealed class NgramDrafterTests
 [Collection(WorkerPoolOwnerCollection.Name)]
 public sealed class SpeculativeDecoderTests
 {
-    [Fact]
-    public void PassesOfTheCallerAndOfTheDecoderCanAlternate() => WithModel("llama", GgmlType.Q4_K, engine =>
+    [Theory]
+    [InlineData("llama")]
+    [InlineData("qwen35")]
+    [InlineData("lfm2")]
+    public void PassesOfTheCallerAndOfTheDecoderCanAlternate(string arch) => WithModel(arch, GgmlType.Q4_K, engine =>
     {
         var rng = new Random(7);
         var pattern = Enumerable.Range(0, 9).Select(_ => rng.Next(3, 60)).ToArray();
@@ -356,21 +361,12 @@ public sealed class SpeculativeDecoderTests
     private static bool SameBits(ReadOnlySpan<float> a, ReadOnlySpan<float> b) =>
         MemoryMarshal.AsBytes(a).SequenceEqual(MemoryMarshal.AsBytes(b));
 
-    private static void AssertSameSequence(LlmSequenceState expected, LlmSequenceState actual)
-    {
-        Assert.Equal(expected.TokenCount, actual.TokenCount);
-        for (var il = 0; il < expected.KvLayers.Length; il++)
-        {
-            if (expected.KvLayers[il] is not { } kv) continue;
-            var tokens = expected.TokenCount;
-            Assert.True(SameBits(kv.Layout.PlainRows(kv.K, tokens), kv.Layout.PlainRows(actual.KvLayers[il].K, tokens)));
-            Assert.True(SameBits(kv.Layout.PlainRows(kv.V, tokens), kv.Layout.PlainRows(actual.KvLayers[il].V, tokens)));
-        }
-    }
+    private static void AssertSameSequence(LlmSequenceState expected, LlmSequenceState actual) => SmallBatchDecodeTests.AssertSameState(expected, actual, "sequence");
 
     public static TheoryData<string, GgmlType> Models() => new()
     {
-        { "llama", GgmlType.F32 }, { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q4_K }, { "qwen3", GgmlType.Q6_K }, { "gemma4", GgmlType.Q4_K }
+        { "llama", GgmlType.F32 }, { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q4_K }, { "qwen3", GgmlType.Q6_K }, { "gemma4", GgmlType.Q4_K },
+        { "qwen35", GgmlType.F32 }, { "qwen35", GgmlType.Q4_K }, { "lfm2", GgmlType.Q8_0 }, { "lfm2", GgmlType.Q4_K }
     };
 
     [Theory]
@@ -438,8 +434,11 @@ public sealed class SpeculativeDecoderTests
         Assert.True(decoder.AcceptedTokens > Context / 2);
     });
 
-    [Fact]
-    public void AFailedPassDoesNotChangeTheSequence() => WithModel("llama", GgmlType.F32, engine =>
+    [Theory]
+    [InlineData("llama")]
+    [InlineData("qwen35")]
+    [InlineData("lfm2")]
+    public void AFailedPassDoesNotChangeTheSequence(string arch) => WithModel(arch, GgmlType.F32, engine =>
     {
         // The sequence has less space than the engine expects, thus the pass with drafts fails.
         using var small = new LlmEngine(engine.Weights, 40, decodeThreads: 4, batchThreads: 3);
@@ -464,13 +463,176 @@ public sealed class SpeculativeDecoderTests
         AssertSameSequence(plain, seq);
     });
 
+    /// <summary>Wrong drafts in successive passes: the state of the sequence gets older with each pass, until the space of the log is too small for drafts.</summary>
+    [Theory]
+    [InlineData("qwen35", GgmlType.F32)]
+    [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("lfm2", GgmlType.F32)]
+    public void ManyWrongDraftsInSuccession(string arch, GgmlType type) => WithModel(arch, type, engine =>
+    {
+        var vocab = engine.Weights.Params.VocabSize;
+        var expected = new float[vocab];
+        var logits = new float[vocab];
+        int[] prompt = [5, 6, 7, 8, 5, 6];
+        engine.DraftCost.Fixed = 0f;
+        var rng = new Random(3);
+        var mostTokens = 0;
+        for (var run = 0; run < 40; run++)
+        {
+            using var plain = engine.CreateSequence();
+            using var seq = engine.CreateSequence();
+            engine.ForwardTokens(plain, prompt, expected);
+            engine.ForwardTokens(seq, prompt, logits);
+            var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
+            for (var i = 0; i < 40; i++)
+            {
+                // Choose some of the drafts, but never all of them.
+                var draft = decoder.Pending;
+                var token = draft.Length > 1 && rng.Next(3) > 0 ? draft[0] : draft.IsEmpty ? 5 + rng.Next(4) : draft[0] == 9 ? 10 : 9;
+                engine.ForwardTokens(plain, [token], expected);
+                decoder.Advance(token, 100);
+                Assert.True(SameBits(expected, decoder.Logits), $"run {run}, token {i}");
+                mostTokens = Math.Max(mostTokens, decoder.TokensInLog);
+                if (rng.Next(20) > 0) continue;
+
+                // The caller can do a pass itself at any position.
+                engine.ForwardTokens(plain, [11], expected);
+                var isDraft = decoder.AdvanceWithoutPass(11);
+                if (!isDraft) engine.ForwardTokens(seq, [11], logits);
+                Assert.True(SameBits(expected, decoder.Logits), $"run {run}, token {i}, own pass");
+                if (isDraft) continue;
+                Assert.Equal(0, decoder.TokensInLog);
+                AssertSameSequence(plain, seq);
+            }
+            decoder.Finish();
+            AssertSameSequence(plain, seq);
+        }
+        Assert.InRange(mostTokens, RecurrentLog.Capacity - LlmEngine.MaxAllLogitsTokens + 1, RecurrentLog.Capacity - 1);
+    });
+
     [Theory]
     [InlineData("qwen35")]
     [InlineData("lfm2")]
-    public void RecurrentModelsAreNotSupported(string arch) => WithModel(arch, GgmlType.F32, engine =>
+    public void SequencesWithDraftsDoNotShareTheirStates(string arch) => WithModel(arch, GgmlType.F32, engine =>
     {
-        Assert.False(SpeculativeDecoder.IsSupported(engine));
-        using var seq = engine.CreateSequence();
-        Assert.Throws<NotSupportedException>(() => new SpeculativeDecoder(engine, seq, [5], new float[engine.Weights.Params.VocabSize]));
+        var vocab = engine.Weights.Params.VocabSize;
+        engine.DraftCost.Fixed = 0f;
+        var rng = new Random(4);
+        var seqs = Enumerable.Range(0, 3).Select(_ => (Plain: engine.CreateSequence(), Seq: engine.CreateSequence(), Expected: new float[vocab], Logits: new float[vocab])).ToArray();
+        var decoders = new SpeculativeDecoder[seqs.Length];
+        for (var i = 0; i < 400; i++)
+        {
+            var k = rng.Next(seqs.Length);
+            var (plain, seq, expected, logits) = seqs[k];
+            if (decoders[k] == null)
+            {
+                int[] prompt = [5 + k, 6, 7, 5 + k, 6, 7];
+                engine.RewindSequence(plain, 0);
+                engine.RewindSequence(seq, 0);
+                engine.ForwardTokens(plain, prompt, expected);
+                engine.ForwardTokens(seq, prompt, logits);
+                decoders[k] = new SpeculativeDecoder(engine, seq, prompt, logits);
+            }
+            var token = rng.Next(4) == 0 || decoders[k].Pending.IsEmpty ? 5 + rng.Next(5) : decoders[k].Pending[0];
+            engine.ForwardTokens(plain, [token], expected);
+            decoders[k].Advance(token, 100);
+            Assert.True(SameBits(expected, decoders[k].Logits), $"token {i} of sequence {k}");
+            if (rng.Next(15) > 0 && seq.TokenCount < Context - 20) continue;
+            decoders[k].Finish();
+            decoders[k] = null;
+            AssertSameSequence(plain, seq);
+        }
+        foreach (var s in seqs)
+        {
+            s.Plain.Dispose();
+            s.Seq.Dispose();
+        }
     });
+
+    /// <summary>The server ends a generation while the prompt of another one is evaluated, which can save states between two tokens.</summary>
+    [Theory]
+    [InlineData("qwen35", GgmlType.F32)]
+    [InlineData("qwen35", GgmlType.Q8_0)]
+    [InlineData("qwen35", GgmlType.Q4_K)]
+    [InlineData("lfm2", GgmlType.Q8_0)]
+    public void AGenerationCanEndDuringAPassThatSavesStates(string arch, GgmlType type) => WithModel(arch, type, engine =>
+    {
+        engine.DraftCost.Fixed = 0f;
+        var vocab = engine.Weights.Params.VocabSize;
+        int[] prompt = [5, 6, 7, 8, 5, 6, 7, 8, 5];
+        var other = Enumerable.Range(0, 120).Select(i => 4 + i * 7 % 30).ToArray();
+        int[] lengths = [.. Enumerable.Range(1, 11).Select(i => 10 * i)];
+        LlmRecurrentState[] Evaluate()
+        {
+            using var seq = engine.CreateSequence();
+            return engine.ForwardTokensAndSave(seq, other, new float[vocab], true, lengths);
+        }
+        var expected = Evaluate();
+
+        using var plain = engine.CreateSequence();
+        engine.ForwardTokens(plain, prompt, new float[vocab]);
+        foreach (var token in (int[])[6, 7, 9, 4, 5]) engine.ForwardTokens(plain, [token], new float[vocab]);
+        var start = Stopwatch.StartNew();
+        for (var run = 0; run < 300 || (run < 3000 && start.ElapsedMilliseconds < 1000); run++)
+        {
+            var seqs = Enumerable.Range(0, 4).Select(_ => engine.CreateSequence()).ToArray();
+            var decoders = seqs.Select(seq =>
+            {
+                var logits = new float[vocab];
+                engine.ForwardTokens(seq, prompt, logits);
+                var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
+                foreach (var token in (int[])[6, 7, 9, 4, 5]) decoder.Advance(token, 100);
+                return decoder;
+            }).ToArray();
+            LlmRecurrentState[] actual = null;
+            var pass = new Thread(() => actual = Evaluate());
+            pass.Start();
+            foreach (var decoder in decoders)
+            {
+                Thread.SpinWait(run * 37 % 2000);
+                decoder.Finish();
+            }
+            pass.Join();
+            for (var i = 0; i < expected.Length; i++) RecurrentStateTests.AssertSameState(expected[i], actual[i]);
+            foreach (var seq in seqs)
+            {
+                AssertSameSequence(plain, seq);
+                seq.Dispose();
+            }
+        }
+    });
+
+    /// <summary>A pass that finds the pool busy uses other kernels. Thus the end of a generation must not use the pool while another generation can run.</summary>
+    [Theory]
+    [InlineData("qwen35")]
+    [InlineData("lfm2")]
+    public void TheEndOfAGenerationDoesNotUseTheWorkerPool(string arch) => WithModel(arch, GgmlType.F32, engine =>
+    {
+        engine.DraftCost.Fixed = 0f;
+        int[] prompt = [5, 6, 7, 8, 5, 6, 7, 8, 5];
+        var logits = new float[engine.Weights.Params.VocabSize];
+        using var seq = engine.CreateSequence();
+        engine.ForwardTokens(seq, prompt, logits);
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
+        decoder.Advance(6, 100);
+        Assert.False(decoder.Pending.IsEmpty); // These drafts are not used, thus the state must be calculated from the log.
+        var dispatches = CpuWorkerPool.Shared.Dispatches;
+        Assert.True(dispatches > 0);
+        decoder.Finish();
+        Assert.Equal(dispatches, CpuWorkerPool.Shared.Dispatches);
+    });
+
+    /// <summary>The memory of a log is large, thus the next generation uses it again.</summary>
+    [Fact]
+    public void TheNextDecoderUsesTheSameLog() => WithModel("qwen35", GgmlType.F32, engine =>
+    {
+        using var seq = engine.CreateSequence();
+        var log = engine.RentLog();
+        Assert.NotSame(log, engine.RentLog());
+        engine.ReturnLog(seq, log);
+        Assert.Same(log, engine.RentLog());
+    });
+
+    [Fact]
+    public void ModelsWithoutRecurrentLayersNeedNoLog() => WithModel("llama", GgmlType.F32, engine => Assert.Null(engine.RentLog()));
 }

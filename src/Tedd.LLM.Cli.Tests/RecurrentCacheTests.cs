@@ -28,6 +28,7 @@ public sealed class RecurrentCacheTests
             var entry = new ModelStore(Path.Combine(dir, "models"), discoverOllamaStore: false).Resolve(path);
             using var model = LoadedModel.Load(entry, context, 0, 4, 4, TimeSpan.FromMilliseconds(-1), parallel: 4);
             using var reference = LoadedModel.Load(entry, context, 0, 4, 4, TimeSpan.FromMilliseconds(-1), parallel: 1);
+            model.Engine.DraftCost.Fixed = 0.1f; // In a pass of this small model, one more token costs too much for drafts.
             await test(model, reference);
         }
         finally
@@ -36,16 +37,16 @@ public sealed class RecurrentCacheTests
         }
     }
 
-    private static Task<GenerationResult> GenerateAsync(LoadedModel model, int[] prompt, bool cache = true, int maxTokens = 6, Func<string, Task> onChunk = null) =>
+    private static Task<GenerationResult> GenerateAsync(LoadedModel model, int[] prompt, bool cache = true, int maxTokens = 6, Func<string, Task> onChunk = null, bool lookup = true) =>
         GenerationRunner.GenerateAsync(model, new GenerationRequest
         {
-            PreTokenizedContext = prompt, CachePrompt = cache, Sampling = new SamplingParams { Temperature = 0f, RepeatPenalty = 1f, MaxTokens = maxTokens }
+            PreTokenizedContext = prompt, CachePrompt = cache, Lookup = lookup, Sampling = new SamplingParams { Temperature = 0f, RepeatPenalty = 1f, MaxTokens = maxTokens }
         }, onChunk, freshlyLoaded: false, CancellationToken.None);
 
-    /// <summary>Generate, and compare the result with that of an empty cache.</summary>
+    /// <summary>Generate, and compare the result with that of an empty cache and without drafts.</summary>
     private static async Task<GenerationResult> CompareAsync(LoadedModel model, LoadedModel reference, int[] prompt)
     {
-        var expected = await GenerateAsync(reference, prompt, cache: false);
+        var expected = await GenerateAsync(reference, prompt, cache: false, lookup: false);
         var actual = await GenerateAsync(model, prompt);
         Assert.Equal(0, expected.CachedPrefixCount);
         Assert.Equal(expected.GeneratedTokens, actual.GeneratedTokens);
@@ -173,7 +174,7 @@ public sealed class RecurrentCacheTests
             }
         }))).WaitAsync(Limit);
         foreach (var (prompt, reply) in turns.SelectMany(t => t))
-            Assert.Equal((await GenerateAsync(reference, prompt, cache: false, maxTokens: 12)).GeneratedTokens, reply);
+            Assert.Equal((await GenerateAsync(reference, prompt, cache: false, maxTokens: 12, lookup: false)).GeneratedTokens, reply);
         Assert.True(model.Scheduler.SharedBatches > 0);
     });
 

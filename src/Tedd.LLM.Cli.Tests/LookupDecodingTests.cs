@@ -3,6 +3,8 @@
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
+using Tedd.LLM.Gguf;
+using Tedd.LLM.Tests;
 using Xunit;
 
 namespace Tedd.LLM.Cli.Tests;
@@ -20,7 +22,7 @@ public sealed class LookupDecodingTests
     private const int Context = 128;
     private const string Repetitive = "abcdefg hijk abcdefg hijk abcdefg";
 
-    internal static async Task WithModelsAsync(int count, Func<LoadedModel[], Task> test, int? parallel = null, int context = Context)
+    internal static async Task WithModelsAsync(int count, Func<LoadedModel[], Task> test, int? parallel = null, int context = Context, string arch = null)
     {
         var dir = Path.Combine(AppContext.BaseDirectory, $"lookup-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -28,7 +30,8 @@ public sealed class LookupDecodingTests
         try
         {
             var path = Path.Combine(dir, "tiny.gguf");
-            TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path);
+            if (arch == null) TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path);
+            else ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, GgmlType.F32);
             var entry = new ModelStore(Path.Combine(dir, "models"), discoverOllamaStore: false).Resolve(path);
             for (var i = 0; i < count; i++) models[i] = LoadedModel.Load(entry, context, 0, 4, 3, TimeSpan.FromMilliseconds(-1), parallel: parallel);
             await test(models);
@@ -52,7 +55,14 @@ public sealed class LookupDecodingTests
         return (result, chunks);
     }
 
-    public static TheoryData<string> Samplers() => ["greedy", "penalties", "seeded", "seeded-penalties", "mirostat", "grammar", "seeded-grammar", "stop", "short", "until-full"];
+    public static TheoryData<string, string> Samplers()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var arch in (string[])[null, "qwen35", "lfm2"])
+            foreach (var sampler in (string[])["greedy", "penalties", "seeded", "seeded-penalties", "mirostat", "grammar", "seeded-grammar", "stop", "short", "until-full"])
+                data.Add(sampler, arch);
+        return data;
+    }
 
     internal static SamplingParams CreateSampling(string name, int seed)
     {
@@ -73,7 +83,7 @@ public sealed class LookupDecodingTests
 
     [Theory]
     [MemberData(nameof(Samplers))]
-    public Task ConversationsAreIdenticalWithAndWithoutLookup(string sampler) => WithModelsAsync(2, async models =>
+    public Task ConversationsAreIdenticalWithAndWithoutLookup(string sampler, string arch) => WithModelsAsync(2, async models =>
     {
         models[1].Engine.DraftCost.Fixed = 0.1f; // In a pass of this small model, one more token costs too much for drafts.
         int accepted = 0, stopped = 0;
@@ -113,7 +123,7 @@ public sealed class LookupDecodingTests
         }
         if (sampler != "short") Assert.True(accepted > 0);
         if (sampler == "stop") Assert.True(stopped > 0);
-    });
+    }, arch: arch);
 
     [Theory]
     [InlineData(false)]

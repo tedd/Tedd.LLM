@@ -232,6 +232,72 @@ public sealed unsafe class GatedDeltaNetTests
         }
     }
 
+    /// <summary>For drafts: the call writes the new states to other memory, and the first tokens change only the states.</summary>
+    [Theory]
+    [InlineData(4, 4, 128, 4, 1)]
+    [InlineData(4, 4, 128, 4, 3)]
+    [InlineData(3, 3, 24, 4, 3)]
+    [InlineData(2, 4, 64, 4, 3)]
+    [InlineData(2, 2, 32, 3, 2)]
+    [InlineData(2, 2, 32, 1, 2)]
+    public void TheOldStatesCanStayAndKnownTokensHaveNoOutput(int nK, int nV, int d, int kernel, int threads)
+    {
+        const float unused = 12345;
+        var rng = new Random(31);
+        var o = nV * d;
+        foreach (var (known, nTok) in new[] { (0, 2), (0, 7), (1, 1), (3, 5), (7, 7), (13, 1), (0, 1), (5, 0) })
+        {
+            var old = new Layer(nK, nV, d, kernel, seed: known * 10 + nTok);
+            var before = new Layer(old);
+            var reference = new Layer(old);
+            var x = NextInput(rng, old, known + nTok);
+            var expected = RunTokenByToken(reference, x, known + nTok);
+            expected.AsSpan(0, known * o).Fill(unused);
+            x.Z.AsSpan(0, known * o).Fill(float.NaN);
+            var conv = new float[(known + nTok) * old.Channels];
+            var output = new float[expected.Length];
+
+            // First with other memory for the new states, then in place.
+            var next = new Layer(nK, nV, d, kernel, seed: 99);
+            foreach (var target in new[] { next, old })
+            {
+                Array.Fill(output, unused);
+                fixed (float* qkv = x.Qkv, z = x.Z, alpha = x.Alpha, beta = x.Beta, cw = old.ConvWeight, a = old.SsmA, dt = old.DtBias, nw = old.NormW, c = conv, y = output)
+                fixed (float* oldConv = old.ConvState, oldSsm = old.SsmState, newConv = target.ConvState, newSsm = target.SsmState)
+                    CpuTensorOps.ConvGatedDeltaNetAndNormBatch(qkv, newConv, cw, c, kernel, z, alpha, beta, a, dt, nw, newSsm, y, nK, nV, d, known + nTok, Eps, threads, null, 0,
+                        [x.Qkv, x.Z, x.Alpha, x.Beta, conv, old.ConvWeight, old.SsmA, old.DtBias, old.NormW, old.ConvState, old.SsmState], oldConv, oldSsm, known);
+                AssertSameBits(expected, output, $"output of {nTok} tokens after {known}");
+                AssertSameBits(reference.ConvState, target.ConvState, $"conv state after {known} + {nTok} tokens");
+                AssertSameBits(reference.SsmState, target.SsmState, $"DeltaNet state after {known} + {nTok} tokens");
+                if (target == old) continue;
+                AssertSameBits(before.ConvState, old.ConvState, "old conv state");
+                AssertSameBits(before.SsmState, old.SsmState, "old DeltaNet state");
+            }
+        }
+    }
+
+    [Fact]
+    public void ANonTemporalCopyWritesExactlyItsBytes()
+    {
+        var source = new byte[1000];
+        new Random(5).NextBytes(source);
+        var target = new byte[1200];
+        fixed (byte* pSource = source, pTarget = target)
+        {
+            for (var offset = 0; offset < 70; offset++)
+            {
+                foreach (var length in (int[])[0, 1, 31, 63, 64, 65, 127, 128, 200, 256, 900])
+                {
+                    Array.Fill(target, (byte)77);
+                    CpuTensorOps.CopyNonTemporal(pSource + offset % 40, pTarget + offset, length);
+                    Assert.True(target.AsSpan(offset, length).SequenceEqual(source.AsSpan(offset % 40, length)), $"{length} bytes at {offset}");
+                    Assert.Equal(-1, target.AsSpan(0, offset).IndexOfAnyExcept((byte)77));
+                    Assert.Equal(-1, target.AsSpan(offset + length).IndexOfAnyExcept((byte)77));
+                }
+            }
+        }
+    }
+
     [Theory]
     [InlineData(4, 4, 128)]
     [InlineData(3, 3, 24)]

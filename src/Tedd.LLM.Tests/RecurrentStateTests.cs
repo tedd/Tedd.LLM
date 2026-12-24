@@ -47,14 +47,14 @@ public sealed class RecurrentStateTests
             Assert.True(MathF.Abs(expected[i] - actual[i]) <= tolerance, $"{what} differs at {i}: {expected[i]:R} vs {actual[i]:R}");
     }
 
-    private static void AssertSameState(LlmRecurrentState expected, LlmRecurrentState actual)
+    internal static void AssertSameState(LlmRecurrentState expected, LlmRecurrentState actual)
     {
         Assert.Equal(expected.TokenCount, actual.TokenCount);
         Assert.Equal(expected.SizeInBytes, actual.SizeInBytes);
         for (var il = 0; il < expected.Params.BlockCount; il++)
         {
-            Assert.True(expected.ConvSpan(il).SequenceEqual(actual.ConvSpan(il)), $"Conv1D history of layer {il} after {expected.TokenCount} tokens");
-            Assert.True(expected.SsmSpan(il).SequenceEqual(actual.SsmSpan(il)), $"DeltaNet state of layer {il} after {expected.TokenCount} tokens");
+            Assert.True(expected.Conv[il].AsSpan().SequenceEqual(actual.Conv[il]), $"Conv1D history of layer {il} after {expected.TokenCount} tokens");
+            Assert.True(expected.Ssm[il].AsSpan().SequenceEqual(actual.Ssm[il]), $"DeltaNet state of layer {il} after {expected.TokenCount} tokens");
         }
     }
 

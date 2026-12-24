@@ -169,9 +169,10 @@ public sealed class LlmSequenceState : IDisposable
     // Indexed by layer index; null for recurrent or KV-shared layers.
     public LlmLayerKvCache[] KvLayers { get; }
     // Indexed by layer index; non-null for recurrent layers (Qwen3.5 Conv1D / LFM2 ShortConv).
-    public float[][] ConvStates { get; }
+    public float[][] ConvStates => _recurrent.Conv;
     // Indexed by layer index; non-null for Qwen3.5 Gated DeltaNet layers ([nVHeads * headDim * headDim]).
-    public float[][] SsmStates { get; }
+    public float[][] SsmStates => _recurrent.Ssm;
+    private LlmRecurrentState _recurrent; // After TokenCount tokens, except inside of speculative decoding. The token count of the object itself is not used.
 
     /// <summary>Optional GPU cache slot ID when attached to VulkanComputeBackend (-1 if host-only).</summary>
     internal int GpuSlotId { get; set; } = -1;
@@ -193,8 +194,7 @@ public sealed class LlmSequenceState : IDisposable
         MaxContextTokens = maxContextTokens;
         KvCacheType = kvCacheType;
         KvLayers = new LlmLayerKvCache[hparams.BlockCount];
-        ConvStates = new float[hparams.BlockCount][];
-        SsmStates = new float[hparams.BlockCount][];
+        _recurrent = new LlmRecurrentState(hparams, isInitialized: true);
 
         for (var il = 0; il < hparams.BlockCount; il++)
         {
@@ -203,23 +203,17 @@ public sealed class LlmSequenceState : IDisposable
                 var layout = new KvLayout(hparams.HeadCountKv(il), hparams.HeadDim(il), KvLayout.EngineChunkShift);
                 KvLayers[il] = new LlmLayerKvCache(layout, maxContextTokens, kvCacheType, initialCapacity);
             }
-            else if (hparams.IsRecurrentLayer[il])
-            {
-                if (LlmRecurrentState.ConvLength(hparams, il) is > 0 and var conv) ConvStates[il] = new float[conv];
-                if (LlmRecurrentState.SsmLength(hparams, il) is > 0 and var ssm) SsmStates[il] = new float[ssm];
-            }
         }
     }
 
-    private LlmSequenceState(LlmHyperParams hparams, int maxContextTokens, KvCacheType kvCacheType, int tokenCount, LlmLayerKvCache[] kvLayers, float[][] convStates, float[][] ssmStates)
+    private LlmSequenceState(LlmHyperParams hparams, int maxContextTokens, KvCacheType kvCacheType, int tokenCount, LlmLayerKvCache[] kvLayers, LlmRecurrentState recurrent)
     {
         Params = hparams;
         MaxContextTokens = maxContextTokens;
         KvCacheType = kvCacheType;
         TokenCount = tokenCount;
         KvLayers = kvLayers;
-        ConvStates = convStates;
-        SsmStates = ssmStates;
+        _recurrent = recurrent;
     }
 
     /// <summary>Copy the hidden states of the tokens from position <paramref name="start"/> on. An empty list removes the states of an earlier pass.</summary>
@@ -257,14 +251,7 @@ public sealed class LlmSequenceState : IDisposable
         if (Params.HasAnyRecurrentLayer && newTokenCount > 0)
             throw new InvalidOperationException("Hybrid recurrent sequences cannot partially rewind without a saved recurrent state; use a saved state or reset to 0.");
         TokenCount = newTokenCount;
-        if (newTokenCount == 0)
-        {
-            for (var il = 0; il < ConvStates.Length; il++)
-            {
-                if (ConvStates[il] != null) Array.Clear(ConvStates[il]);
-                if (SsmStates[il] != null) Array.Clear(SsmStates[il]);
-            }
-        }
+        if (newTokenCount == 0) _recurrent.Clear();
     }
 
     /// <summary>Copy the state of the recurrent layers, so that the sequence can go back to its present length later.</summary>
@@ -272,11 +259,7 @@ public sealed class LlmSequenceState : IDisposable
     {
         if (GpuSlotId >= 0) throw new NotSupportedException("The recurrent state of a GPU sequence cannot be saved.");
         var saved = new LlmRecurrentState(Params) { TokenCount = TokenCount };
-        for (var il = 0; il < ConvStates.Length; il++)
-        {
-            ConvStates[il]?.CopyTo(saved.ConvSpan(il));
-            SsmStates[il]?.CopyTo(saved.SsmSpan(il));
-        }
+        saved.CopyFrom(_recurrent);
         return saved;
     }
 
@@ -284,13 +267,12 @@ public sealed class LlmSequenceState : IDisposable
     public void Rewind(LlmRecurrentState saved)
     {
         CheckSaved(saved);
-        for (var il = 0; il < ConvStates.Length; il++)
-        {
-            if (ConvStates[il] != null) saved.ConvSpan(il).CopyTo(ConvStates[il]);
-            if (SsmStates[il] != null) saved.SsmSpan(il).CopyTo(SsmStates[il]);
-        }
+        _recurrent.CopyFrom(saved);
         TokenCount = saved.TokenCount;
     }
+
+    /// <summary>Use another object for the state of the recurrent layers, which has the state after the present tokens. The caller gets the old object.</summary>
+    internal void ExchangeRecurrentState(ref LlmRecurrentState state) => (_recurrent, state) = (state, _recurrent);
 
     private void CheckSaved(LlmRecurrentState saved)
     {
@@ -323,16 +305,9 @@ public sealed class LlmSequenceState : IDisposable
     // The recurrent state of the copy comes from `saved`, or from this sequence.
     private LlmSequenceState Copy(int prefixTokens, LlmRecurrentState saved)
     {
-        var kv = new LlmLayerKvCache[KvLayers.Length];
-        var conv = new float[ConvStates.Length][];
-        var ssm = new float[SsmStates.Length][];
-        for (var il = 0; il < KvLayers.Length; il++)
-        {
-            if (KvLayers[il] != null) kv[il] = KvLayers[il].Clone(prefixTokens);
-            if (ConvStates[il] != null) conv[il] = saved != null ? saved.ConvSpan(il).ToArray() : (float[])ConvStates[il].Clone();
-            if (SsmStates[il] != null) ssm[il] = saved != null ? saved.SsmSpan(il).ToArray() : (float[])SsmStates[il].Clone();
-        }
-        return new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, kv, conv, ssm);
+        var recurrent = new LlmRecurrentState(Params);
+        recurrent.CopyFrom(saved ?? _recurrent);
+        return new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, [.. KvLayers.Select(kv => kv?.Clone(prefixTokens))], recurrent);
     }
 
     private unsafe struct CheckpointTask

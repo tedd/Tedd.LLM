@@ -24,6 +24,7 @@ public sealed class SpeculativeDecoder
     private int _batchLength; // Tokens of the last pass. 0 before the first pass.
     private int _batchTop;    // The number of best tokens whose logits the last pass with drafts has calculated. 0: all logits.
     private int _position;    // The last token of _batch that the caller chose.
+    private RecurrentLog _log; // With recurrent layers: from the first pass with drafts until the sequence must have its normal state again.
 
     // The drafts of the last passes, for a draft model: the sum of their estimated probabilities, and the number of them that the caller chose
     private float _expected, _chosen;
@@ -35,7 +36,7 @@ public sealed class SpeculativeDecoder
     public SpeculativeDecoder(LlmEngine engine, LlmSequenceState seq, ReadOnlySpan<int> context, float[] logits)
     {
         if (!IsSupported(engine))
-            throw new NotSupportedException("Speculative decoding needs a CPU model without recurrent layers.");
+            throw new NotSupportedException("Speculative decoding needs a CPU model.");
         _engine = engine;
         _seq = seq;
         _vocab = engine.Weights.Params.VocabSize;
@@ -43,14 +44,17 @@ public sealed class SpeculativeDecoder
         if (engine.DraftModel == null) _drafter = new NgramDrafter(context, engine.SharedNgrams);
     }
 
-    /// <summary>False with GPU layers, where one more token is not cheap, and for recurrent layers, which cannot go back to an earlier position.</summary>
-    public static bool IsSupported(LlmEngine engine) => !engine.IsGpuActive && !engine.Weights.Params.HasAnyRecurrentLayer;
+    /// <summary>False with GPU layers, where one more token is not cheap.</summary>
+    public static bool IsSupported(LlmEngine engine) => !engine.IsGpuActive;
 
     /// <summary>Logits after the last token of <see cref="Advance(int, int, LogitSelection)"/>.</summary>
     public ReadOnlySpan<float> Logits => _logits.AsSpan(_position * _vocab, _vocab);
 
     /// <summary>Drafts of the last pass that the caller has not chosen yet, for tests.</summary>
     internal ReadOnlySpan<int> Pending => _batch.AsSpan(_position, _batchLength - _position)[(_batchLength > 0 ? 1 : 0)..];
+
+    /// <summary>Tokens that the recurrent state of the sequence does not contain yet, for tests.</summary>
+    internal int TokensInLog => _log?.Count ?? 0;
 
     /// <summary>Tokens that were added to a pass as drafts.</summary>
     public int DraftedTokens { get; private set; }
@@ -71,9 +75,10 @@ public sealed class SpeculativeDecoder
     /// </summary>
     public void Advance(int token, int remaining, LogitSelection selection)
     {
-        if (AdvanceWithoutPass(token, selection)) return;
+        if (UseDraft(token, selection)) return;
         var accepted = selection.TopCount == 0 ? selection.Tokens.Span : default;
-        var drafts = _batch.AsSpan(1, Math.Clamp(Math.Min(remaining, _engine.MaxContextTokens - _seq.TokenCount) - 1, 0, _batch.Length - 1));
+        var space = Math.Min(_engine.MaxContextTokens - _seq.TokenCount, RecurrentLog.Capacity - (_log?.Count ?? 0));
+        var drafts = _batch.AsSpan(1, Math.Clamp(Math.Min(remaining, space) - 1, 0, _batch.Length - 1));
         var drafted = _drafter == null ? DraftWithModel(token, accepted, drafts) : _drafter.Draft(drafts, _engine.DraftCost.LookupTime);
         // The caller cannot choose a draft that the grammar rejects.
         if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
@@ -84,7 +89,7 @@ public sealed class SpeculativeDecoder
         var start = Stopwatch.GetTimestamp();
         if (drafted == 0)
         {
-            _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, selection);
+            _engine.ForwardDrafts(_seq, _batch.AsSpan(0, 1), _logits, selection, _log);
             if (!accepted.IsEmpty)
             {
                 _engine.DraftCost.AddPassWithoutTime(); // It is shorter than a pass with all logits.
@@ -95,8 +100,9 @@ public sealed class SpeculativeDecoder
         {
             if (_batchLogits.Length == 0) _batchLogits = GC.AllocateUninitializedArray<float>(_batch.Length * _vocab);
             var batch = _batch.AsSpan(0, 1 + drafted);
+            _log ??= _engine.RentLog();
             // The list of a grammar is valid for the first position only.
-            _engine.ForwardTokensAllLogits(_seq, batch, _batchLogits, selection.TopCount == 0 ? default : LogitSelection.Top(selection.TopCount, (int[])[.. selection.Tokens.Span, .. batch]));
+            _engine.ForwardDrafts(_seq, batch, _batchLogits, selection.TopCount == 0 ? default : LogitSelection.Top(selection.TopCount, (int[])[.. selection.Tokens.Span, .. batch]), _log);
             // Not before the end of the pass: if it fails, the sequence has none of these tokens.
             _logits = _batchLogits;
             _batchLength = batch.Length;
@@ -112,6 +118,14 @@ public sealed class SpeculativeDecoder
     /// sequences in one batch. Without a <paramref name="selection"/>, the caller needs all logits.
     /// </summary>
     public bool AdvanceWithoutPass(int token, LogitSelection selection = default)
+    {
+        if (UseDraft(token, selection)) return true;
+        ReturnLog();
+        return false;
+    }
+
+    // True if the token is the next draft of the last pass. Otherwise it is the first token of a new batch.
+    private bool UseDraft(int token, LogitSelection selection)
     {
         _drafter?.Append(token);
         var hasLogits = _batchTop == 0 || selection.TopCount > 0 && selection.TopCount <= _batchTop;
@@ -135,13 +149,21 @@ public sealed class SpeculativeDecoder
     public void Finish()
     {
         RemoveUnusedTokens();
+        ReturnLog();
         _batchLength = Math.Min(_batchLength, _position + 1);
+    }
+
+    private void ReturnLog()
+    {
+        if (_log != null) _engine.ReturnLog(_seq, _log);
+        _log = null;
     }
 
     private void RemoveUnusedTokens()
     {
         var unused = _batchLength - 1 - _position;
-        if (unused > 0) _engine.RewindSequence(_seq, _seq.TokenCount - unused);
+        if (_log != null) _log.Keep(_seq, _position + 1);
+        else if (unused > 0) _engine.RewindSequence(_seq, _seq.TokenCount - unused);
     }
 
     // A draft is useful while its probability is greater than its cost multiplied by the number of tokens per time, which is 1 to 2 with a draft model. The result changes

@@ -49,6 +49,8 @@ public sealed unsafe class LlmEngine : IDisposable
     private WorkBuffer _pleAll, _pleTok, _pleGate, _pleProjOut;
     private WorkBuffer _bcx, _bx, _convOut;
     private LlmRecurrentState[] _saved = []; // States that the running pass must fill.
+    private RecurrentLog _log; // Not null while a pass of speculative decoding with recurrent layers runs.
+    private RecurrentLog _freeLog;
 
     public LlmWeights Weights => _weights;
     public int MaxContextTokens => _maxContextTokens;
@@ -319,6 +321,49 @@ public sealed unsafe class LlmEngine : IDisposable
         CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
         try { ForwardCpuTokens(seq, tokens, logits, firstLogit: 0, _decodeThreads, [selection]); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
+    /// <summary>
+    /// One pass of speculative decoding: <see cref="ForwardTokensSelectedLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float}, LogitSelection)"/> for one token, or
+    /// <see cref="ForwardTokensAllLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float}, LogitSelection)"/> for a token and its drafts. A model with recurrent layers needs
+    /// a <paramref name="log"/> for drafts, and the caller must tell it with <see cref="RecurrentLog.Keep"/> which drafts are correct.
+    /// </summary>
+    internal void ForwardDrafts(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> logits, LogitSelection selection, RecurrentLog log)
+    {
+        if (log != null && log.Count + tokens.Length > RecurrentLog.Capacity)
+            throw new ArgumentException($"The log has {log.Count} tokens, and the pass has {tokens.Length}.", nameof(tokens));
+        _log = log;
+        try
+        {
+            if (tokens.Length == 1) ForwardTokensSelectedLogits(seq, tokens, logits, selection);
+            else ForwardTokensAllLogits(seq, tokens, logits, selection);
+        }
+        finally { _log = null; }
+        log?.EndPass(tokens.Length);
+    }
+
+    /// <summary>Get a log for one decoder. Null if the model has no recurrent layers. Give it back with <see cref="ReturnLog"/>.</summary>
+    internal RecurrentLog RentLog() => _hp.HasAnyRecurrentLayer ? Interlocked.Exchange(ref _freeLog, null) ?? new RecurrentLog(_hp) : null;
+
+    /// <summary>
+    /// Add the tokens of the log to the recurrent state of <paramref name="seq"/>, so that all other passes can use the sequence, and take the log back. A pass for another
+    /// sequence can run at the same time. Thus this uses only the calling thread: with a busy worker pool, the pass would use other kernels, which have other rounding.
+    /// </summary>
+    internal void ReturnLog(LlmSequenceState seq, RecurrentLog log)
+    {
+        for (var il = 0; il < _hp.BlockCount && log.Count > 0; il++)
+        {
+            if (!_hp.IsRecurrentLayer[il]) continue;
+            if (_hp.Architecture == LlmArchitectureKind.Qwen35)
+            {
+                RunDeltaNet(seq, _weights.Layers[il], log.Rows(il), log.ConvOut, null, log.Alpha(il), log.Beta(il), null, 0, threads: 1, log, []);
+                continue;
+            }
+            fixed (float* state = seq.ConvStates[il])
+                CpuTensorOps.SaveConvState(log.Rows(il), state, _hp.EmbeddingLength, _hp.ShortConvLCache, log.Count, state);
+        }
+        log.EndPass(1);
+        Volatile.Write(ref _freeLog, log);
     }
 
     /// <summary>Lockstep multi-sequence decode: advance <paramref name="seqs"/> by 1 token each in one batched weight pass.</summary>
@@ -1053,46 +1098,62 @@ public sealed unsafe class LlmEngine : IDisposable
     private float* RunQwen35DeltaNetCpu(LlmSequenceState seq, LlmLayerWeights layer, float* normPtr, float* projPtr, int nTok, int threads, GemmPrologue prologue, int firstOut)
     {
         var il = layer.Index;
-        var headDim = _hp.SsmStateSize;
-        var nKHeads = _hp.SsmGroupCount;
-        var nVHeads = _hp.SsmTimeStepRank;
-        var keyDim = headDim * nKHeads;
-        var valDim = headDim * nVHeads;
-        var convDim = keyDim * 2 + valDim;
-        var kernel = _hp.SsmConvKernel;
-
-        var convWeight = (float*)layer.SsmConv1d.DataPointer;
-        var ssmA = (float*)layer.SsmA.DataPointer;
-        var ssmDtBias = (float*)layer.SsmDtBias.DataPointer;
-        var ssmNormW = (float*)layer.SsmNorm.DataPointer;
-
-        var qkvPtr = _ssmQkv.Pointer;
-        var convOutPtr = _ssmConvOut.Pointer;
-        var zPtr = _ssmZ.Pointer;
-        var alphaPtr = _ssmAlpha.Pointer;
-        var betaPtr = _ssmBeta.Pointer;
+        var valDim = _hp.SsmStateSize * _hp.SsmTimeStepRank;
+        var convDim = _hp.SsmStateSize * _hp.SsmGroupCount * 2 + valDim;
         var attnOutPtr = _attnOut.Pointer;
-        fixed (float* convStatePtr = seq.ConvStates[il])
-        fixed (float* ssmStatePtr = seq.SsmStates[il])
-        {
-            // Fused single-barrier 4-projection MatMul (quantizes normPtr ONCE instead of 4x!)
-            CpuTensorOps.MatMul4(
-                layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
-                normPtr, qkvPtr, zPtr, alphaPtr, betaPtr, nTok, threads, prologue, [_x.Array, _proj.Array]);
 
-            // Single-barrier head-parallel causal Conv1D + SiLU, L2Norm, L1-resident row-outer Gated DeltaNet, and AVX2 Gated RMSNorm!
-            var savePoints = stackalloc RecurrentSavePoint[_saved.Length];
-            for (var i = 0; i < _saved.Length; i++)
-                savePoints[i] = new RecurrentSavePoint { Token = _saved[i].TokenCount - seq.TokenCount, Conv = _saved[i].Conv(il), Ssm = _saved[i].Ssm(il) };
-            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
-                qkvPtr, convStatePtr, convWeight, convOutPtr, kernel, zPtr, alphaPtr, betaPtr, ssmA, ssmDtBias, ssmNormW,
-                ssmStatePtr, attnOutPtr, nKHeads, nVHeads, headDim, nTok, _hp.RmsNormEps, threads, savePoints, _saved.Length,
-                [_ssmQkv.Array, _ssmConvOut.Array, _ssmZ.Array, _ssmAlpha.Array, _ssmBeta.Array, seq.ConvStates[il], seq.SsmStates[il]]);
+        // With a log, the new rows follow after the known ones.
+        var known = _log?.Count ?? 0;
+        var qkvPtr = _log != null ? _log.Rows(il) : _ssmQkv.Pointer;
+        var alphaPtr = _log != null ? _log.Alpha(il) : _ssmAlpha.Pointer;
+        var betaPtr = _log != null ? _log.Beta(il) : _ssmBeta.Pointer;
 
-        }
+        // Fused single-barrier 4-projection MatMul (quantizes normPtr ONCE instead of 4x!)
+        CpuTensorOps.MatMul4(
+            layer.SsmQkv, layer.SsmGate, layer.SsmAlpha, layer.SsmBeta,
+            normPtr, qkvPtr + (long)known * convDim, _ssmZ.Pointer, alphaPtr + known * _hp.SsmTimeStepRank, betaPtr + known * _hp.SsmTimeStepRank,
+            nTok, threads, prologue, [_x.Array, _proj.Array]);
+        RunDeltaNet(seq, layer, qkvPtr, _log != null ? _log.ConvOut : _ssmConvOut.Pointer, _ssmZ.Pointer, alphaPtr, betaPtr, attnOutPtr, nTok, threads, _log, _saved);
+
         if (firstOut >= nTok) return null;
         var firstX = (long)firstOut * _hp.EmbeddingLength;
         return AddProjection(layer.SsmOut, attnOutPtr + (long)firstOut * valDim, _attnOut.Array, prologue.State + firstX, projPtr + firstX, nTok - firstOut, threads);
+    }
+
+    // The tokens of the log, and nTok new ones. The rows of qkv, alpha and beta have both, z and attnOut only the new tokens. ReturnLog calls this beside a pass, thus it
+    // must not use the fields of the running pass.
+    private void RunDeltaNet(
+        LlmSequenceState seq, LlmLayerWeights layer, float* qkv, float* convOut, float* z, float* alpha, float* beta, float* attnOut, int nTok, int threads, RecurrentLog log,
+        LlmRecurrentState[] saved)
+    {
+        var il = layer.Index;
+        var headDim = _hp.SsmStateSize;
+        var nVHeads = _hp.SsmTimeStepRank;
+        var known = log?.Count ?? 0;
+        var knownOut = (long)known * nVHeads * headDim;
+        var hasDrafts = log != null && nTok > 1;
+
+        // Single-barrier head-parallel causal Conv1D + SiLU, L2Norm, L1-resident row-outer Gated DeltaNet, and AVX2 Gated RMSNorm!
+        var savePoints = stackalloc RecurrentSavePoint[saved.Length];
+        for (var i = 0; i < saved.Length; i++)
+        {
+            savePoints[i] = new RecurrentSavePoint
+            {
+                Token = saved[i].TokenCount - seq.TokenCount,
+                Conv = (float*)Marshal.UnsafeAddrOfPinnedArrayElement(saved[i].Conv[il], 0),
+                Ssm = (float*)Marshal.UnsafeAddrOfPinnedArrayElement(saved[i].Ssm[il], 0)
+            };
+        }
+        fixed (float* oldConv = seq.ConvStates[il], oldSsm = seq.SsmStates[il])
+        fixed (float* conv = hasDrafts ? log.Next.Conv[il] : seq.ConvStates[il], ssm = hasDrafts ? log.Next.Ssm[il] : seq.SsmStates[il])
+        {
+            CpuTensorOps.ConvGatedDeltaNetAndNormBatch(
+                qkv, conv, (float*)layer.SsmConv1d.DataPointer, convOut, _hp.SsmConvKernel, z - knownOut, alpha, beta,
+                (float*)layer.SsmA.DataPointer, (float*)layer.SsmDtBias.DataPointer, (float*)layer.SsmNorm.DataPointer, ssm, attnOut - knownOut,
+                _hp.SsmGroupCount, nVHeads, headDim, known + nTok, _hp.RmsNormEps, threads, savePoints, saved.Length,
+                [_ssmQkv.Array, _ssmConvOut.Array, _ssmZ.Array, _ssmAlpha.Array, _ssmBeta.Array, log?.Array ?? [], seq.ConvStates[il], seq.SsmStates[il]],
+                oldConv, oldSsm, known);
+        }
     }
 
     private float* RunLfm2ShortConvCpu(LlmSequenceState seq, LlmLayerWeights layer, float* normPtr, float* projPtr, int nTok, int threads, GemmPrologue prologue = default, int firstOut = 0)
@@ -1105,19 +1166,21 @@ public sealed unsafe class LlmEngine : IDisposable
         var bcxPtr = _bcx.Pointer;
         var bxPtr = _bx.Pointer;
         var convOutPtr = _convOut.Pointer;
-        fixed (float* convStatePtr = seq.ConvStates[il])
+        fixed (float* oldStatePtr = seq.ConvStates[il], convStatePtr = _log != null && nTok > 1 ? _log.Next.Conv[il] : seq.ConvStates[il])
         {
             CpuTensorOps.MatMul(layer.ShortConvInProj, normPtr, bcxPtr, nTok, threads, null, prologue, [_x.Array, _proj.Array, _norm.Array]);
 
+            if (_log != null) CpuTensorOps.SaveConvState(_log.Rows(il), oldStatePtr, embd, kernel, _log.Count, convStatePtr);
             var save = 0;
             for (var t = 0; t <= nTok; t++)
             {
-                for (; save < _saved.Length && _saved[save].TokenCount == seq.TokenCount + t; save++) seq.ConvStates[il].CopyTo(_saved[save].ConvSpan(il));
+                for (; save < _saved.Length && _saved[save].TokenCount == seq.TokenCount + t; save++) seq.ConvStates[il].CopyTo(_saved[save].Conv[il], 0);
                 if (t == nTok) break;
                 var bcxT = bcxPtr + (long)t * (3 * embd);
                 var bT = bcxT;
                 var cT = bcxT + embd;
                 var xT = bcxT + 2 * embd;
+                if (_log != null) bxPtr = _log.Rows(il) + (long)(_log.Count + t) * embd;
                 for (var i = 0; i < embd; i++) bxPtr[i] = bT[i] * xT[i];
 
                 var outT = convOutPtr + (long)t * embd;

@@ -2557,7 +2557,8 @@ public static unsafe partial class CpuTensorOps
     {
         public float* ConvOutBatch, ZBatch, AlphaBatch, BetaBatch, SsmA, DtBias, SsmNormW, SsmState, AttnOutBatch;
         public float* QkvBatch, ConvState, ConvWeight; // Input of the fused convolution. ConvWeight is null when ConvOutBatch holds the convolved rows.
-        public int NKHeads, NVHeads, HeadDim, NTok;
+        public float* OldConvState, OldSsmState;       // The states before the first token. Usually the same memory as the new ones.
+        public int NKHeads, NVHeads, HeadDim, NTok, KnownTokens;
         public float RmsEps, Scale;
         public RecurrentSavePoint* SavePoints; // In ascending order. The head workers copy the matrices; the caller has copied the Conv1D history. Null: UnitSavePoints.
         public int SavePointCount;
@@ -3149,7 +3150,7 @@ public static unsafe partial class CpuTensorOps
     /// <summary>
     /// One V head for all tokens: L2Norm of q and k, recurrence, and gated RMSNorm, in chunks that stay in the private caches of the worker. With ConvWeight
     /// set, the causal Conv1D of the q, k and v channels of the head runs here too, so its output does not move to another core. Without <paramref name="unit"/>, this
-    /// changes the recurrent states of the head in place. Else <paramref name="unit"/> is the memory of a pool unit, and the new states stay there for
+    /// writes the recurrent states of the head. Else <paramref name="unit"/> is the memory of a pool unit, and the new states stay there for
     /// <see cref="CommitGdnHeadUnit"/>.
     /// </summary>
     [SkipLocalsInit]
@@ -3194,16 +3195,14 @@ public static unsafe partial class CpuTensorOps
             for (var i = 0; i < 3; i++)
             {
                 Deinterleave4(s.ConvWeight + segments[i] * 4, weights + i * 4 * headDim, headDim);
-                Deinterleave3(s.ConvState + segments[i] * 3, hist[i * 3], headDim);
+                Deinterleave3(s.OldConvState + segments[i] * 3, hist[i * 3], headDim);
             }
         }
 
         var stateBytes = (long)headDim * headDim * sizeof(float);
-        if (unit != null)
-        {
-            Buffer.MemoryCopy(m, unit, stateBytes, stateBytes);
-            m = (float*)unit;
-        }
+        var old = s.OldSsmState + (long)hv * headDim * headDim;
+        if (unit != null) m = (float*)unit;
+        if (m != old) Buffer.MemoryCopy(old, m, stateBytes, stateBytes);
         var save = s.SavePoints != null ? s.SavePoints : (RecurrentSavePoint*)Unsafe.AsPointer(ref s.UnitSavePoints);
         var saveEnd = save + s.SavePointCount;
         int tc;
@@ -3214,7 +3213,7 @@ public static unsafe partial class CpuTensorOps
             tc = Math.Min(maxChunk, (save < saveEnd ? save->Token : nTok) - t0);
 
             // Batches below the packed GEMM limit run token by token, so that they keep the bits of single-token decode.
-            var blocks = hasAvxFma && headDim % 8 == 0 && nTok >= PackedGemm.MinTokens ? tc / GdnBlockTokens : 0;
+            var blocks = hasAvxFma && headDim % 8 == 0 && nTok - s.KnownTokens >= PackedGemm.MinTokens ? tc / GdnBlockTokens : 0;
             var blockTokens = blocks * GdnBlockTokens;
             var restTokens = tc - blockTokens;
             var qRest = qkChunk + 2 * blockTokens * headDim;
@@ -3268,7 +3267,7 @@ public static unsafe partial class CpuTensorOps
 
             // 4. Gated RMSNorm: attnOut = RMSNorm(out, ssmNormW) * SiLU(z) inside the SAME barrier!
             if (unit != null && !CpuWorkerPool.TryBeginPartialCommit(unit)) return;
-            for (var lt = 0; lt < tc; lt++)
+            for (var lt = Math.Max(0, s.KnownTokens - t0); lt < tc; lt++)
             {
                 var off = (long)(t0 + lt) * valDim + hv * headDim;
                 GatedRmsNorm(outChunk + lt * headDim, s.SsmNormW, s.ZBatch + off, s.AttnOutBatch + off, headDim, rmsEps);
@@ -3286,9 +3285,27 @@ public static unsafe partial class CpuTensorOps
     private static bool SaveGdnState(float* m, int hv, long stateBytes, int token, ref RecurrentSavePoint* save, RecurrentSavePoint* saveEnd, byte* unit)
     {
         if (unit != null && !CpuWorkerPool.TryBeginPartialCommit(unit)) return false;
-        for (; save < saveEnd && save->Token == token; save++) Buffer.MemoryCopy(m, (byte*)save->Ssm + hv * stateBytes, stateBytes, stateBytes);
+        for (; save < saveEnd && save->Token == token; save++) CopyNonTemporal((byte*)m, (byte*)save->Ssm + hv * stateBytes, stateBytes);
         if (unit != null) CpuWorkerPool.EndPartialCommit(unit);
         return true;
+    }
+
+    /// <summary>Copy to memory that is probably in no cache. The stores do not read the old lines, which would be half of the memory traffic.</summary>
+    internal static void CopyNonTemporal(byte* source, byte* target, long bytes)
+    {
+        const int line = 64;
+        var i = Math.Min((line - ((nint)target & (line - 1))) & (line - 1), bytes);
+        if (!Avx.IsSupported || bytes < i + line) i = bytes;
+        Buffer.MemoryCopy(source, target, i, i);
+        if (i == bytes) return;
+        for (; i <= bytes - line; i += line)
+        {
+            var (low, high) = (Avx.LoadVector256(source + i), Avx.LoadVector256(source + i + 32));
+            Avx.StoreAlignedNonTemporal(target + i, low);
+            Avx.StoreAlignedNonTemporal(target + i + 32, high);
+        }
+        Buffer.MemoryCopy(source + i, target + i, bytes - i, bytes - i);
+        Sse.StoreFence(); // Before another thread hears that the copy is complete.
     }
 
     // The caller of the dispatch computes its heads in place: nobody takes a unit from it, and a worker does not change the states before its commit.
@@ -3300,7 +3317,8 @@ public static unsafe partial class CpuTensorOps
         if (CpuWorkerPool.IsCallerBuffer(memory)) return;
         ref var s = ref *(GdnBatchTask*)task;
         var stateBytes = (long)s.HeadDim * s.HeadDim * sizeof(float);
-        Buffer.MemoryCopy(memory, (byte*)s.SsmState + hv * stateBytes, stateBytes, stateBytes);
+        if (s.SsmState != s.OldSsmState) CopyNonTemporal(memory, (byte*)s.SsmState + hv * stateBytes, stateBytes);
+        else Buffer.MemoryCopy(memory, (byte*)s.SsmState + hv * stateBytes, stateBytes, stateBytes);
         if (s.ConvWeight == null) return;
         var history = memory + stateBytes;
         var bytes = 3L * s.HeadDim * sizeof(float);
@@ -3399,30 +3417,35 @@ public static unsafe partial class CpuTensorOps
     /// <summary>
     /// Causal Conv1D + SiLU of q, k and v, L2Norm, Gated DeltaNet, and gated RMSNorm for successive tokens of one sequence. <paramref name="savePoints"/>, in
     /// ascending order, get the state between two tokens. <paramref name="inputs"/>: the managed arrays that hold the projections and the recurrent states. Without them,
-    /// the caller waits for each late worker.
+    /// the caller waits for each late worker. <paramref name="oldConvState"/> and <paramref name="oldSsmState"/>: the states before the first token, if they must not
+    /// change. The first <paramref name="knownTokens"/> change only the states: their rows of zBatch and attnOutBatch do not exist.
     /// </summary>
     internal static void ConvGatedDeltaNetAndNormBatch(
         float* qkvBatch, float* convState, float* convWeight, float* convOutBatch, int kernelSize,
         float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
         int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads,
-        RecurrentSavePoint* savePoints = null, int savePointCount = 0, ReadOnlySpan<Array> inputs = default)
+        RecurrentSavePoint* savePoints = null, int savePointCount = 0, ReadOnlySpan<Array> inputs = default,
+        float* oldConvState = null, float* oldSsmState = null, int knownTokens = 0)
     {
+        if (oldConvState == null) oldConvState = convState;
         var channels = (2 * nKHeads + nVHeads) * headDim;
-        for (var i = 0; i < savePointCount; i++) SaveConvState(qkvBatch, convState, channels, kernelSize, savePoints[i].Token, savePoints[i].Conv);
+        for (var i = 0; i < savePointCount; i++) SaveConvState(qkvBatch, oldConvState, channels, kernelSize, savePoints[i].Token, savePoints[i].Conv);
 
         if (!FusesDeltaNetConv(nKHeads, nVHeads, headDim, kernelSize))
         {
+            if (oldConvState != convState) SaveConvState(qkvBatch, oldConvState, channels, kernelSize, 0, convState);
             CausalConv1DBatch(qkvBatch, convState, convWeight, convOutBatch, channels, kernelSize, nTok, applySilu: true, threads);
             GatedDeltaNetAndNormBatch(convOutBatch, zBatch, alphaBatch, betaBatch, ssmA, dtBias, ssmNormW, ssmState, attnOutBatch,
-                nKHeads, nVHeads, headDim, nTok, rmsEps, threads, savePoints, savePointCount, inputs);
+                nKHeads, nVHeads, headDim, nTok, rmsEps, threads, savePoints, savePointCount, inputs, oldSsmState, knownTokens);
             return;
         }
         var task = new GdnBatchTask
         {
             QkvBatch = qkvBatch, ConvState = convState, ConvWeight = convWeight, ZBatch = zBatch, AlphaBatch = alphaBatch, BetaBatch = betaBatch,
             SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch,
-            NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok,
+            OldConvState = oldConvState, OldSsmState = oldSsmState == null ? ssmState : oldSsmState,
+            NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok, KnownTokens = knownTokens,
             RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
             SavePoints = savePoints, SavePointCount = savePointCount
         };
@@ -3434,20 +3457,20 @@ public static unsafe partial class CpuTensorOps
         float* convOutBatch, float* zBatch, float* alphaBatch, float* betaBatch,
         float* ssmA, float* dtBias, float* ssmNormW, float* ssmState, float* attnOutBatch,
         int nKHeads, int nVHeads, int headDim, int nTok, float rmsEps, int threads,
-        RecurrentSavePoint* savePoints = null, int savePointCount = 0, ReadOnlySpan<Array> inputs = default)
+        RecurrentSavePoint* savePoints = null, int savePointCount = 0, ReadOnlySpan<Array> inputs = default, float* oldSsmState = null, int knownTokens = 0)
     {
         var task = new GdnBatchTask
         {
             ConvOutBatch = convOutBatch, ZBatch = zBatch, AlphaBatch = alphaBatch, BetaBatch = betaBatch,
-            SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch,
-            NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok,
+            SsmA = ssmA, DtBias = dtBias, SsmNormW = ssmNormW, SsmState = ssmState, AttnOutBatch = attnOutBatch, OldSsmState = oldSsmState == null ? ssmState : oldSsmState,
+            NKHeads = nKHeads, NVHeads = nVHeads, HeadDim = headDim, NTok = nTok, KnownTokens = knownTokens,
             RmsEps = rmsEps, Scale = 1f / MathF.Sqrt(headDim),
             SavePoints = savePoints, SavePointCount = savePointCount
         };
         RunGdnBatch(&task, threads, inputs);
     }
 
-    // With fewer tokens, the private copy of the matrix is a large part of the work.
+    // With fewer tokens, the private copy of the matrix is a large part of the work. A dispatch that keeps the old states needs a copy in any case.
     private const int GdnMinUnitTokens = 32;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -3460,7 +3483,7 @@ public static unsafe partial class CpuTensorOps
             return;
         }
         var pool = CpuWorkerPool.Shared;
-        if (inputs.IsEmpty || task->NTok < GdnMinUnitTokens || task->SavePointCount > MaxUnitSavePoints || !pool.TryAcquire())
+        if (inputs.IsEmpty || (task->NTok < GdnMinUnitTokens && task->OldSsmState == task->SsmState) || task->SavePointCount > MaxUnitSavePoints || !pool.TryAcquire())
         {
             pool.Run(Math.Min(threads, nVHeads), &GdnBatchWorker, task, workSharing: nVHeads <= 64);
             return;
