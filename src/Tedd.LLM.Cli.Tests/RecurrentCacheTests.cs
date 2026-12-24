@@ -54,6 +54,20 @@ public sealed class RecurrentCacheTests
         return actual;
     }
 
+    [Fact]
+    public Task APromptGetsOneBosToken() => WithModelsAsync("llama", GgmlType.F32, async (model, _) =>
+    {
+        async Task CheckAsync(int[] expected, string prompt, bool? addBos = null) => Assert.Equal(expected, (await GenerationRunner.GenerateAsync(model, new GenerationRequest
+        {
+            Prompt = prompt, AddBos = addBos, Sampling = new SamplingParams { MaxTokens = 0 }
+        }, null, freshlyLoaded: false, CancellationToken.None)).ContextTokens);
+        await CheckAsync([1, 4, 5], "ab");
+        await CheckAsync([1, 4, 5], "<|bos|>ab");
+        await CheckAsync([1, 1, 4, 5], "<|bos|>ab", addBos: true);
+        await CheckAsync([1, 4, 5], "<|bos|>ab", addBos: false);
+        await CheckAsync([1], "<|bos|>");
+    });
+
     private static int[] Letters(Random rng, int count) => Enumerable.Range(0, count).Select(_ => rng.Next(4, 30)).ToArray();
 
     /// <summary>The reply as the client sends it back: its start is different, for example because the thoughts are removed.</summary>

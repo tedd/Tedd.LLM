@@ -147,6 +147,32 @@ public sealed class TokenizerAndGrammarTests
     }
 
     [Theory]
+    [InlineData("llama-bpe", null, true)] // Llama 3.1 and 3.2 have no add_bos_token key.
+    [InlineData("llama3", null, true)]
+    [InlineData("lfm2", null, true)]
+    [InlineData("llama-bpe", false, false)]
+    [InlineData("qwen2", null, false)]
+    [InlineData("qwen2", true, true)]
+    [InlineData("smollm", null, false)]
+    public void ThePreTokenizerGivesTheRulesThatTheFileOmits(string preType, bool? addBos, bool expectedBos)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-rules-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            // No merge leads to the word "abc". llama.cpp uses it directly for Llama 3 and LFM2, and the others need a merge.
+            WriteTokenizerOnlyGguf(path, "gpt2", preType, ["<unk>", "<|bos|>", "<|eos|>", "a", "b", "c", "ab", "abc"], [2, 3, 3, 1, 1, 1, 1, 1], ["a b"], addBos);
+            using var gguf = GgufFile.Open(path);
+            var tokenizer = LlmTokenizer.FromGguf(gguf);
+            Assert.Equal(expectedBos, tokenizer.AddBosDefault);
+            Assert.Equal(preType.StartsWith('l') ? [7] : [6, 5], tokenizer.Tokenize("abc", addBos: false));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Theory]
     [InlineData("qwen2")]
     [InlineData("qwen35")]
     [InlineData("llama3")]
@@ -265,7 +291,7 @@ public sealed class TokenizerAndGrammarTests
         return map;
     }
 
-    internal static void WriteTokenizerOnlyGguf(string path, string model, string pre, string[] tokens, int[] types, string[] merges)
+    internal static void WriteTokenizerOnlyGguf(string path, string model, string pre, string[] tokens, int[] types, string[] merges, bool? addBos = true)
     {
         static void WriteStr(BinaryWriter bw, string s) { var b = Encoding.UTF8.GetBytes(s); bw.Write((ulong)b.Length); bw.Write(b); }
         using var ms = new MemoryStream();
@@ -273,7 +299,7 @@ public sealed class TokenizerAndGrammarTests
         bw.Write(0x46554747u);
         bw.Write(3u);
         bw.Write(0UL); // 0 tensors
-        bw.Write(9UL); // 9 metadata entries
+        bw.Write(addBos == null ? 8UL : 9UL); // metadata entries
 
         void KvStr(string k, string v) { WriteStr(bw, k); bw.Write(8u); WriteStr(bw, v); }
         void KvU32(string k, uint v) { WriteStr(bw, k); bw.Write(4u); bw.Write(v); }
@@ -284,7 +310,7 @@ public sealed class TokenizerAndGrammarTests
         KvU32("tokenizer.ggml.bos_token_id", 1);
         KvU32("tokenizer.ggml.eos_token_id", 2);
         KvU32("tokenizer.ggml.unknown_token_id", 0);
-        KvBool("tokenizer.ggml.add_bos_token", true);
+        if (addBos is { } value) KvBool("tokenizer.ggml.add_bos_token", value);
 
         WriteStr(bw, "tokenizer.ggml.tokens");
         bw.Write(9u); bw.Write(8u); bw.Write((ulong)tokens.Length);

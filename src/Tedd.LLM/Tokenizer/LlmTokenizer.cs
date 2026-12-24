@@ -187,10 +187,11 @@ public sealed partial class LlmTokenizer
         var isGemma4 = modelType == "gemma4" || arch == "gemma4";
         var preKind = ResolvePreKind(modelType, preType, isGemma4);
         var byteEncode = !isGemma4 && modelType == "gpt2";
-        var ignoreMerges = preType == "lfm2";
+        // llama.cpp uses a word of the vocabulary directly for these types, and starts each text with BOS if the file does not say otherwise.
+        var ignoreMerges = preKind == PreTokenizerKind.Llama3;
         var normalizeNfc = gguf.GetBool("tokenizer.ggml.normalizer.nfc", false);
         var addSpacePrefix = gguf.GetBool("tokenizer.ggml.add_space_prefix", false);
-        var addBosDefault = gguf.GetBool("tokenizer.ggml.add_bos_token", isGemma4 || preType == "lfm2");
+        var addBosDefault = gguf.GetBool("tokenizer.ggml.add_bos_token", isGemma4 || preKind == PreTokenizerKind.Llama3);
 
         var bosId = gguf.GetInt("tokenizer.ggml.bos_token_id", -1);
         var eosId = gguf.GetInt("tokenizer.ggml.eos_token_id", -1);
@@ -998,7 +999,7 @@ public sealed partial class LlmTokenizer
             var utf8Count = Encoding.UTF8.GetBytes(rawWord, utf8Buf);
             var utf8Slice = utf8Buf[..utf8Count];
 
-            // Why: LFM2 sets ignore_merges=true in llama-vocab.cpp; exact vocab words emit directly without re-running BPE merges.
+            // Why: Llama 3 and LFM2 set ignore_merges=true in llama-vocab.cpp; exact vocab words emit directly without re-running BPE merges.
             if (_ignoreMerges)
             {
                 char[] rentedEnc = null;
@@ -1516,7 +1517,7 @@ public sealed partial class LlmTokenizer
             "qwen2" or "stablelm2" => PreTokenizerKind.Qwen2,
             "qwen35" => PreTokenizerKind.Qwen35,
             "smollm" or "starcoder" or "command-r" => PreTokenizerKind.SmolLm,
-            "llama3" or "llama-bpe" or "lfm2" => PreTokenizerKind.Llama3,
+            "llama3" or "llama-v3" or "llama-bpe" or "falcon3" or "lfm2" => PreTokenizerKind.Llama3,
             _ => PreTokenizerKind.DefaultGpt2
         };
     }

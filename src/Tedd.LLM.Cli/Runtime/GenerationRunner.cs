@@ -98,6 +98,8 @@ public static class GenerationRunner
         else
         {
             promptTokens = tokenizer.Tokenize(request.Prompt ?? string.Empty, addBos: addBos, parseSpecial: request.ParseSpecial);
+            // A template or a raw prompt can contain the BOS text itself.
+            if (request.AddBos == null && addBos && promptTokens.Length > 1 && promptTokens[0] == tokenizer.BosTokenId && promptTokens[1] == tokenizer.BosTokenId) promptTokens = promptTokens[1..];
         }
 
         if (promptTokens.Length == 0)
