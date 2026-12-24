@@ -785,6 +785,7 @@ public sealed class ModelStore
 
     private static string SanitizePathSegment(string seg)
     {
+        if (seg is "." or "..") return new string('_', seg.Length); // As the name of a directory, they leave the store.
         var invalid = Path.GetInvalidFileNameChars();
         var sb = new StringBuilder(seg.Length);
         foreach (var c in seg)
