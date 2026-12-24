@@ -1,5 +1,5 @@
 // Purpose: prove that a pull adds only complete blobs to the store, and that a pull that does not end leaves nothing there.
-// Responsibilities: pulls from a registry and from a URL, sources that fail, callers that cancel, and files that an ended process left.
+// Responsibilities: pulls from a registry and from a URL, sources that fail or send wrong data, callers that cancel, and files that an ended process left.
 // Design intent: a local server is the source, so that the tests need no network and control when the source stops to send.
 using System.Net;
 using System.Net.Sockets;
@@ -79,6 +79,13 @@ public sealed class ModelPullerTests
         Assert.Contains("digest mismatch", error.Message);
         Assert.Empty(Directory.GetFiles(store.BlobsDir));
     }, digest: "sha256:" + new string('0', 64));
+
+    [Fact]
+    public Task ARegistryCannotNameAFileOutsideOfTheStore() => WithSourceAsync(SendAllAsync, async (store, reference, _) =>
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => new ModelPuller(store, insecure: true).PullAsync(reference("registry"), null, CancellationToken.None).WaitAsync(Limit));
+        Assert.Empty(store.ListModels());
+    }, digest: "../../a.gguf");
 
     [Fact]
     public async Task TheStartOfTheServerDeletesThePartsThatAnEndedProcessLeft()

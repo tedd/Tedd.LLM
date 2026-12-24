@@ -619,7 +619,7 @@ public sealed class ApiServer : IAsyncDisposable
                     var digest = f.Value.GetString();
                     if (!string.IsNullOrEmpty(digest))
                     {
-                        var blobPath = _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, digest);
+                        var blobPath = _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, ModelStore.ParseDigest(digest));
                         if (File.Exists(blobPath)) { mf.From = blobPath; break; }
                     }
                 }
@@ -709,6 +709,7 @@ public sealed class ApiServer : IAsyncDisposable
 
     private async Task HandleOllamaBlobAsync(MiniHttpRequest req, MiniHttpResponse resp, string digest, CancellationToken ct)
     {
+        digest = ModelStore.ParseDigest(digest);
         _manager.Store.EnsureDirectories();
         var blobPath = _manager.Store.GetBlobPath(_manager.Store.PrimaryRoot, digest);
         if (req.Method == "HEAD")

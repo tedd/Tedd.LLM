@@ -151,6 +151,17 @@ public sealed class ModelStore
         => Path.Combine(root, "blobs", digest.Replace(':', '-'));
 
     /// <summary>
+    /// Check a digest from a client or from a registry, and return it in the form "sha256:" with lowercase digits. The digest is the name of a file, thus another text could name a file outside of the
+    /// store.
+    /// </summary>
+    public static string ParseDigest(string digest)
+    {
+        if (digest is { Length: 71 } && (digest.StartsWith("sha256:", StringComparison.Ordinal) || digest.StartsWith("sha256-", StringComparison.Ordinal)) && digest[7..].All(char.IsAsciiHexDigit))
+            return "sha256:" + digest[7..].ToLowerInvariant();
+        throw new ArgumentException($"invalid digest '{digest}', it must be sha256: and 64 hexadecimal digits");
+    }
+
+    /// <summary>
     /// Add a blob from a source that gives its bytes in parts. The file gets the name of the blob only when it is complete, so that nobody finds a part of a blob. If the source fails or the caller
     /// cancels, no file stays.
     /// </summary>

@@ -95,9 +95,10 @@ public sealed class ModelPuller
             }
         }
 
-        foreach (var (digest, expectedSize) in blobsToFetch)
+        foreach (var (name, expectedSize) in blobsToFetch)
         {
-            if (string.IsNullOrEmpty(digest)) continue;
+            if (string.IsNullOrEmpty(name)) continue;
+            var digest = ModelStore.ParseDigest(name);
             var destPath = _store.GetBlobPath(_store.PrimaryRoot, digest);
             if (File.Exists(destPath))
             {
