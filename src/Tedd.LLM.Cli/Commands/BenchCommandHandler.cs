@@ -16,62 +16,34 @@ public static class BenchCommandHandler
     /// <summary>Run the benchmark and write the result table to <paramref name="output"/>.</summary>
     internal static int Execute(string[] args, TextWriter output)
     {
-        string modelRef = null;
-        int nPrompt = 512, nGen = 128, runs = 3, warmup = 1;
-        int? ctxSize = null, threads = null, gpuLayers = null;
-        string outputFormat = "md";
-        var kvArgs = new KvCacheArguments();
-
-        for (var i = 0; i < args.Length; i++)
+        if (BenchOptions.Parse(args) is not { } options)
         {
-            var a = args[i];
-            string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"Missing value for '{a}'.");
-            switch (a)
-            {
-                case "-h": case "--help":
-                    Console.WriteLine("Usage: tedd-llm bench -m <model.gguf> [-p 512] [-n 128] [-r 3] [-c 4096] [-t <n>] [-ngl 99|0] [-o md|json]");
-                    Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
-                    OllamaCommandHandler.PrintKvCacheHelp();
-                    return 0;
-                case "-m": case "--model": modelRef = Next(); break;
-                case "-p": case "--n-prompt": nPrompt = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-n": case "--n-gen": nGen = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-r": case "--repetitions": runs = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-w": case "--warmup": warmup = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-c": case "--ctx-size": ctxSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-t": case "--threads": threads = int.Parse(Next(), CultureInfo.InvariantCulture); break;
-                case "-ngl": case "--n-gpu-layers":
-                {
-                    var v = Next().Trim().ToLowerInvariant();
-                    gpuLayers = v is "all" or "auto" ? -1 : int.Parse(v, CultureInfo.InvariantCulture);
-                    break;
-                }
-                case "--device":
-                    if (Next().Trim().ToLowerInvariant() is "none" or "cpu") gpuLayers = 0;
-                    break;
-                case "-o": case "--output": outputFormat = Next().Trim().ToLowerInvariant(); break;
-                case "-nopo": _ = Next(); break; // llama-bench flag compatibility
-                default: kvArgs.TryConsume(a, Next); break;
-            }
+            Console.WriteLine("Usage: tedd-llm bench -m <model.gguf> [-p 512] [-n 128] [-r 3] [-w 1|--no-warmup] [-c 4096] [-t <n>] [-ngl 99|0] [--device auto|none]");
+            Console.WriteLine("         [-b <n>] [-ub <n>] [--repack 0|1] [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>] [-o md|json]");
+            Console.WriteLine("  -b, -ub              The smaller value is the number of prompt tokens in one pass. Default: the complete prompt.");
+            Console.WriteLine("  Each option takes one value. Another option of llama-bench is an error, unless its value agrees with what Tedd.LLM does.");
+            OllamaCommandHandler.PrintKvCacheHelp();
+            return 0;
         }
+        var (nPrompt, nGen, runs, warmup) = (options.PromptTokens, options.GeneratedTokens, options.Repetitions, options.WarmupRuns);
 
-        if (string.IsNullOrWhiteSpace(modelRef))
+        if (string.IsNullOrWhiteSpace(options.Model))
         {
             Console.Error.WriteLine("Error: -m <model.gguf> is required for bench.");
             return 1;
         }
 
-        var kvCache = KvCacheSettings.ResolveFromEnvironment(kvArgs);
+        var kvCache = KvCacheSettings.ResolveFromEnvironment(options.KvCache);
         var store = new ModelStore();
-        var entry = store.Resolve(modelRef);
+        var entry = store.Resolve(options.Model);
         if (entry == null)
         {
-            Console.Error.WriteLine($"Error: model not found: '{modelRef}'");
+            Console.Error.WriteLine($"Error: model not found: '{options.Model}'");
             return 1;
         }
 
-        var minCtx = Math.Max(nPrompt + nGen + 32, ctxSize ?? 4096);
-        using var loaded = LoadedModel.Load(entry, minCtx, gpuLayers, threads, threads, TimeSpan.FromMilliseconds(-1), kvCache, draft: new DraftModelSettings(Enabled: false));
+        var minCtx = Math.Max(nPrompt + nGen + 32, options.ContextSize ?? 4096);
+        using var loaded = LoadedModel.Load(entry, minCtx, options.GpuLayers, options.Threads, options.Threads, TimeSpan.FromMilliseconds(-1), kvCache, options.RepackWeights, draft: new DraftModelSettings(Enabled: false));
 
         var vocab = loaded.Weights.Params.VocabSize;
         var promptTokens = new int[Math.Max(1, nPrompt)];
@@ -91,7 +63,12 @@ public static class BenchCommandHandler
             if (nPrompt > 0)
             {
                 var sw = Stopwatch.StartNew();
-                loaded.Engine.ForwardTokens(seq, promptTokens, logits, computeLogits: true);
+                for (var start = 0; start < nPrompt;)
+                {
+                    var count = Math.Min(options.PassTokens, nPrompt - start);
+                    loaded.Engine.ForwardTokens(seq, promptTokens.AsSpan(start, count), logits, computeLogits: start + count == nPrompt);
+                    start += count;
+                }
                 sw.Stop();
                 if (r >= warmup) ppRates.Add(nPrompt / sw.Elapsed.TotalSeconds);
             }
@@ -115,7 +92,7 @@ public static class BenchCommandHandler
         var backend = loaded.Engine.IsGpuActive ? $"Vulkan ({loaded.Engine.PlacementDescription})" : "CPU";
         var kvType = KvCacheSettings.Format(loaded.Engine.KvCacheType);
 
-        if (outputFormat == "json")
+        if (options.Json)
         {
             var rows = new List<object>();
             if (nPrompt > 0)
