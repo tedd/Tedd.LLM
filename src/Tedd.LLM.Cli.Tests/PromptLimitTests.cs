@@ -72,6 +72,7 @@ public sealed class PromptLimitTests
         }, maxTokens: -1);
         Assert.Equal((size, firstKept - 1, 0), (fitted.Tokens.Length, fitted.RemovedMessages, fitted.CutTokens));
         var expected = messages[0].Content + string.Concat(messages[firstKept..].Select(m => m.Content));
+        Assert.Equal(expected, text); // The model has one token for all digits, thus the tokens alone do not show which messages stay.
         Assert.Equal(model.Weights.Tokenizer.Tokenize(expected, addBos: true, parseSpecial: true), fitted.Tokens);
         Assert.InRange(calls, 1, firstKept == 1 ? 1 : 2 + (int)Math.Ceiling(Math.Log2(count)));
     });
