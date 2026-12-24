@@ -102,8 +102,14 @@ public static class GgmlTypeInfo
         var bs = BlockSize(type);
         if (ne0 % bs != 0)
             throw new InvalidDataException($"Tensor row length {ne0} is not divisible by {type} block size {bs}.");
-        return (ne0 / bs) * TypeSize(type);
+        return checked(ne0 / bs * TypeSize(type));
     }
+
+    /// <summary>True for the types that the engine can use for matrices.</summary>
+    internal static bool IsWeightType(GgmlType type) => type is GgmlType.F32 or GgmlType.F16 or GgmlType.BF16
+        or GgmlType.Q4_0 or GgmlType.Q4_1 or GgmlType.Q5_0 or GgmlType.Q5_1 or GgmlType.Q8_0
+        or GgmlType.Q2_K or GgmlType.Q3_K or GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K
+        or GgmlType.IQ4_NL or GgmlType.IQ4_XS or GgmlType.IQ3_S or GgmlType.IQ3_XXS or GgmlType.IQ2_S or GgmlType.IQ2_XS or GgmlType.IQ2_XXS;
 
     /// <summary>Exact total byte size of a tensor with the given GGML dimensions.</summary>
     public static long TensorBytes(GgmlType type, long ne0, long ne1 = 1, long ne2 = 1, long ne3 = 1)

@@ -69,7 +69,13 @@ public sealed unsafe class GgufTensorInfo
 
     /// <summary>Return a raw pointer to row <paramref name="row"/> (0-based across ne1*ne2*ne3).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public byte* GetRowPointer(long row) => DataPointer + row * RowBytes;
+    public byte* GetRowPointer(long row)
+    {
+        if ((ulong)row >= (ulong)RowCount) ThrowNoRow(row); // A token of a caller can be outside of the vocabulary.
+        return DataPointer + row * RowBytes;
+    }
+
+    private void ThrowNoRow(long row) => throw new ArgumentOutOfRangeException(nameof(row), row, $"Tensor '{Name}' has {RowCount} rows.");
 
     /// <summary>A part of the rows as a matrix of its own. It uses the same memory.</summary>
     internal GgufTensorInfo Rows(long first, long count)
@@ -223,10 +229,16 @@ public sealed unsafe class GgufFile : IDisposable
                 var ne1 = dims.Length > 1 ? dims[1] : 1;
                 var ne2 = dims.Length > 2 ? dims[2] : 1;
                 var ne3 = dims.Length > 3 ? dims[3] : 1;
-                var rowBytes = GgmlTypeInfo.RowBytes(type, ne0);
-                var byteLen = checked(rowBytes * ne1 * ne2 * ne3);
-                var absOffset = checked(dataOffset + relOffset);
-                if (absOffset < dataOffset || checked(absOffset + byteLen) > fileLength)
+                long rowBytes, byteLen, absOffset;
+                try
+                {
+                    rowBytes = GgmlTypeInfo.RowBytes(type, ne0);
+                    byteLen = checked(rowBytes * ne1 * ne2 * ne3);
+                    absOffset = checked(dataOffset + relOffset);
+                    _ = checked(absOffset + byteLen);
+                }
+                catch (OverflowException e) { throw new InvalidDataException($"Tensor '{name}' has the impossible size {string.Join(" x ", dims)}.", e); }
+                if (absOffset < dataOffset || absOffset + byteLen > fileLength)
                     throw new InvalidDataException($"Tensor '{name}' range [{absOffset}..{absOffset + byteLen}] exceeds GGUF file size {fileLength}.");
                 tensors[name] = new GgufTensorInfo(name, dims, type, absOffset, byteLen, rowBytes, viewPtr + absOffset);
             }

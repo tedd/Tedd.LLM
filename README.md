@@ -87,6 +87,8 @@ On the CPU, a small draft model can predict the next tokens of any text. The lar
 
 Some GGUF files of Qwen3.5 models contain a block for multi-token prediction (MTP). On the CPU, the model uses it automatically to predict its own next tokens, and checks them in the same way: the output stays bit-identical. With 16 threads, a Qwen3.5-0.8B (Q4_K_M) wrote ten test replies 1.7 times as fast, and a Qwen3.8-27B (Q4_K_XL) three test replies 2.5 times as fast. In exchange, the prompt of the 0.8B model takes 4 % more time. `--no-draft` and `PARAMETER draft_num_predict 0` turn this off, too.
 
+A model makes drafts of any kind only while one of its generations decodes: several at the same time share their passes instead. `tedd-llm bench` measures without drafts, as llama-bench does.
+
 On the CPU, the engine computes only the logits that the sampler can use: the best tokens for greedy or top-k sampling, or the tokens that a grammar permits. These logits are bit-identical to those of the complete output layer. A small copy of the output matrix (13 to 72 MB for the models above) finds the candidates by an estimate with a margin of 6 standard deviations. Thus a missing candidate is very improbable, but not impossible. Use `--no-logit-selection` to compute all logits. The engine also does this without top-k and with Mirostat.
 
 The server runs up to 4 generations of one model at the same time on the CPU (1 with GPU layers). They share each pass over the weights, so the total speed is much higher than one after the other. Each generation can use the complete context, and each of the last conversations keeps its KV cache. Set the number with `-np <n>`, `OLLAMA_NUM_PARALLEL` or `LLAMA_ARG_N_PARALLEL`.

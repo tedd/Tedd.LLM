@@ -298,11 +298,11 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         }
         catch (OutOfMemoryException oom)
         {
-            diagnostic = oom.Message;
+            diagnostic = NoMemory + oom.Message;
             foreach (var b in uploaded) b.Dispose();
             shaders?.Dispose();
             ctx.Dispose();
-            throw;
+            return null;
         }
         catch (Exception ex)
         {
@@ -313,6 +313,9 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             return null;
         }
     }
+
+    /// <summary>The start of the diagnostic if the memory of the GPU is not sufficient for the model.</summary>
+    public const string NoMemory = "The GPU does not have sufficient memory. ";
 
     private static bool IsDirectGpuQuant(GgmlType type) => type is
         GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K or

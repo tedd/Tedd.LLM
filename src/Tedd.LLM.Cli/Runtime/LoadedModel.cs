@@ -101,6 +101,8 @@ public sealed class LoadedModel : IDisposable
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
         DraftModel draftModel = null;
+        VulkanComputeBackend gpu = null; // The engine owns it, but only from the end of its constructor.
+        LlmEngine engine = null;
         try
         {
             var nativeCtx = weights.Params.ContextLength > 0 ? weights.Params.ContextLength : 4096;
@@ -119,13 +121,15 @@ public sealed class LoadedModel : IDisposable
             var bThreads = batchThreads.HasValue && batchThreads.Value > 0 ? batchThreads.Value : Math.Max(dThreads, Environment.ProcessorCount);
             var ngl = requestedGpuLayers ?? -1;
 
-            VulkanComputeBackend gpu = null;
             string gpuDiag = null;
             if (ngl != 0)
             {
                 // Request full offload when ngl < 0 or ngl >= BlockCount.
                 var effectiveNgl = ngl < 0 || ngl >= weights.Params.BlockCount ? -1 : ngl;
                 gpu = VulkanComputeBackend.TryCreate(weights, effectiveNgl, out gpuDiag);
+                // A computer without a suitable GPU is normal, but then nobody asks for GPU layers.
+                if (gpu == null && (requestedGpuLayers != null || gpuDiag?.StartsWith(VulkanComputeBackend.NoMemory, StringComparison.Ordinal) == true))
+                    Console.Error.WriteLine($"Warning: '{entry.Name}' runs on the CPU. {gpuDiag}");
             }
             else
             {
@@ -137,7 +141,7 @@ public sealed class LoadedModel : IDisposable
             if (gpu == null) draftModel = draft.Load(entry, weights, bThreads, repack);
             else if (draft is { Enabled: true, File: not null }) Console.Error.WriteLine("The draft model is not used, because it needs a model without GPU layers (-ngl 0).");
 
-            var engine = new LlmEngine(weights, new LlmEngineOptions
+            engine = new LlmEngine(weights, new LlmEngineOptions
             {
                 MaxContextTokens = ctx,
                 DecodeThreads = dThreads,
@@ -157,10 +161,15 @@ public sealed class LoadedModel : IDisposable
             if (kvNote != null)
                 Console.Error.WriteLine(kvNote);
 
-            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, keepAlive ?? GetDefaultKeepAlive(), ResolveParallel(parallel, engine.IsGpuActive), time ?? TimeProvider.System);
+            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, keepAlive ?? GetDefaultKeepAlive(), ResolveParallel(parallel, engine.IsGpuActive), time ?? TimeProvider.System)
+            {
+                _draftSource = draft.SourceOf(entry)
+            };
         }
         catch
         {
+            if (engine != null) engine.Dispose();
+            else gpu?.Dispose();
             draftModel?.Dispose();
             weights.Dispose();
             throw;
@@ -296,6 +305,11 @@ public sealed class LoadedModel : IDisposable
         }
         finally { _released.SetResult(); }
     }
+
+    private string _draftSource;
+
+    /// <summary>False if the entry, which has the same model file, wants other drafts than the entry at the time of the load.</summary>
+    internal bool HasDraftsOf(LocalModelEntry entry, DraftModelSettings draft) => _draftSource == (draft ?? new DraftModelSettings()).SourceOf(entry);
 
     public bool MatchesConfig(int? requestedCtx, int? requestedGpuLayers, int? requestedThreads)
     {

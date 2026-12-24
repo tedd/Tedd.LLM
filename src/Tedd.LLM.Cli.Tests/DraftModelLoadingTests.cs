@@ -107,7 +107,8 @@ public sealed class DraftModelLoadingTests
         int[] drafted = [0, 0], accepted = [0, 0]; // Without and with the n-gram lookup
         for (var turn = 0; turn < 8; turn++)
         {
-            int[] Prompt(int i) => Letters(i, 10 + 5 * turn); // Each prompt continues an earlier one, thus it uses its cache.
+            // Each prompt of a single client continues the last one, thus it uses the cache. More clients would find it by chance only, and a prompt from the cache has other last bits.
+            int[] Prompt(int i) => Letters(count == 1 ? i : 100 * turn + i, 10 + 5 * turn);
             SamplingParams Sampling(int i) => LookupDecodingTests.CreateSampling(turn % 2 == 0 ? "greedy" : "seeded", turn + i);
             var expected = new List<GenerationResult>();
             for (var i = 0; i < count; i++) expected.Add(await GenerateAsync(plain, Prompt(i), Sampling(i)));
@@ -123,6 +124,28 @@ public sealed class DraftModelLoadingTests
         }
         Assert.DoesNotContain(0, drafted);
         if (count == 1) Assert.InRange(accepted.Sum(), 1, drafted.Sum() - 1); // More generations have few drafts, perhaps without a correct one.
+    });
+
+    [Theory]
+    [InlineData("block")]
+    [InlineData("ordinary model")]
+    public Task AChangeOfTheDraftsAppliesToALoadedModel(string source) => WithFilesAsync(async (store, dir) =>
+    {
+        AddModel(store, dir, source);
+        var from = source == "block" ? "FROM ./mtp.gguf\n" : "FROM ./qwen3.gguf\nDRAFT ./llama.gguf\n";
+        using var manager = new ModelManager(store, Context, 0, null, 2);
+        async Task Check(string more, bool hasDrafts, bool isLoadedAgain)
+        {
+            store.CreateFromModelfile("b", ModelfileParser.Parse(from + more), dir);
+            using var use = await manager.GetOrLoadAsync("b");
+            Assert.Equal(hasDrafts, use.Model.Engine.HasDraftModel);
+            Assert.Equal(isLoadedAgain, use.FreshlyLoaded);
+        }
+        await Check("", true, true);
+        await Check("PARAMETER draft_num_predict 2\n", true, false);
+        await Check("PARAMETER draft_num_predict 0\n", false, true);
+        await Check("PARAMETER draft_num_predict 0\nPARAMETER top_k 5\n", false, false);
+        await Check("", true, true);
     });
 
     [Theory]

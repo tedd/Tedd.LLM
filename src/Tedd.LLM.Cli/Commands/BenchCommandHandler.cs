@@ -21,6 +21,7 @@ public static class BenchCommandHandler
             Console.WriteLine("Usage: tedd-llm bench -m <model.gguf> [-p 512] [-n 128] [-r 3] [-w 1|--no-warmup] [-c 4096] [-t <n>] [-ngl 99|0] [--device auto|none]");
             Console.WriteLine("         [-b <n>] [-ub <n>] [--repack 0|1] [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>] [-o md|json]");
             Console.WriteLine("  -b, -ub              The smaller value is the number of prompt tokens in one pass. Default: the complete prompt.");
+            Console.WriteLine("  Decoding is measured without drafts (draft model, multi-token prediction, n-gram lookup), as in llama-bench.");
             Console.WriteLine("  Each option takes one value. Another option of llama-bench is an error, unless its value agrees with what Tedd.LLM does.");
             OllamaCommandHandler.PrintKvCacheHelp();
             return 0;

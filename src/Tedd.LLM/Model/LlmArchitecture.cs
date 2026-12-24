@@ -108,6 +108,8 @@ public sealed class LlmHyperParams
         var embd = gguf.GetInt(Key("embedding_length"));
         var headCount = gguf.GetInt(Key("attention.head_count"));
 
+        if (embd <= 0 || headCount <= 0) throw new InvalidDataException($"Invalid {Key("embedding_length")} = {embd} or {Key("attention.head_count")} = {headCount}.");
+
         // The arrays also have the values of the blocks for multi-token prediction.
         var kvArr = ExpandPerLayer(gguf.GetIntArray(Key("attention.head_count_kv")), allBlocks, headCount);
         var ffArr = ExpandPerLayer(gguf.GetIntArray(Key("feed_forward_length")), allBlocks, 0);
@@ -144,6 +146,7 @@ public sealed class LlmHyperParams
         }
 
         var sharedKv = gguf.GetInt(Key("attention.shared_kv_layers"), 0);
+        if (sharedKv < 0 || sharedKv >= blockCount) throw new InvalidDataException($"Invalid {Key("attention.shared_kv_layers")} = {sharedKv} for {blockCount} blocks.");
         var kvSource = new int[allBlocks];
         Array.Fill(kvSource, -1);
         if (arch == LlmArchitectureKind.Gemma4 && sharedKv > 0)

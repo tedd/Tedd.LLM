@@ -206,7 +206,7 @@
           <p><code>GbnfGrammar</code> compiles llama.cpp-compatible GBNF rules into an immutable IR. <code>GreedyGrammarSampler</code> tests AVX2 <code>SimdArgMax</code> first (~95%+ hit rate), falls back to SIMD Top-64, then a zero-alloc full-vocab scan.</p>
         </article>
       </div>
-      <p class="model-note"><strong>Automatic CPU fallback:</strong> <code>VulkanComputeBackend.TryCreate</code> probes Vulkan 1.2 + Buffer Device Address support and VRAM headroom, returning <code>null</code> with a diagnostic message so <code>LlmEngine</code> seamlessly falls back to CPU execution.</p>
+      <p class="model-note"><strong>Automatic CPU fallback:</strong> <code>VulkanComputeBackend.TryCreate</code> needs Vulkan 1.2 with Buffer Device Address and sufficient VRAM for the model. Otherwise it returns <code>null</code> with a diagnostic message, so <code>LlmEngine</code> seamlessly falls back to CPU execution.</p>
     </section>
 
     <section class="section-shell serving-section" id="serving">

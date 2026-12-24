@@ -88,7 +88,8 @@ public sealed class ModelManager : IDisposable
     private sealed record Demand(LocalModelEntry Entry, string Key, int? Context, int? GpuLayers, int? Threads)
     {
         public bool IsDeletion => Entry == null;
-        public bool IsMetBy(LoadedModel model) => !IsDeletion && IsSameFile(model.Entry, Entry) && model.MatchesConfig(Context, GpuLayers, Threads);
+        public bool IsMetBy(LoadedModel model, DraftModelSettings draft) =>
+            !IsDeletion && IsSameFile(model.Entry, Entry) && model.MatchesConfig(Context, GpuLayers, Threads) && model.HasDraftsOf(Entry, draft);
     }
 
     private sealed class Request
@@ -161,7 +162,7 @@ public sealed class ModelManager : IDisposable
             {
                 // The model can have been created again or deleted during the wait. The request keeps its turn while it reads the store, thus this time does not delay it.
                 if (request.HasWaited) request.Demand = Resolve(effectiveName, numCtx, numGpu, numThread);
-                if (use != null && request.Demand.IsMetBy(use.Model))
+                if (use != null && request.Demand.IsMetBy(use.Model, Draft))
                 {
                     use.Model.Entry = request.Demand.Entry; // The model can have been created again from the same file with other values.
                     result = use;
@@ -284,7 +285,7 @@ public sealed class ModelManager : IDisposable
     /// </summary>
     private void RenewDemands(string key, LoadedModel except = null)
     {
-        foreach (var request in _waiting.Where(r => !r.Demand.IsDeletion && IsSameKey(r.Demand.Key, key) && (except == null || !r.Demand.IsMetBy(except))).ToArray()) GiveTurn(request, default);
+        foreach (var request in _waiting.Where(r => !r.Demand.IsDeletion && IsSameKey(r.Demand.Key, key) && (except == null || !r.Demand.IsMetBy(except, Draft))).ToArray()) GiveTurn(request, default);
     }
 
     /// <summary>
@@ -307,7 +308,7 @@ public sealed class ModelManager : IDisposable
                 if (own is { Model: null } || _deleting.Contains(key)) continue; // The end of the load or of the deletion calls this again.
                 if (own is { IsReady: true })
                 {
-                    if (request.Demand.IsMetBy(own.Model))
+                    if (request.Demand.IsMetBy(own.Model, Draft))
                     {
                         if (closed.Contains(own)) continue;
                         own.Model.SetKeepAlive(request.KeepAlive);

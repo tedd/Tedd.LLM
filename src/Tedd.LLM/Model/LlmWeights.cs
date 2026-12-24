@@ -8,7 +8,7 @@ using Tedd.LLM.Tokenizer;
 namespace Tedd.LLM.Model;
 
 /// <summary>Per-layer GGUF tensor bindings across standard attention, hybrid recurrent, and Gemma 4 PLE blocks.</summary>
-public sealed class LlmLayerWeights
+public sealed record LlmLayerWeights
 {
     public int Index { get; init; }
     public GgufTensorInfo AttnNorm { get; init; }
@@ -71,32 +71,24 @@ internal sealed class NextnWeights
     public GgufTensorInfo OutputNorm { get; init; }
 
     /// <summary>Null if the model has no such block, or if a tensor is missing or has other sizes than the engine expects. The model works without it.</summary>
-    public static NextnWeights TryCreate(GgufFile file, LlmHyperParams hp, Func<int, LlmLayerWeights> loadBlock)
+    public static NextnWeights TryCreate(TensorBinder bind, LlmHyperParams hp, Func<int, LlmLayerWeights> loadBlock)
     {
         if (hp.NextnBlockCount == 0 || hp.Architecture != LlmArchitectureKind.Qwen35) return null;
         var il = hp.BlockCount;
         var p = $"blk.{il}.nextn.";
+        if (hp.IsRecurrentLayer[il - 1]) return null; // The engine completes the last block of the model only if it is an attention block.
         // Own matrices for the embedding or for the output are not supported.
-        if (file.TryGetTensor(p + "embed_tokens.weight", out _) || file.TryGetTensor(p + "shared_head_head.weight", out _)) return null;
-        if (!file.TryGetTensor($"blk.{il}.attn_norm.weight", out _) || !file.TryGetTensor($"blk.{il}.ffn_gate.weight", out _)
-            || !file.TryGetTensor($"blk.{il}.ffn_up.weight", out _) || !file.TryGetTensor($"blk.{il}.ffn_down.weight", out _)) return null;
-        GgufTensorInfo Get(string name) => file.TryGetTensor(p + name, out var t) ? t : null;
-        var result = new NextnWeights
+        if (bind.Has(p + "embed_tokens.weight") || bind.Has(p + "shared_head_head.weight")) return null;
+        long embd = hp.EmbeddingLength;
+        try
         {
-            Block = loadBlock(il), Projection = Get("eh_proj.weight"), EmbeddingNorm = Get("enorm.weight"), HiddenNorm = Get("hnorm.weight"),
-            OutputNorm = Get("shared_head_norm.weight")
-        };
-
-        long embd = hp.EmbeddingLength, head = hp.HeadDim(il), q = hp.HeadCount * head, kv = hp.HeadCountKv(il) * head, ffn = hp.FeedForwardLength(il);
-        static bool Has(GgufTensorInfo t, long columns, long rows) => t != null && t.Ne0 == columns && t.Ne1 == rows && t.Ne2 == 1 && t.Ne3 == 1;
-        static bool IsNorm(GgufTensorInfo t, long length) => Has(t, length, 1) && t.Type == GgmlType.F32;
-        var b = result.Block;
-        return kv > 0 && Has(result.Projection, 2 * embd, embd) && IsNorm(result.EmbeddingNorm, embd) && IsNorm(result.HiddenNorm, embd) && IsNorm(result.OutputNorm, embd)
-            && IsNorm(b.AttnNorm, embd) && Has(b.AttnQ, embd, 2 * q) && Has(b.AttnK, embd, kv) && Has(b.AttnV, embd, kv) && Has(b.AttnO, q, embd)
-            && IsNorm(b.AttnQNorm, head) && IsNorm(b.AttnKNorm, head) && b.AttnQBias == null && b.AttnKBias == null && b.AttnVBias == null
-            && IsNorm(b.FfnNorm, embd) && Has(b.FfnGate, embd, ffn) && Has(b.FfnUp, embd, ffn) && Has(b.FfnDown, ffn, embd)
-            ? result
-            : null;
+            return new NextnWeights
+            {
+                Block = loadBlock(il), Projection = bind.Matrix(p + "eh_proj.weight", 2 * embd, embd), EmbeddingNorm = bind.Vector(p + "enorm.weight", embd),
+                HiddenNorm = bind.Vector(p + "hnorm.weight", embd), OutputNorm = bind.Vector(p + "shared_head_norm.weight", embd)
+            };
+        }
+        catch (Exception e) when (e is InvalidDataException or NotSupportedException) { return null; }
     }
 }
 
@@ -161,84 +153,115 @@ public sealed class LlmWeights : IDisposable
             var vocabSize = gguf.GetStringCount("tokenizer.ggml.tokens") ?? throw new InvalidDataException("GGUF file is missing tokenizer.ggml.tokens.");
             var hparams = LlmHyperParams.FromGguf(gguf, vocabSize);
 
-            GgufTensorInfo Opt(string name) => gguf.TryGetTensor(name, out var t) ? t : null;
+            var bind = new TensorBinder(gguf);
+            var arch = hparams.Architecture;
+            long embd = hparams.EmbeddingLength, vocab = vocabSize, ple = arch == LlmArchitectureKind.Gemma4 ? hparams.EmbeddingLengthPerLayer : 0, allPle = ple * hparams.BlockCount;
 
-            var tokenEmbd = gguf.RequireTensor("token_embd.weight");
-            var outputNorm = Opt("output_norm.weight")
-                ?? Opt("token_embd_norm.weight")
+            var tokenEmbd = bind.Matrix("token_embd.weight", embd, vocab);
+            var outputNorm = bind.Vector("output_norm.weight", embd, isOptional: true)
+                ?? bind.Vector("token_embd_norm.weight", embd, isOptional: true)
                 ?? throw new InvalidDataException("GGUF missing output_norm.weight / token_embd_norm.weight.");
-            var outputWeight = Opt("output.weight") ?? tokenEmbd;
-
-            var pleTok = Opt("per_layer_token_embd.weight");
-            var pleProj = Opt("per_layer_model_proj.weight");
-            var pleNorm = Opt("per_layer_proj_norm.weight");
-            var ropeFreqs = Opt("rope_freqs.weight");
+            var outputWeight = bind.Matrix("output.weight", embd, vocab, isOptional: true) ?? tokenEmbd;
+            var pleTok = ple > 0 ? bind.Matrix("per_layer_token_embd.weight", allPle, vocab) : null;
+            var pleProj = ple > 0 ? bind.Matrix("per_layer_model_proj.weight", embd, allPle) : null;
+            var pleNorm = ple > 0 ? bind.Vector("per_layer_proj_norm.weight", ple) : null;
+            gguf.TryGetTensor("rope_freqs.weight", out var ropeFreqs); // The hyperparameters have its checked values.
 
             // Newer files join two matrices with the same input into one, which has the rows of the first matrix and then those of the second.
-            (GgufTensorInfo First, GgufTensorInfo Second) Pair(string joined, string first, string second, long firstRows, long secondRows)
-            {
-                if (Opt(joined) is not { } both) return (Opt(first), Opt(second));
-                if (both.Ne1 != firstRows + secondRows) throw new InvalidDataException($"Tensor '{joined}' has {both.Ne1} rows, but the model needs {firstRows} + {secondRows}.");
-                return (both.Rows(0, firstRows), both.Rows(firstRows, secondRows));
-            }
+            (GgufTensorInfo First, GgufTensorInfo Second) Pair(string joined, string first, string second, long firstRows, long secondRows) =>
+                bind.Matrix(joined, embd, firstRows + secondRows, isOptional: true) is { } both
+                    ? (both.Rows(0, firstRows), both.Rows(firstRows, secondRows))
+                    : (bind.Matrix(first, embd, firstRows), bind.Matrix(second, embd, secondRows));
 
             LlmLayerWeights LoadBlock(int i)
             {
                 var p = $"blk.{i}.";
-                var values = (long)hparams.SsmStateSize * hparams.SsmTimeStepRank;
-                var (qkv, gate) = Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight", p + "attn_gate.weight", 2L * hparams.SsmStateSize * hparams.SsmGroupCount + values, values);
-                var (beta, alpha) = Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight", p + "ssm_alpha.weight", hparams.SsmTimeStepRank, hparams.SsmTimeStepRank);
-                var attnNorm = gguf.RequireTensor(p + "attn_norm.weight");
-                var ffnNorm = Opt(p + "ffn_norm.weight");
-                var attnPostNorm = Opt(p + "post_attention_norm.weight");
-
-                return new LlmLayerWeights
+                var isGemma = arch == LlmArchitectureKind.Gemma4;
+                var isRecurrent = hparams.IsRecurrentLayer[i];
+                var attnPostNorm = bind.Vector(p + "post_attention_norm.weight", embd, isOptional: !isGemma);
+                var ffn = (long)hparams.FeedForwardLength(i);
+                var layer = new LlmLayerWeights
                 {
                     Index = i,
-                    AttnNorm = attnNorm,
-                    AttnQ = Opt(p + "attn_q.weight"),
-                    AttnK = Opt(p + "attn_k.weight"),
-                    AttnV = Opt(p + "attn_v.weight"),
-                    AttnO = Opt(p + "attn_output.weight"),
-                    AttnQBias = Opt(p + "attn_q.bias"),
-                    AttnKBias = Opt(p + "attn_k.bias"),
-                    AttnVBias = Opt(p + "attn_v.bias"),
-                    AttnQNorm = Opt(p + "attn_q_norm.weight"),
-                    AttnKNorm = Opt(p + "attn_k_norm.weight"),
+                    AttnNorm = bind.Vector(p + "attn_norm.weight", embd),
                     AttnPostNorm = attnPostNorm,
-                    FfnNorm = ffnNorm ?? attnPostNorm,
-                    FfnGate = gguf.RequireTensor(p + "ffn_gate.weight"),
-                    FfnUp = gguf.RequireTensor(p + "ffn_up.weight"),
-                    FfnDown = gguf.RequireTensor(p + "ffn_down.weight"),
-                    FfnPostNorm = Opt(p + "post_ffw_norm.weight"),
+                    FfnNorm = bind.Vector(p + "ffn_norm.weight", embd, isOptional: attnPostNorm != null && !isGemma) ?? attnPostNorm,
+                    FfnGate = bind.Matrix(p + "ffn_gate.weight", embd, ffn),
+                    FfnUp = bind.Matrix(p + "ffn_up.weight", embd, ffn),
+                    FfnDown = bind.Matrix(p + "ffn_down.weight", ffn, embd),
+                    FfnPostNorm = isGemma ? bind.Vector(p + "post_ffw_norm.weight", embd) : null,
+                    PleInpGate = ple > 0 ? bind.Matrix(p + "inp_gate.weight", embd, ple) : null,
+                    PleProj = ple > 0 ? bind.Matrix(p + "proj.weight", ple, embd) : null,
+                    PlePostNorm = ple > 0 ? bind.Vector(p + "post_norm.weight", embd) : null,
+                    LayerOutputScale = isGemma ? bind.Vector(p + "layer_output_scale.weight", 1, isOptional: true) : null
+                };
+                if (!isRecurrent) return AddAttention(layer, p);
+                if (arch == LlmArchitectureKind.Lfm2)
+                    return layer with
+                    {
+                        ShortConvInProj = bind.Matrix(p + "shortconv.in_proj.weight", embd, 3 * embd),
+                        ShortConvConv = bind.Floats(p + "shortconv.conv.weight", hparams.ShortConvLCache, embd),
+                        ShortConvOutProj = bind.Matrix(p + "shortconv.out_proj.weight", embd, embd)
+                    };
+
+                long state = hparams.SsmStateSize, heads = hparams.SsmTimeStepRank, values = state * heads, keys = state * hparams.SsmGroupCount;
+                if (keys <= 0 || heads % hparams.SsmGroupCount != 0) throw new InvalidDataException($"Invalid number of DeltaNet heads: {hparams.SsmGroupCount} for the keys, {heads} for the values.");
+                var (qkv, gate) = Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight", p + "attn_gate.weight", 2 * keys + values, values);
+                var (beta, alpha) = Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight", p + "ssm_alpha.weight", heads, heads);
+                return layer with
+                {
                     SsmQkv = qkv,
                     SsmGate = gate,
-                    SsmConv1d = Opt(p + "ssm_conv1d.weight"),
-                    SsmDtBias = Opt(p + "ssm_dt.bias"),
-                    SsmA = Opt(p + "ssm_a"),
+                    SsmConv1d = bind.Floats(p + "ssm_conv1d.weight", hparams.SsmConvKernel, 2 * keys + values),
+                    SsmDtBias = bind.Vector(p + "ssm_dt.bias", heads),
+                    SsmA = bind.Vector(p + "ssm_a", heads),
                     SsmAlpha = alpha,
                     SsmBeta = beta,
-                    SsmNorm = Opt(p + "ssm_norm.weight"),
-                    SsmOut = Opt(p + "ssm_out.weight"),
-                    ShortConvInProj = Opt(p + "shortconv.in_proj.weight"),
-                    ShortConvConv = Opt(p + "shortconv.conv.weight"),
-                    ShortConvOutProj = Opt(p + "shortconv.out_proj.weight"),
-                    PleInpGate = Opt(p + "inp_gate.weight"),
-                    PleProj = Opt(p + "proj.weight"),
-                    PlePostNorm = Opt(p + "post_norm.weight"),
-                    LayerOutputScale = Opt(p + "layer_output_scale.weight"),
+                    SsmNorm = bind.Vector(p + "ssm_norm.weight", state),
+                    SsmOut = bind.Matrix(p + "ssm_out.weight", values, embd)
+                };
+            }
+
+            LlmLayerWeights AddAttention(LlmLayerWeights layer, string p)
+            {
+                var i = layer.Index;
+                int headDim = hparams.HeadDim(i), kvHeads = hparams.HeadCountKv(i), rotated = hparams.IsSwaLayer[i] ? hparams.RopeDimCountSwa : hparams.RopeDimCount;
+                if (kvHeads <= 0 || hparams.HeadCount % kvHeads != 0) throw new InvalidDataException($"Block {i} cannot have {kvHeads} KV heads for {hparams.HeadCount} heads.");
+                if (rotated <= 0 || rotated > headDim || rotated % 2 != 0) throw new InvalidDataException($"Block {i} cannot rotate {rotated} of {headDim} dimensions.");
+                long q = (long)hparams.HeadCount * headDim, kv = (long)kvHeads * headDim;
+                var hasKv = hparams.HasOwnKv(i);
+                if (!hasKv)
+                {
+                    var source = hparams.EffectiveKvLayer(i);
+                    if (!hparams.HasOwnKv(source) || hparams.HeadDim(source) != headDim || hparams.HeadCountKv(source) != kvHeads)
+                        throw new InvalidDataException($"Block {i} cannot read the KV cache of block {source}.");
+                    foreach (var name in new[] { "attn_k.weight", "attn_v.weight", "attn_k_norm.weight" }) bind.Ignore(p + name);
+                }
+                var hasNorms = arch is LlmArchitectureKind.Qwen3 or LlmArchitectureKind.Qwen35 or LlmArchitectureKind.Gemma4;
+                return layer with
+                {
+                    AttnQ = bind.Matrix(p + "attn_q.weight", embd, arch == LlmArchitectureKind.Qwen35 ? 2 * q : q), // Qwen3.5 also calculates a gate for each value.
+                    AttnK = hasKv ? bind.Matrix(p + "attn_k.weight", embd, kv) : null,
+                    AttnV = hasKv ? bind.Matrix(p + "attn_v.weight", embd, kv, isOptional: arch == LlmArchitectureKind.Gemma4) : null,
+                    AttnO = bind.Matrix(p + "attn_output.weight", q, embd),
+                    AttnQBias = bind.Vector(p + "attn_q.bias", q, isOptional: true),
+                    AttnKBias = bind.Vector(p + "attn_k.bias", kv, isOptional: true),
+                    AttnVBias = bind.Vector(p + "attn_v.bias", kv, isOptional: true),
+                    AttnQNorm = bind.Vector(p + "attn_q_norm.weight", headDim, isOptional: !hasNorms),
+                    AttnKNorm = hasKv ? bind.Vector(p + "attn_k_norm.weight", headDim, isOptional: !hasNorms) : null
                 };
             }
 
             var layers = new LlmLayerWeights[hparams.BlockCount];
             for (var i = 0; i < layers.Length; i++) layers[i] = LoadBlock(i);
+            bind.RefuseUnknown(layers.Length);
 
             var tokenizer = Task.Run(() => LlmTokenizer.FromGguf(gguf));
             // The first text compiles the methods of the tokenizer, so that the first prompt does not wait for this.
             _ = tokenizer.ContinueWith(static (Task<LlmTokenizer> t) => t.Result.Tokenize("Hello, world", addBos: false), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
             return new LlmWeights(gguf, tokenizer, hparams, tokenEmbd, outputNorm, outputWeight, pleTok, pleProj, pleNorm, ropeFreqs, layers)
             {
-                Nextn = NextnWeights.TryCreate(gguf, hparams, LoadBlock)
+                Nextn = NextnWeights.TryCreate(bind, hparams, LoadBlock)
             };
         }
         catch

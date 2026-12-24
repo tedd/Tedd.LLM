@@ -15,7 +15,7 @@ public sealed record DraftModelSettings(bool Enabled = true, string File = null,
     internal DraftModel Load(LocalModelEntry entry, LlmWeights weights, int threads, bool repackWeights)
     {
         if (!Enabled) return null;
-        if (File != null && (ModelPath == null || string.Equals(ModelPath, entry.ModelPath, StringComparison.OrdinalIgnoreCase)))
+        if (UsesFileFor(entry))
             return DraftModel.Load(File, weights, threads, repackWeights);
 
         if (entry.DraftModelPath == null || IsOffFor(entry)) return null;
@@ -26,6 +26,11 @@ public sealed record DraftModelSettings(bool Enabled = true, string File = null,
             return null;
         }
     }
+
+    /// <summary>A value that is equal for two entries of the same model file if they get the same drafts. It does not depend on the success of a load.</summary>
+    internal string SourceOf(LocalModelEntry entry) => !Enabled ? null : UsesFileFor(entry) ? File : IsOffFor(entry) ? null : entry.DraftModelPath ?? string.Empty;
+
+    private bool UsesFileFor(LocalModelEntry entry) => File != null && (ModelPath == null || string.Equals(ModelPath, entry.ModelPath, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>True if the model of <paramref name="entry"/> makes drafts with its own block for multi-token prediction, if it has one.</summary>
     internal bool UsesPredictionOf(LocalModelEntry entry) => Enabled && !IsOffFor(entry);
