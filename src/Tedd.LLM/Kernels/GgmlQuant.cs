@@ -619,6 +619,11 @@ public static unsafe class GgmlQuant
 
     public static void DequantizeQ6_K(BlockQ6_K* x, float* y, int k)
     {
+        if (Avx2.IsSupported)
+        {
+            DequantizeQ6_KAvx2(x, y, k);
+            return;
+        }
         var nb = k / 256;
         var fp16 = Fp16Ptr;
         for (var i = 0; i < nb; i++)
@@ -647,6 +652,44 @@ public static unsafe class GgmlQuant
                 sc += 8;
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DequantizeQ6_KAvx2(BlockQ6_K* x, float* y, int k)
+    {
+        var fp16 = Fp16Ptr;
+        var low = Vector256.Create((byte)0x0F);
+        var high = Vector256.Create((byte)0x30);
+        for (var nb = k / 256; nb > 0; nb--, x++)
+        {
+            var d = fp16[x->D];
+            var ql = x->Ql;
+            var qh = x->Qh;
+            var sc = x->Scales;
+            for (var n = 0; n < 2; n++, ql += 64, qh += 32, sc += 8, y += 128)
+            {
+                var a = Avx.LoadVector256(ql);
+                var b = Avx.LoadVector256(ql + 32);
+                var h = Avx.LoadVector256(qh).AsUInt16();
+                StoreQ6(y, Avx2.Or(Avx2.And(a, low), Avx2.And(Avx2.ShiftLeftLogical(h, 4).AsByte(), high)), d * sc[0], d * sc[1]);
+                StoreQ6(y + 32, Avx2.Or(Avx2.And(b, low), Avx2.And(Avx2.ShiftLeftLogical(h, 2).AsByte(), high)), d * sc[2], d * sc[3]);
+                StoreQ6(y + 64, Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(a.AsUInt16(), 4).AsByte(), low), Avx2.And(h.AsByte(), high)), d * sc[4], d * sc[5]);
+                StoreQ6(y + 96, Avx2.Or(Avx2.And(Avx2.ShiftRightLogical(b.AsUInt16(), 4).AsByte(), low), Avx2.And(Avx2.ShiftRightLogical(h, 2).AsByte(), high)), d * sc[6], d * sc[7]);
+            }
+        }
+    }
+
+    /// <summary>y = scale * (q - 32) for 32 values. The second half has its own scale.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreQ6(float* y, Vector256<byte> q, float scale0, float scale1)
+    {
+        var offset = Vector256.Create(32);
+        var (first, second) = (q.GetLower(), q.GetUpper());
+        var (s0, s1) = (Vector256.Create(scale0), Vector256.Create(scale1));
+        Avx.Store(y, Avx.Multiply(s0, Avx.ConvertToVector256Single(Avx2.Subtract(Avx2.ConvertToVector256Int32(first), offset))));
+        Avx.Store(y + 8, Avx.Multiply(s0, Avx.ConvertToVector256Single(Avx2.Subtract(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(first, 8)), offset))));
+        Avx.Store(y + 16, Avx.Multiply(s1, Avx.ConvertToVector256Single(Avx2.Subtract(Avx2.ConvertToVector256Int32(second), offset))));
+        Avx.Store(y + 24, Avx.Multiply(s1, Avx.ConvertToVector256Single(Avx2.Subtract(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(second, 8)), offset))));
     }
 
     // -------------------------------------------------------------------------

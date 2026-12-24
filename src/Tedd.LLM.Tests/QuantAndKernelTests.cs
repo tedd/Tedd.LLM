@@ -108,6 +108,34 @@ public sealed unsafe class QuantAndKernelTests
         Assert.Equal(expected, Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(values.AsSpan())))[..16]);
     }
 
+    [Fact]
+    public void VectorsConvertQ6KToTheBitsOfTheScalarFormula()
+    {
+        const int blocks = 200;
+        var rng = new Random(9);
+        var raw = new byte[blocks * sizeof(BlockQ6_K)];
+        rng.NextBytes(raw);
+        for (var b = 0; b < blocks; b++)
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(b * sizeof(BlockQ6_K) + 208), (ushort)(rng.Next(2) << 15 | rng.Next(0x7C00))); // All finite scales
+        var values = new float[blocks * 256 + 1];
+        values[^1] = 5f;
+        var expected = new float[values.Length];
+        expected[^1] = 5f;
+        fixed (byte* w = raw)
+        fixed (float* y = values) GgmlQuant.DequantizeQ6_K((BlockQ6_K*)w, y, blocks * 256);
+        for (var i = 0; i < blocks * 256; i++)
+        {
+            // In each half of a block, 4 bits of the values 0 to 63 are in the low halves of 64 bytes, and those of the values 64 to 127 in the high halves. 2 bits are in 32 bytes.
+            var block = raw.AsSpan(i / 256 * sizeof(BlockQ6_K));
+            var (half, n) = (i % 256 / 128, i % 128);
+            var low = block[half * 64 + n % 64] >> (n / 64 * 4) & 15;
+            var high = block[128 + half * 32 + n % 32] >> (n / 32 * 2) & 3;
+            var scale = (float)BitConverter.Int16BitsToHalf(BinaryPrimitives.ReadInt16LittleEndian(block[208..]));
+            expected[i] = scale * (sbyte)block[192 + i % 256 / 16] * ((low | high << 4) - 32);
+        }
+        Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(values.AsSpan())));
+    }
+
     [Theory]
     [InlineData(GgmlType.Q2_K)]
     [InlineData(GgmlType.Q3_K)]
