@@ -1,5 +1,5 @@
 // Purpose: the floating-point part of the packed GEMM, for F32, F16 and BF16 weights.
-// Responsibilities: convert and transpose 16 weight rows at a time into F32 panels, and run 16-row x 4..6-token micro-kernels.
+// Responsibilities: convert and transpose 16 weight rows at a time into F32 panels, and run 16-row x 1..6-token micro-kernels.
 // Design intent: as in the quantized panels, every SIMD lane belongs to one weight row, so the units, the prefetch and the output are the same code for all types.
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
@@ -110,15 +110,24 @@ internal static unsafe partial class PackedGemm
             var v = Avx.BroadcastScalarToVector256(x);
             a00 = Fma.MultiplyAdd(v, w0, a00);
             a01 = Fma.MultiplyAdd(v, w1, a01);
-            v = Avx.BroadcastScalarToVector256(x + FBlockCols);
-            a10 = Fma.MultiplyAdd(v, w0, a10);
-            a11 = Fma.MultiplyAdd(v, w1, a11);
-            v = Avx.BroadcastScalarToVector256(x + 2 * FBlockCols);
-            a20 = Fma.MultiplyAdd(v, w0, a20);
-            a21 = Fma.MultiplyAdd(v, w1, a21);
-            v = Avx.BroadcastScalarToVector256(x + 3 * FBlockCols);
-            a30 = Fma.MultiplyAdd(v, w0, a30);
-            a31 = Fma.MultiplyAdd(v, w1, a31);
+            if (TN.N > 1)
+            {
+                v = Avx.BroadcastScalarToVector256(x + FBlockCols);
+                a10 = Fma.MultiplyAdd(v, w0, a10);
+                a11 = Fma.MultiplyAdd(v, w1, a11);
+            }
+            if (TN.N > 2)
+            {
+                v = Avx.BroadcastScalarToVector256(x + 2 * FBlockCols);
+                a20 = Fma.MultiplyAdd(v, w0, a20);
+                a21 = Fma.MultiplyAdd(v, w1, a21);
+            }
+            if (TN.N > 3)
+            {
+                v = Avx.BroadcastScalarToVector256(x + 3 * FBlockCols);
+                a30 = Fma.MultiplyAdd(v, w0, a30);
+                a31 = Fma.MultiplyAdd(v, w1, a31);
+            }
             if (TN.N > 4)
             {
                 v = Avx.BroadcastScalarToVector256(x + 4 * FBlockCols);
@@ -133,9 +142,9 @@ internal static unsafe partial class PackedGemm
             }
         }
         AddTo(acc, a00, a01);
-        AddTo(acc + Rows, a10, a11);
-        AddTo(acc + 2 * Rows, a20, a21);
-        AddTo(acc + 3 * Rows, a30, a31);
+        if (TN.N > 1) AddTo(acc + Rows, a10, a11);
+        if (TN.N > 2) AddTo(acc + 2 * Rows, a20, a21);
+        if (TN.N > 3) AddTo(acc + 3 * Rows, a30, a31);
         if (TN.N > 4) AddTo(acc + 4 * Rows, a40, a41);
         if (TN.N > 5) AddTo(acc + 5 * Rows, a50, a51);
 

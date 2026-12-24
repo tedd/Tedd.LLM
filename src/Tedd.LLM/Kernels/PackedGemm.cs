@@ -3,7 +3,6 @@
 // The F32 panels and kernels of the types without quantization are in PackedGemm.Float.cs.
 // Design intent: every SIMD lane belongs to one weight row, so the inner loop has no horizontal reductions (SIMD-09) and stays in int16 for as long as the weight width permits (SIMD-10).
 // Weights are packed just in time into an L1-sized buffer, from the interleaved panels of decode when the tensor has them, else from the GGUF rows.
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -446,9 +445,10 @@ internal static unsafe partial class PackedGemm
             var linesPerCall = next.Lines / kernelCalls + 1;
             for (int t = 0, n; t < tokens; t += n)
             {
-                // Two medium steps are faster than a full step and a small step, because the small step waits for the latency of its sums.
-                n = Math.Min(maxStep, tokens - t);
-                if (isFloat && tokens - t is > FTokens and < 2 * FTokens) n = (tokens - t + 1) / 2;
+                // Medium steps are faster than a full step and a small step, because the small step waits for the latency of its sums.
+                var left = tokens - t;
+                n = Math.Min(maxStep, left);
+                if (isFloat && left is > FTokens and <= 2 * FTokens + 1) n = left == 2 * FTokens + 1 ? FTokens - 1 : (left + 1) / 2;
                 next.Advance(linesPerCall);
                 if (output != null && c + blockCols >= j.K)
                 {
@@ -461,12 +461,15 @@ internal static unsafe partial class PackedGemm
                 }
                 if (isFloat)
                 {
-                    Debug.Assert(n >= 4); // A tile has at least MinTokens tokens.
+                    // Less than 4 tokens occur only in the last tile of a pass with thousands of tokens.
                     switch (n)
                     {
                         case 6: KernelF<N6>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
                         case 5: KernelF<N5>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
-                        default: KernelF<N4>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        case 4: KernelF<N4>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        case 3: KernelF<N3>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        case 2: KernelF<N2>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        default: KernelF<N1>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
                     }
                     continue;
                 }
