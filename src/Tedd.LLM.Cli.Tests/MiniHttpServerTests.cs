@@ -2,6 +2,7 @@
 // Responsibilities: clients that close only their send direction, clients that disappear without a packet, errors after the start of a stream, errors of files and other
 // connections, which are not errors of the connection to the client, and the forms and the limit of a request body.
 // Design intent: raw sockets, because HttpClient hides how a connection ends and sends a request again when it gets no response.
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -306,6 +307,26 @@ public sealed class MiniHttpServerTests
             : $"POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{body}");
         Assert.StartsWith($"HTTP/1.1 {status}\r\n", response);
         Assert.EndsWith(length > 1000 ? "{\"error\":\"The request body is larger than the limit of 1000 bytes.\"}" : "\r\n\r\n" + body, response);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AClientCanSendItsBodySlowlyAfterAnEarlyAnswer(bool stops)
+    {
+        await using var server = new MiniHttpServer("127.0.0.1", 0, (_, response, ct) => response.SendStatusAsync(200, ct)) { HandlerReadsBody = _ => true, LingerTimeout = TimeSpan.FromSeconds(1) };
+        server.Start();
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(server.BoundEndPoint);
+        var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n"));
+        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 2500; await Task.Delay(20)) await stream.WriteAsync(new byte[1]);
+        if (!stops) client.Client.Shutdown(SocketShutdown.Send);
+        using var reader = new StreamReader(stream);
+        Assert.StartsWith("HTTP/1.1 200 OK\r\n", await reader.ReadToEndAsync().WaitAsync(Limit));
+        if (!stops) return;
+        await Task.Delay(2500);
+        await Assert.ThrowsAnyAsync<IOException>(async () => { while (true) await stream.WriteAsync(new byte[1]); }); // The server does not keep a silent client.
     }
 
     [Theory]

@@ -366,7 +366,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
     /// </summary>
     internal Func<MiniHttpRequest, bool> HandlerReadsBody { get; init; } = _ => false;
 
-    /// <summary>Time in which a client can finish its request and read an answer that it got before the end of the request.</summary>
+    /// <summary>A client that gets its answer before the end of its request must send the next part of the request within this time, or close the connection.</summary>
     internal TimeSpan LingerTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     public IPEndPoint BoundEndPoint => (IPEndPoint)_listener.LocalEndpoint;
@@ -493,17 +493,17 @@ public sealed class MiniHttpServer : IAsyncDisposable
 
     /// <summary>
     /// End a connection whose client can still send a part of its request. If the server closed the connection immediately, the system would answer this part with a reset, and the client would lose
-    /// the response. Thus the server first closes only its send direction, and reads until the client closes the connection or the time is over.
+    /// the response. Thus the server first closes only its send direction, and reads until the client closes the connection or sends nothing for some time. The rest of a large file can take minutes.
     /// </summary>
     private async Task LingerAsync(Socket client, NetworkStream stream, CancellationToken serverCt)
     {
         try
         {
             client.Shutdown(SocketShutdown.Send);
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
-            limit.CancelAfter(LingerTimeout);
+            using var silence = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
             var buffer = new byte[64 * 1024];
-            while (await stream.ReadAsync(buffer, limit.Token) > 0) { }
+            do silence.CancelAfter(LingerTimeout);
+            while (await stream.ReadAsync(buffer, silence.Token) > 0);
         }
         catch { } // The connection was reset, or the time is over.
     }
