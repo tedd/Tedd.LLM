@@ -1,9 +1,10 @@
 // Purpose: prove that a change of one model in the store does not damage other models or files.
-// Responsibilities: names that are paths, changes of a model while requests or other programs read its files, and deletions of models that share files.
+// Responsibilities: names that are paths, changes of a model while requests or other programs read its files, and deletions of models that share files or whose files are in use.
 // Design intent: small stores in a new directory, without a server. An open file has the effect of a reader. Two tests repeat a race, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Text;
 using Tedd.LLM.Cli.Models;
+using Tedd.LLM.Gguf;
 using Xunit;
 
 namespace Tedd.LLM.Cli.Tests;
@@ -207,4 +208,41 @@ public sealed class ModelStoreTests
         Assert.Throws<IOException>(() => store.SavePulledManifest("b", manifest));
         Assert.False(store.Contains("b"));
     });
+
+    // ---- Files that are in use during the deletion ----
+
+    [Fact]
+    public void ADeletionWaitsForTheRequestsThatReadTheModelFile() => WithStore((store, dir) =>
+    {
+        var weights = Pull(store, dir, "a");
+        var reader = GgufFile.Open(weights); // As /api/tags and /api/show.
+        var copy = Task.Run(() => false);
+        var end = Task.Run(async () =>
+        {
+            await Task.Delay(100);
+            copy = Task.Run(() => store.CopyModel("a", "b"));
+            await Task.Delay(100);
+            reader.Dispose();
+        });
+        Assert.True(store.DeleteModel("a"));
+        end.Wait();
+        Assert.Empty(Directory.GetFiles(store.BlobsDir));
+        Assert.False(copy.Result); // The copy waits for the end of the deletion. Otherwise it is a model without a file.
+        Assert.Empty(store.ListModels());
+    });
+
+    [Fact]
+    public void AModelStaysCompleteIfItsFileIsInUseForALongerTime() => WithStore((store, dir) =>
+    {
+        if (!OperatingSystem.IsWindows()) return; // Only Windows refuses to delete an open file.
+        var weights = Pull(store, dir, "a");
+        using (GgufFile.Open(weights))
+        {
+            Assert.Contains(weights, Assert.Throws<IOException>(() => store.DeleteModel("a")).Message);
+            Assert.Equal("old", store.Resolve("a").SystemPrompt);
+        }
+        Assert.True(store.DeleteModel("a"));
+        Assert.Empty(Directory.GetFiles(store.BlobsDir));
+        Assert.False(store.DeleteModel("a"));
+    }, inUseTimeoutMs: 100);
 }

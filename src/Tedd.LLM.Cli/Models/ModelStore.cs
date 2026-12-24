@@ -519,7 +519,10 @@ public sealed class ModelStore
     /// <summary>True for a model that <see cref="DeleteModel"/> can delete: not a model file, and not a model of the read-only Ollama store.</summary>
     public bool Contains(string modelName) => File.Exists(GetManifestPath(modelName));
 
-    /// <summary>Delete a model, and the blobs that no other model needs. If the manifest of another model is not readable, this is not known, and the deletion fails without an effect.</summary>
+    /// <summary>
+    /// Delete a model, and the blobs that no other model needs. The deletion fails if the manifest of another model is not readable, because this is not known then, or if a file is in use for a longer
+    /// time. The caller can repeat it later, because the manifest of the model is deleted last.
+    /// </summary>
     public bool DeleteModel(string modelName)
     {
         lock (_gate)
@@ -533,13 +536,17 @@ public sealed class ModelStore
             Dictionary<string, int> uses = null;
             if (blobs.Count > 0) RetryWhileInUse(() => uses = CountUses());
 
+            // The largest file first: only the file with the weights can be in use for a longer time, and if it stays, the model is still complete.
+            foreach (var blob in blobs.Where(b => uses.GetValueOrDefault(b) < 2 && File.Exists(b)).OrderByDescending(b => new FileInfo(b).Length))
+            {
+                try { RetryWhileInUse(() => File.Delete(blob)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"The deletion of '{modelName}' is not complete, because a file cannot be deleted. {ex.Message} Delete the model again later.", ex);
+                }
+            }
             RetryWhileInUse(() => File.Delete(manifestPath));
             CleanupEmptyParents(Path.GetDirectoryName(manifestPath), ManifestsDir);
-            foreach (var blob in blobs)
-            {
-                if (uses.GetValueOrDefault(blob) > 1) continue;
-                try { File.Delete(blob); } catch { }
-            }
             return true;
         }
     }
