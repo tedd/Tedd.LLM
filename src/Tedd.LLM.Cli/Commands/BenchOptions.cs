@@ -18,6 +18,8 @@ internal sealed record BenchOptions
     public int? GpuLayers { get; private set; }
     /// <summary>The number of prompt tokens in one pass.</summary>
     public int PassTokens { get; private set; } = int.MaxValue;
+    /// <summary>The end of the pass that starts at the prompt token <paramref name="start"/>.</summary>
+    public int GetPassEnd(int start) => start + Math.Min(PassTokens, PromptTokens - start);
     public bool? RepackWeights { get; private set; }
     public bool Json { get; private set; }
     public KvCacheArguments KvCache { get; } = new();

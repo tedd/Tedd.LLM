@@ -272,6 +272,14 @@ public static class OllamaCommandHandler
             activeModel = next;
         }
 
+        // The memory is possibly not sufficient for two copies of one model.
+        void Reload()
+        {
+            var model = activeModel.Entry;
+            activeModel.Dispose();
+            activeModel = LoadModel(model);
+        }
+
         Console.Error.WriteLine($"Running {activeModel.Entry.Name} ({activeModel.PlacementDescription}, ctx={activeModel.ContextLength})");
         Console.Error.WriteLine("Send a message (/? for help, /bye to exit)");
 
@@ -303,7 +311,7 @@ public static class OllamaCommandHandler
                         {
                             try
                             {
-                                Activate(activeModel.Entry);
+                                Reload();
                                 Console.Error.WriteLine($"Loaded the model again ({activeModel.PlacementDescription}, ctx={activeModel.ContextLength})");
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -314,6 +322,7 @@ public static class OllamaCommandHandler
                                     if (previous.TryGetValue(name, out var value)) samplingArgs.Parameters[name] = value;
                                 }
                                 Console.Error.WriteLine($"Error: cannot load the model with this parameter. {ex.Message}");
+                                Reload();
                             }
                         }
                         activeSampling = samplingPreset.CreateFor(activeModel);
@@ -351,6 +360,8 @@ public static class OllamaCommandHandler
                             Console.Error.WriteLine($"Created new model '{saveName}'");
                             if (mf.Parameters.Count > 0)
                                 Console.Error.WriteLine($"Saved parameters: {string.Join(", ", mf.Parameters.SelectMany(p => p.Value.Select(v => $"{p.Key} {v}")))}");
+                            if ((ctxSize ?? threads ?? gpuLayers) != null)
+                                Console.Error.WriteLine("The options -c, -t and -ngl are not saved. To save such a value, set the parameter num_ctx, num_thread or num_gpu.");
                             if (activeSampling.JsonFormat || activeSampling.JsonSchemaText != null || activeSampling.GrammarText != null || think != null)
                                 Console.Error.WriteLine("The output format, the grammar and the thinking mode are not a part of a model, thus they are not saved.");
                         }

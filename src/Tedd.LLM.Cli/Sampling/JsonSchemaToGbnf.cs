@@ -159,11 +159,14 @@ public static class JsonSchemaToGbnf
             _ => "value"
         };
 
+        // Each count makes copies of the item in the grammar, thus a large one could use all memory. As llama.cpp, drop a larger maximum and refuse a larger minimum.
+        private const int MaxCopies = 2000;
+
         // An error is better than a list without its limit. A number such as 5.0 is an integer in JSON Schema.
-        private static int? GetCount(JsonElement node, string keyword)
+        private static double? GetCount(JsonElement node, string keyword)
         {
             if (!node.TryGetProperty(keyword, out var el)) return null;
-            if (el.ValueKind == JsonValueKind.Number && el.GetDouble() is >= 0 and <= int.MaxValue and var count && count == Math.Truncate(count)) return (int)count;
+            if (el.ValueKind == JsonValueKind.Number && el.GetDouble() is >= 0 and var count && count == Math.Truncate(count)) return count;
             throw new ArgumentException($"JSON schema: {keyword} must be a non-negative integer");
         }
 
@@ -173,8 +176,8 @@ public static class JsonSchemaToGbnf
                 ? Visit(itemsProp, nameHint + "-item")
                 : "value";
 
-            var minItems = GetCount(node, "minItems") ?? 0;
-            var maxItems = GetCount(node, "maxItems") ?? -1;
+            var minItems = GetCount(node, "minItems") is { } min ? min <= MaxCopies ? (int)min : throw new ArgumentException($"JSON schema: minItems must not be more than {MaxCopies}") : 0;
+            var maxItems = GetCount(node, "maxItems") is <= MaxCopies and var max ? (int)max : -1;
 
             var ruleName = AllocRule(nameHint + "-arr");
             if (minItems == 0 && maxItems < 0)

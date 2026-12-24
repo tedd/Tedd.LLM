@@ -368,7 +368,7 @@ public sealed class ApiServer : IAsyncDisposable
                 effectiveSampling.StopSequences.Add(s);
         }
 
-        var fitted = PromptLimit.FitPrompt(loaded, formattedPrompt, contextIds, CanChangePrompt(root));
+        var fitted = PromptLimit.FitPrompt(loaded, formattedPrompt, contextIds, GetBool(root, "truncate", true) && GetBool(root, "shift", true));
         Report(fitted);
         var genReq = new GenerationRequest
         {
@@ -503,7 +503,7 @@ public sealed class ApiServer : IAsyncDisposable
             systemPrompt: loaded.Entry.SystemPrompt,
             customTemplate: loaded.Entry.Template,
             think: think,
-            toolsPromptJson: toolsJson), effectiveSampling.MaxTokens, CanChangePrompt(root));
+            toolsPromptJson: toolsJson), effectiveSampling.MaxTokens, GetBool(root, "truncate", true), GetBool(root, "shift", true));
         Report(fitted);
 
         var detected = ChatTemplateEngine.Detect(loaded.Weights);
@@ -1182,9 +1182,6 @@ public sealed class ApiServer : IAsyncDisposable
 
     /// <summary>Sampling values of a request that contains none.</summary>
     private SamplingParams CreateDefaultSampling(LoadedModel loaded) => SamplingPreset.CreateFor(loaded);
-
-    /// <summary>The fields truncate and shift of Ollama: with the value false, a prompt that is too long is an error.</summary>
-    private static bool CanChangePrompt(JsonElement root) => GetBool(root, "truncate", true) && GetBool(root, "shift", true);
 
     private void Report(FittedPrompt prompt)
     {

@@ -83,7 +83,7 @@ tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
 
 On the CPU, text that repeats a part of the prompt or the reply (JSON, code edits, quotes) is decoded several tokens at a time (speculative decoding by n-gram lookup). Phrases that are frequent in earlier replies of the loaded model help, too: a server with `qwen3:0.6b` decoded 100 different prompts 1.15 times as fast with them. Earlier replies change only the time of a reply, never its text: the output is bit-identical to normal decoding for every sampler. At most 2 MB of phrases are kept, until the model is unloaded, and prompts are not a part of them. Use `--no-lookup` with `run`, `serve`, `server` or the llama-cli flags to turn all this off. It is not used with GPU layers. Models with recurrent layers (`qwen35`, `lfm2`) need memory for a second copy of their recurrent state (27 MB for `qwen3.5:0.8b`).
 
-For Gemma 4 on the CPU, a small draft model can predict the next tokens of any text. The large model checks several of them in one pass, thus the output is also bit-identical. `gemma4:e4b` decoded ten test prompts 1.7 to 2.0 times as fast with it, depending on the load of the computer (1.2 times for a story, 3 times for code; 16 threads). The models of the Ollama library can contain a draft model: `tedd-llm pull gemma4:e4b` gets it, and it is then used automatically. It needs about 150 MB of private memory. For a GGUF file, name the file of the draft model with `-md <draft.gguf>`, or with the line `DRAFT <draft.gguf>` in a Modelfile. Use `--no-draft`, or the parameter `draft_num_predict 0`, to turn it off. The n-gram lookup is not used together with a draft model.
+For Gemma 4 on the CPU, a small draft model can predict the next tokens of any text. The large model checks several of them in one pass, thus the output is also bit-identical. `gemma4:e4b` decoded ten test prompts 1.7 to 2.0 times as fast with it, depending on the load of the computer (1.2 times for a story, 3 times for code; 16 threads). The models of the Ollama library can contain a draft model: `tedd-llm pull gemma4:e4b` gets it, and it is then used automatically. It needs about 150 MB of private memory. For a GGUF file, name the file of the draft model with `-md <draft.gguf>`, or with the line `DRAFT <draft.gguf>` in a Modelfile. Use `--no-draft`, or `PARAMETER draft_num_predict 0` in a Modelfile, to turn it off. The n-gram lookup is not used together with a draft model.
 
 On the CPU, the engine computes only the logits that the sampler can use: the best tokens for greedy or top-k sampling, or the tokens that a grammar permits. These logits are bit-identical to those of the complete output layer. A small copy of the output matrix (13 to 72 MB for the models above) finds the candidates by an estimate with a margin of 6 standard deviations. Thus a missing candidate is very improbable, but not impossible. Use `--no-logit-selection` to compute all logits. The engine also does this without top-k and with Mirostat.
 
@@ -138,7 +138,7 @@ With and without a preset, Tedd.LLM takes each sampling value from the first of 
 
 1. The HTTP request. The `/v1/*` endpoints also accept the sampling fields of `/completion`, such as `top_k` and `repeat_last_n`.
 2. The command-line options, such as `--temp` and `-n`. For `serve` and `server`, they are the defaults for all requests. A request with a negative token limit, such as `num_predict` -1, does not remove the limit of `-n`. In a chat with `run`, `/set` replaces the options.
-3. The Modelfile of a stored model. A pulled model can also contain such values, and a model that you create `FROM` another stored model inherits them. `tedd-llm show <model> --parameters` shows them all. `/save <model>` in a chat stores the values of the options and of `/set` in a new model.
+3. The Modelfile of a stored model. A pulled model can also contain such values, and a model that you create `FROM` another stored model inherits them. `tedd-llm show <model> --parameters` shows them all. `/save <model>` in a chat stores the values of the sampling options and of `/set` in a new model, but not those of `-c`, `-t` and `-ngl`.
 4. The GGUF file (`general.sampling.*`). For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. With `--compat llama.cpp`, Tedd.LLM ignores `typ_p`, `penalty_present`, and `penalty_freq`, because llama.cpp does not read them.
 5. The defaults. The table above shows those that a preset changes. The others are the same with and without a preset, for example temperature 0.8 and `top_k` 40.
 
@@ -210,7 +210,7 @@ For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash
 | Random generator (the same seed gives different text) | xoshiro256** | MT19937 | MT19937 |
 | Context length | model length, maximum 4,096 | model length, less if the memory is not sufficient | 4,096, 32,768, or 262,144, by VRAM, maximum the model length |
 | Prompt longer than the context, with `/api/*` and `run` | the oldest messages of a chat are removed; if one prompt is too long, its first tokens and its end are used | – | the same; some models give an error |
-| Prompt longer than the context, with `/v1/*`, `/completion`, `/infill`, and the llama-cli options | error | error; `/infill` always shortens the text | the same as with `/api/*` |
+| Prompt longer than the context, with `/v1/*`, `/completion`, `/infill`, and the llama-cli options | error; `/infill` uses the text near the gap | error; `/infill` always shortens the text | the same as with `/api/*` |
 | Space for the reply after the removal of messages | `num_predict`, or a quarter of the context, maximum half of it | – | none |
 | Output reaches the context length | stops | stops | discards older tokens and continues; stops with some models, such as Qwen3.5 |
 | Context of the `tg` test in `bench` | the prompt of the `pp` test | empty (`-d` sets a length) | – |
@@ -218,7 +218,7 @@ For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash
 | Prompt that starts with the text of the BOS token | one BOS token | two in a prompt without a chat template | two in a prompt without a chat template |
 | `/save` in a chat | stores the system prompt, the template, and the parameters | – | stores also the messages |
 
-In a chat, Tedd.LLM removes several messages at a time. The next turns then start with the same text, and the server can use its prompt cache. To get an error in `/api/generate` and `/api/chat` instead of a shorter prompt, set the field `truncate` or `shift` to `false`.
+In a chat, Tedd.LLM removes several messages at a time. The next turns then start with the same text, and the server can use its prompt cache. To get an error in `/api/generate` and `/api/chat` instead of a shorter prompt, set the field `truncate` to `false`. The value `false` for `shift` prevents only the cut of one long prompt.
 
 Tedd.LLM reads the RoPE scaling of a GGUF file: the factors of Llama 3.1 to 3.3, linear scaling, and YaRN. A model with LongRoPE tables gives an error.
 

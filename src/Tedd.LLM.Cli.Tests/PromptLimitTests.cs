@@ -85,6 +85,7 @@ public sealed class PromptLimitTests
         Assert.Equal(7, Fit(20, 56).RemovedMessages); // 57 free tokens would be necessary, thus one step of 64 goes.
         Assert.Equal(7, Fit(19, 1000).RemovedMessages); // The reply gets at most half of the context.
         Assert.Equal((241, 1, 0), (Fit(2, -1, 240).Tokens.Length, Fit(2, -1, 240).RemovedMessages, Fit(2, -1, 240).CutTokens)); // The last message always stays.
+        Assert.Equal((191, 1), (Fit(4, -1, 170).Tokens.Length, Fit(4, -1, 170).RemovedMessages)); // A complete step is not possible, thus only the necessary part goes.
         var cut = Fit(3, -1, 300);
         Assert.Equal((2, 131, 301 - 131), (cut.RemovedMessages, cut.Tokens.Length, cut.CutTokens)); // 256 - (256 - 5) / 2
         Assert.Equal(251, Fit(25, 100, truncate: false).Tokens.Length);
@@ -167,11 +168,27 @@ public sealed class PromptLimitTests
                 foreach (var option in new[] { "truncate", "shift" })
                 {
                     (status, var type, text) = await PostAsync(servers[0], endpoint, Body(path, stream, (field, value), (option, false)));
+                    if (option == "shift" && ReferenceEquals(value, chat))
+                    {
+                        Assert.Equal(HttpStatusCode.OK, status); // As in Ollama, shift has no effect on the removal of messages.
+                        continue;
+                    }
                     Assert.Equal((HttpStatusCode.BadRequest, "application/json"), (status, type));
                     using var error = JsonDocument.Parse(text);
                     Assert.Matches(@"^request \([0-9]+ tokens\) exceeds the available context size \(128 tokens\), try increasing it$", error.RootElement.GetProperty("error").GetString());
                 }
             }
+        }
+    });
+
+    // A sum of the cache sizes had an overflow for such a context, and the first request did not end.
+    [Fact]
+    public Task AVeryLargeContextDoesNotStopTheServer() => WithServersAsync([[]], async (path, servers) =>
+    {
+        for (var i = 0; i < 2; i++)
+        {
+            var (status, _, _) = await PostAsync(servers[0], "/api/generate", Body(path, false, ("prompt", "ab"), ("options", new { num_ctx = 1e10, num_predict = 2 }))).WaitAsync(TimeSpan.FromMinutes(1));
+            Assert.Equal(HttpStatusCode.OK, status);
         }
     });
 

@@ -65,9 +65,9 @@ public static class BenchCommandHandler
                 var sw = Stopwatch.StartNew();
                 for (var start = 0; start < nPrompt;)
                 {
-                    var count = Math.Min(options.PassTokens, nPrompt - start);
-                    loaded.Engine.ForwardTokens(seq, promptTokens.AsSpan(start, count), logits, computeLogits: start + count == nPrompt);
-                    start += count;
+                    var end = options.GetPassEnd(start);
+                    loaded.Engine.ForwardTokens(seq, promptTokens.AsSpan(start, end - start), logits, computeLogits: end == nPrompt);
+                    start = end;
                 }
                 sw.Stop();
                 if (r >= warmup) ppRates.Add(nPrompt / sw.Elapsed.TotalSeconds);

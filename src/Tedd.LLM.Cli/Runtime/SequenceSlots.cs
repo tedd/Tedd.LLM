@@ -198,10 +198,10 @@ internal sealed class SequenceSlots : IDisposable
     /// count too, thus <see cref="SequenceSlot.Cached"/> does not give the size. A cache starts with memory for 256 tokens and grows to at most twice its content, but it keeps its memory when a
     /// short prompt replaces a long one.
     /// </summary>
-    public bool NeedsTrim => SumOfIdle(s => s.TokenCount) > _maxIdleTokens || SumOfIdle(Capacity) > 2 * _maxIdleTokens ||
+    public bool NeedsTrim => SumOfIdle(s => s.TokenCount) > _maxIdleTokens || SumOfIdle(Capacity) > 2L * _maxIdleTokens ||
         (_recurrent && _slots.Where(s => !s.InUse).SelectMany(s => s.States).Distinct().Sum(s => s.SizeInBytes) > 2 * MaxStateBytes);
 
-    private int SumOfIdle(Func<LlmSequenceState, int> size) => _slots.Sum(s => !s.InUse && s.Sequence is { } sequence ? size(sequence) : 0);
+    private long SumOfIdle(Func<LlmSequenceState, int> size) => _slots.Sum(s => !s.InUse && s.Sequence is { } sequence ? (long)size(sequence) : 0);
 
     /// <summary>Tokens for which a sequence has memory. The GPU backend has the memory of its sequences, thus this is 0 for them.</summary>
     private static int Capacity(LlmSequenceState sequence) => sequence.KvLayers.Max(l => l?.CapacityTokens ?? 0);

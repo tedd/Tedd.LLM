@@ -70,6 +70,18 @@ public sealed class BenchOptionsTests
     }
 
     [Theory]
+    [InlineData("-p 8", "8")]
+    [InlineData("-p 8 -b 2048 -ub 3", "3 6 8")]
+    [InlineData("-p 8 -b 4 -ub 512", "4 8")]
+    public void TheSmallerSizeEndsAPass(string args, string ends)
+    {
+        var options = Parse("-m x.gguf " + args);
+        var passes = new List<int> { options.GetPassEnd(0) };
+        while (passes[^1] < 8) passes.Add(options.GetPassEnd(passes[^1]));
+        Assert.Equal(ends, string.Join(' ', passes));
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("-b 2048 -ub 3")]
     [InlineData("-ub 1")]

@@ -125,7 +125,7 @@ public sealed class SamplerRulesTests
         }
         Assert.Equal(Tokens(2, 1f), Tokens(3, 1f));
         Assert.NotEqual(Tokens(2, 1f), Tokens(1, 1f));
-        Assert.Equal(Tokens(0, 0f), Tokens(-1, 0f));
+        Assert.Equal(Tokens(0, 1f), Tokens(-1, 1f));
     });
 
     [Fact]
@@ -162,9 +162,22 @@ public sealed class SamplerRulesTests
     }
 
     [Theory]
+    [InlineData("2001")]
+    [InlineData("2147483647")]
+    [InlineData("9007199254740991")]
+    [InlineData("1e300")]
+    public void ALargeMaximumIsNoLimit(string max)
+    {
+        string Convert(string counts) => JsonSchemaToGbnf.Convert($$"""{"type":"array","items":{"type":"boolean"}{{counts}}}""");
+        Assert.Equal(Convert(""), Convert($",\"maxItems\":{max}"));
+        Assert.Equal(Convert(",\"minItems\":2"), Convert($",\"minItems\":2,\"maxItems\":{max}"));
+        Assert.Contains("minItems", Assert.Throws<ArgumentException>(() => Convert($",\"minItems\":{max}")).Message);
+    }
+
+    [Theory]
     [InlineData("1.5")]
     [InlineData("-1")]
     [InlineData("\"2\"")]
-    [InlineData("1e300")]
+    [InlineData("-1e300")]
     public void AnotherCountIsAnError(string count) => Assert.Contains("maxItems", Assert.Throws<ArgumentException>(() => JsonSchemaToGbnf.Convert($$"""{"type":"array","maxItems":{{count}}}""")).Message);
 }

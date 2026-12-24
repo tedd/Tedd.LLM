@@ -301,10 +301,10 @@ public static class LlamaCliHandler
                    --min-p <f>                Min-P sampling (default: 0.05)
                    --typical-p <f>            Locally typical sampling (default: 1.0)
                    --repeat-penalty <f>       Repetition penalty (default: 1.1)
-                   --repeat-last-n <n>        Penalty lookback window (default: 64)
+                   --repeat-last-n <n>        Penalty lookback window (default: 64, 0 = off, negative = context)
                    --presence-penalty <f>     OpenAI presence penalty (default: 0.0)
                    --frequency-penalty <f>    OpenAI frequency penalty (default: 0.0)
-                   --mirostat <0|2>           Mirostat v2 sampling
+                   --mirostat <0|1|2>         Mirostat sampling, version 1 or 2
               -r,  --reverse-prompt <str>     Stop sequence (repeatable)
                    --grammar <gbnf>           GBNF grammar constraint
                    --grammar-file <path>      Load GBNF grammar from file

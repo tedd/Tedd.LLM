@@ -38,7 +38,8 @@ internal static class PromptLimit
     /// <param name="format">Makes the prompt of the messages that stay.</param>
     /// <param name="maxTokens">The token limit of the reply, or a negative number.</param>
     /// <param name="truncate">False: throw an exception instead of a change.</param>
-    public static FittedPrompt FitChat(LoadedModel model, IReadOnlyList<ChatMessage> messages, Func<IReadOnlyList<ChatMessage>, string> format, int maxTokens, bool truncate = true)
+    /// <param name="cut">False: throw an exception if the last message alone is too long.</param>
+    public static FittedPrompt FitChat(LoadedModel model, IReadOnlyList<ChatMessage> messages, Func<IReadOnlyList<ChatMessage>, string> format, int maxTokens, bool truncate = true, bool cut = true)
     {
         int context = model.Engine.MaxContextTokens, step = context / 4;
         IReadOnlyList<ChatMessage> From(int start) => start == 0 ? messages : [.. messages.Where((m, i) => i >= start || IsSystem(m))];
@@ -51,18 +52,23 @@ internal static class PromptLimit
         if (truncate && messages.Count > 1 && tokens.Length + reserve > context)
         {
             // Remove a multiple of a step. Thus the prompts of the next turns start with the same message, and the KV cache stays usable.
-            var target = tokens.Length - (tokens.Length + reserve - context + step - 1) / step * step;
-            int low = 1, high = messages.Count - 1;
-            while (low < high)
+            // If the last messages are too long for this, remove only what the reply needs. If they are too long for that also, the reply gets the space of all old messages.
+            var length = tokens.Length;
+            foreach (var target in new[] { length - (length + reserve - context + step - 1) / step * step, context - reserve })
             {
-                var middle = (low + high) / 2;
-                if (Tokens(middle).Length <= target) high = middle;
-                else low = middle + 1;
+                int low = 1, high = messages.Count - 1;
+                while (low < high)
+                {
+                    var middle = (low + high) / 2;
+                    if (Tokens(middle).Length <= target) high = middle;
+                    else low = middle + 1;
+                }
+                tokens = Tokens(high);
+                removed = messages.Count - From(high).Count;
+                if (tokens.Length <= target) break;
             }
-            tokens = Tokens(high);
-            removed = messages.Count - From(high).Count;
         }
-        return Fit(model, tokens, removed, truncate);
+        return Fit(model, tokens, removed, truncate && cut);
     }
 
     private static bool IsSystem(ChatMessage message) => string.Equals(message.Role?.Trim(), "system", StringComparison.OrdinalIgnoreCase);
