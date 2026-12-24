@@ -389,7 +389,7 @@ public sealed class MultiTokenPredictionTests
         using var engine = CreateEngine(weights, kv: kv, repack: repack);
         var vocab = weights.Params.VocabSize;
         var rng = new Random(5);
-        int drafted = 0, accepted = 0;
+        int drafted = 0, accepted = 0, lookups = 0;
         for (var run = 0; run < 16; run++)
         {
             var prompt = RandomTokens(weights, rng.Next(1, 70), rng);
@@ -410,8 +410,9 @@ public sealed class MultiTokenPredictionTests
             var decoder = new SpeculativeDecoder(engine, actual, prompt, first);
             for (var step = 0; step < steps; step++)
             {
-                // The caller accepts most of the drafts. A grammar can limit its choice.
-                var token = decoder.Pending.Length > 0 && rng.Next(5) != 0 ? decoder.Pending[0] : rng.Next(4, vocab);
+                // The caller accepts most of the drafts, or repeats the prompt. A grammar can limit its choice.
+                if (decoder.Pending.Length > 0 && !decoder.UsesModel) lookups++;
+                var token = run % 4 == 3 ? prompt[step % prompt.Length] : decoder.Pending.Length > 0 && rng.Next(5) != 0 ? decoder.Pending[0] : rng.Next(4, vocab);
                 int[] next = rng.Next(4) == 0 ? [rng.Next(4, vocab), rng.Next(4, vocab)] : [];
                 plain.ForwardTokens(expected, [token], logits);
                 engine.ForwardTokens(single, [token], unused);
@@ -436,8 +437,29 @@ public sealed class MultiTokenPredictionTests
             }
         }
         Assert.InRange(accepted, 100, drafted - 100); // Both outcomes of a draft occurred.
+        Assert.InRange(lookups, 30, accepted);
         Assert.Equal(size > 64, weights.OutputSketches?.IsComplete == true);
     }, vocab: size);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheLookupMustBeSureBesideTheBlock(bool prediction) => WithModel("qwen35-mtp", GgmlType.F32, weights =>
+    {
+        using var engine = CreateEngine(weights, prediction);
+        engine.DraftCost.Fixed = 0.001f;
+        int[] text = [.. Enumerable.Range(5, 20)], prompt = [.. text, 40, .. text[..2]];
+        using var seq = engine.CreateSequence();
+        var logits = new float[weights.Params.VocabSize];
+        engine.ForwardTokens(seq, prompt, logits);
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
+        decoder.Advance(text[2], 20);
+        if (prediction) Assert.True(decoder.UsesModel || decoder.Pending.IsEmpty); // The text has repeated only three tokens.
+        else Assert.Equal(text[3..9], decoder.Pending);
+        for (var i = 3; i < 13; i++) decoder.Advance(text[i], 20);
+        Assert.False(decoder.UsesModel);
+        Assert.Equal(text[13..16], decoder.Pending); // The pass of the token 9 had six drafts.
+    });
 
     [Theory]
     [InlineData("nextn.eh_proj")]

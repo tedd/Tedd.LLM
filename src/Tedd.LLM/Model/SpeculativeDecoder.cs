@@ -1,5 +1,5 @@
 // Purpose: decode several tokens per pass over the weights when the next tokens are predictable, with exactly the results of token-by-token decoding.
-// Responsibilities: append the drafts of a draft model or of NgramDrafter to the next token, hand out the logits position by position, and remove tokens that the caller did
+// Responsibilities: append the drafts of NgramDrafter or of a draft model to the next token, hand out the logits position by position, and remove tokens that the caller did
 // not choose.
 // Design intent: the caller always chooses the token itself from the logits, so every sampler, grammar and penalty works unchanged and a wrong draft costs time only.
 using System.Diagnostics;
@@ -7,7 +7,7 @@ using System.Diagnostics;
 namespace Tedd.LLM.Model;
 
 /// <summary>
-/// Speculative decoding for one sequence, with the draft model of the engine or, without one, by n-gram lookup. Use it like <see cref="LlmEngine.ForwardTokens"/> with one
+/// Speculative decoding for one sequence, by n-gram lookup and with the draft model of the engine, if it has one. Use it like <see cref="LlmEngine.ForwardTokens"/> with one
 /// token per call. The logits have the same bits, because <see cref="LlmEngine.ForwardTokensAllLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float})"/> has the bits of
 /// single-token decode.
 /// </summary>
@@ -15,7 +15,7 @@ public sealed class SpeculativeDecoder
 {
     private readonly LlmEngine _engine;
     private readonly LlmSequenceState _seq;
-    private readonly NgramDrafter _drafter; // Null with a draft model
+    private readonly NgramDrafter _drafter; // Null without lookup
     private readonly int _vocab;
     private readonly int[] _batch = new int[LlmEngine.MaxAllLogitsTokens];
     private readonly float[] _singleLogits;
@@ -26,14 +26,15 @@ public sealed class SpeculativeDecoder
     private int _position;    // The last token of _batch that the caller chose.
     private RecurrentLog _log; // With recurrent layers: from the first pass with drafts until the sequence must have its normal state again.
 
-    // The drafts of the last passes, for a draft model: the sum of their estimated probabilities, and the number of them that the caller chose
+    // The drafts of the draft model in the last passes: the sum of their estimated probabilities, and the number of them that the caller chose
     private float _expected, _chosen;
+    private bool _usesModel; // The drafts of the last pass are from the draft model.
 
     /// <summary>
     /// Continue <paramref name="seq"/>, which contains <paramref name="context"/>. <paramref name="logits"/> has the logits after the last context token; the decoder
-    /// overwrites it.
+    /// overwrites it. Without <paramref name="lookup"/>, only a draft model gives drafts.
     /// </summary>
-    public SpeculativeDecoder(LlmEngine engine, LlmSequenceState seq, ReadOnlySpan<int> context, float[] logits)
+    public SpeculativeDecoder(LlmEngine engine, LlmSequenceState seq, ReadOnlySpan<int> context, float[] logits, bool lookup = true)
     {
         if (!IsSupported(engine))
             throw new NotSupportedException("Speculative decoding needs a CPU model.");
@@ -41,7 +42,7 @@ public sealed class SpeculativeDecoder
         _seq = seq;
         _vocab = engine.Weights.Params.VocabSize;
         _singleLogits = _logits = logits;
-        if (!engine.HasDraftModel) _drafter = new NgramDrafter(context, engine.SharedNgrams);
+        if (lookup) _drafter = new NgramDrafter(context, engine.SharedNgrams);
     }
 
     /// <summary>False with GPU layers, where one more token is not cheap.</summary>
@@ -52,6 +53,9 @@ public sealed class SpeculativeDecoder
 
     /// <summary>Drafts of the last pass that the caller has not chosen yet, for tests.</summary>
     internal ReadOnlySpan<int> Pending => _batch.AsSpan(_position, _batchLength - _position)[(_batchLength > 0 ? 1 : 0)..];
+
+    /// <summary>True if the last pass got its drafts from the draft model, for tests.</summary>
+    internal bool UsesModel => _usesModel && _batchLength > 1;
 
     /// <summary>Tokens that the recurrent state of the sequence does not contain yet, for tests.</summary>
     internal int TokensInLog => _log?.Count ?? 0;
@@ -79,9 +83,12 @@ public sealed class SpeculativeDecoder
         var accepted = selection.TopCount == 0 ? selection.Tokens.Span : default;
         var space = Math.Min(_engine.MaxContextTokens - _seq.TokenCount, RecurrentLog.Capacity - (_log?.Count ?? 0));
         var drafts = _batch.AsSpan(1, Math.Clamp(Math.Min(remaining, space) - 1, 0, _batch.Length - 1));
-        var drafted = _drafter == null ? DraftWithModel(token, accepted, drafts) : _drafter.Draft(drafts, _engine.DraftCost.LookupTime);
+        // The lookup needs no time. But if there is a draft model, it is better for text that does not certainly repeat.
+        var drafted = _drafter?.Draft(drafts, _engine.DraftCost.LookupTime, onlySure: _engine.HasDraftModel) ?? 0;
         // The caller cannot choose a draft that the grammar rejects.
         if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
+        _usesModel = drafted == 0 && _engine.HasDraftModel;
+        if (_usesModel) drafted = DraftWithModel(token, accepted, drafts);
         // The logits after an end-of-generation token are never used.
         for (var i = 1; i <= drafted; i++)
             if (_engine.Weights.Tokenizer.IsEndOfGeneration(_batch[i])) drafted = i - 1;
@@ -133,7 +140,7 @@ public sealed class SpeculativeDecoder
         {
             _position++;
             AcceptedTokens++;
-            _chosen++;
+            if (_usesModel) _chosen++;
             return true;
         }
 

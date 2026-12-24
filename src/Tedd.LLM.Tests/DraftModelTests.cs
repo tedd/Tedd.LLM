@@ -371,14 +371,15 @@ public sealed class DraftModelTests
     {
         using var engine = CreateEngine(weights, draft);
         engine.DraftCost.Fixed = 0.3f;
-        SpeculativeDecoder Start(LlmSequenceState seq)
+        SpeculativeDecoder Start(LlmSequenceState seq, bool lookup = false)
         {
             var logits = new float[weights.Params.VocabSize];
             engine.ForwardTokens(seq, [5, 6, 7], logits);
-            return new SpeculativeDecoder(engine, seq, [5, 6, 7], logits);
+            return new SpeculativeDecoder(engine, seq, [5, 6, 7], logits, lookup);
         }
         using var first = engine.CreateSequence();
         using var second = engine.CreateSequence();
+        using var third = engine.CreateSequence();
         var decoder = Start(first);
         int Drafts(int tokens, bool choose)
         {
@@ -401,6 +402,13 @@ public sealed class DraftModelTests
         decoder = Start(second);
         Assert.InRange(Drafts(80, choose: true), 39, 41);
         Assert.InRange(Drafts(45, choose: false), 15, 35);
+
+        // Good drafts of the lookup are no evidence for the draft model.
+        decoder = Start(third, lookup: true);
+        for (var i = 0; i < 80; i++) decoder.Advance(33, 7, accepted: [33]);
+        Assert.InRange(decoder.AcceptedTokens, 60, 79);
+        Assert.False(decoder.UsesModel);
+        Assert.InRange(Drafts(45, choose: false), 4, 14);
     });
 
     [Fact]
@@ -410,15 +418,15 @@ public sealed class DraftModelTests
         var logits = new float[weights.Params.VocabSize];
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(seq, [5, 6, 7], logits);
-        engine.DraftCost.Fixed = 0.7f;
-        var decoder = new SpeculativeDecoder(engine, seq, [5, 6, 7], logits);
+        engine.DraftCost.Fixed = 0.9f;
+        var decoder = new SpeculativeDecoder(engine, seq, [5, 6, 7], logits, lookup: false);
         var stepCost = engine.DraftCost.StepCost;
         for (var i = 0; i < 20; i++) decoder.Advance(5 + i % 3, 20 - i);
         Assert.Equal(0, decoder.DraftedTokens);
         Assert.Equal(23, seq.TokenCount);
         Assert.Equal(stepCost, engine.DraftCost.StepCost); // The draft model did not run.
         engine.DraftCost.Fixed = 0f;
-        decoder = new SpeculativeDecoder(engine, seq, [5, 6, 7], logits);
+        decoder = new SpeculativeDecoder(engine, seq, [5, 6, 7], logits, lookup: false);
         for (var i = 0; i < 20; i++) decoder.Advance(5 + i % 3, 20 - i);
         Assert.InRange(decoder.DraftedTokens, 1, 120);
         Assert.NotEqual(stepCost, engine.DraftCost.StepCost);

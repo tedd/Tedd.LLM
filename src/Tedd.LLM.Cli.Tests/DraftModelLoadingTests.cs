@@ -7,6 +7,7 @@ using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Model;
 using Tedd.LLM.Tests;
 using Xunit;
 
@@ -98,7 +99,7 @@ public sealed class DraftModelLoadingTests
         Assert.True(model.Engine.HasDraftModel);
         Assert.Equal(hasBlock, model.Engine.DraftModel == null);
         Assert.EndsWith(hasBlock ? " + multi-token prediction" : " + draft model", model.PlacementDescription);
-        int[] drafted = [0, 0], accepted = [0, 0]; // Without and with the option for the n-gram lookup, which has no effect on a draft model.
+        int[] drafted = [0, 0], accepted = [0, 0]; // Without and with the n-gram lookup
         for (var turn = 0; turn < 8; turn++)
         {
             int[] Prompt(int i) => Letters(i, 10 + 5 * turn); // Each prompt continues an earlier one, thus it uses its cache.
@@ -117,6 +118,24 @@ public sealed class DraftModelLoadingTests
         }
         Assert.DoesNotContain(0, drafted);
         if (count == 1) Assert.InRange(accepted.Sum(), 1, drafted.Sum() - 1); // More generations have few drafts, perhaps without a correct one.
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task TheOptionForTheLookupAlsoAppliesWithADraftModel(bool hasBlock) => WithFilesAsync(async (store, dir) =>
+    {
+        using var model = Load(AddModel(store, dir, hasBlock));
+        async Task<bool> LearnsTheText(bool lookup)
+        {
+            var result = await GenerateAsync(model, Letters(1, 10), LookupDecodingTests.CreateSampling("greedy", 1), lookup);
+            Assert.True(result.GeneratedTokens.Length > 1);
+            var context = new NgramContext();
+            context.Push(result.GeneratedTokens[0]);
+            return model.Engine.SharedNgrams.TryPredict(context, out _, out _, out _);
+        }
+        Assert.False(await LearnsTheText(lookup: false));
+        Assert.True(await LearnsTheText(lookup: true));
     });
 
     [Fact]

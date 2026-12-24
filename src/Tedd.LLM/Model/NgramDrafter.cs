@@ -14,6 +14,10 @@ public sealed class NgramDrafter
     // Weight of the newest observation in the acceptance estimate of its class.
     private const float LearningRate = 0.11f;
 
+    // The limits for "onlySure": the probability of the first token, and the average number of tokens that the pass must give. Recorded drafts of a draft model showed that
+    // these values are good, but the speed changes only a little with them.
+    private const float SureAcceptance = 0.8f, SureTokens = 3f;
+
     // Acceptance probability before the first observation. Rows: certainty of the continuation (seen once, seen more often without an exception, more than half,
     // other). Columns: length of the run of correct predictions before it (0, 1-3, 4-7, 8 and more).
     private static ReadOnlySpan<float> InitialAcceptance =>
@@ -68,9 +72,10 @@ public sealed class NgramDrafter
 
     /// <summary>
     /// Write the probable next tokens to <paramref name="draft"/> and return their number. <paramref name="cost"/> is the time that one more token adds to a pass,
-    /// relative to a pass with one token. A token is added while it increases the expected number of accepted tokens per time.
+    /// relative to a pass with one token. A token is added while it increases the expected number of accepted tokens per time. With <paramref name="onlySure"/>, the
+    /// result is 0 if the drafts of a draft model are probably better.
     /// </summary>
-    public int Draft(Span<int> draft, float cost)
+    public int Draft(Span<int> draft, float cost, bool onlySure = false)
     {
         var context = _context;
         var run = _correctRun;
@@ -79,13 +84,13 @@ public sealed class NgramDrafter
         while (count < draft.Length && TryPredict(context, run, out var predicted))
         {
             probability *= predicted.Acceptance;
-            if (probability * (1f + cost * count) <= Margin * cost * expectedTokens) break;
+            if (probability * (1f + cost * count) <= Margin * cost * expectedTokens || onlySure && count == 0 && probability < SureAcceptance) break;
             draft[count++] = predicted.Token;
             expectedTokens += probability;
             context.Push(predicted.Token);
             run++;
         }
-        return count;
+        return onlySure && expectedTokens < SureTokens ? 0 : count;
     }
 
     // The longest known context in the text of the sequence decides, unless the texts of the model give a more probable token.

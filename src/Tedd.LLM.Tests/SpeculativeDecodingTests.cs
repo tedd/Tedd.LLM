@@ -60,6 +60,37 @@ public sealed class NgramDrafterTests
     }
 
     [Fact]
+    public void GivesOnlySureDraftsBesideADraftModel()
+    {
+        static int[] Sure(NgramDrafter drafter, int length = 6, float cost = LowCost)
+        {
+            var buffer = new int[length];
+            return buffer[..drafter.Draft(buffer, cost, onlySure: true)];
+        }
+        int[] text = [.. Enumerable.Range(10, 20)];
+        var drafter = new NgramDrafter([.. text, 99, 10, 11]);
+        Assert.Empty(Sure(drafter)); // Tokens after a context that was seen only once are not sure before some correct predictions.
+        Assert.Equal(6, Draft(drafter).Length);
+        foreach (var token in text[2..10]) drafter.Append(token);
+        Assert.Equal(text[10..16], Sure(drafter));
+        Assert.Equal(text[10..13], Sure(drafter, length: 3));
+        Assert.Empty(Sure(drafter, length: 2)); // Too short
+        Assert.Equal(2, Draft(drafter, length: 2).Length);
+        Assert.Empty(Sure(drafter, cost: 0.6f));
+        Assert.NotEmpty(Draft(drafter, cost: 0.6f));
+        drafter.Append(98);
+        Assert.Empty(Sure(drafter));
+
+        // Six tokens with 75 % for each of the first ones: the pass would give more than three tokens on average, but the draft model probably knows more.
+        drafter = new NgramDrafter([.. text, 99, .. text, 98, 10, 11]);
+        drafter.Append(12);
+        Assert.Empty(Sure(drafter));
+        Assert.Equal(6, Draft(drafter).Length);
+        foreach (var token in text[3..6]) drafter.Append(token);
+        Assert.Equal(text[6..12], Sure(drafter)); // 85 %
+    }
+
+    [Fact]
     public void DraftsLessWhenTokensAreExpensiveOrPredictionsFail()
     {
         // The same pair always has another continuation, so no prediction is ever correct.

@@ -32,9 +32,9 @@ internal sealed class DraftCost(int threads)
     /// <summary>The time that one more draft needs in the draft model and in the pass.</summary>
     public float DraftTime => Fixed ?? TokenCost + StepCost;
 
-    // A draft is useful while its probability is greater than its cost multiplied by the number of tokens per time, which is 1 to 2 with a draft model. The result changes
-    // little if this number or the cost is wrong by a factor of 1.5.
-    private const float TokenRate = 1.5f;
+    // A draft is useful while its probability is greater than its cost multiplied by the number of tokens that the decoder gets in the time of a pass with one token. This number
+    // depends on the cost: with recorded drafts of Qwen3.5-0.8B, about 2 was good for 16 threads and 1.2 for 2 threads. The speed changes only a little with it.
+    private float TokenRate => 1f + 1.2f * MathF.Pow(1f - MathF.Min(1f, DraftTime), 2);
     private const float NextDraft = 0.85f; // The usual probability of a draft if the one before it is right
 
     /// <summary>A draft that a draft model has calculated is useful in the pass if its probability is not less than this value.</summary>
