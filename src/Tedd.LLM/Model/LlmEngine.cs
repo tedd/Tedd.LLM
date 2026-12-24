@@ -62,7 +62,7 @@ public sealed unsafe class LlmEngine : IDisposable
     /// <summary>The cost of drafts, for all decoders of this engine.</summary>
     internal DraftCost DraftCost { get; }
 
-    /// <summary>The texts that the decoders of this engine have generated without a draft model.</summary>
+    /// <summary>The texts that the decoders of this engine have generated without a draft model. Null without <see cref="LlmEngineOptions.ShareLookup"/>.</summary>
     internal SharedNgrams SharedNgrams { get; } = new();
 
     /// <summary>KV cache element type of new sequences. The Vulkan backend always uses <see cref="Model.KvCacheType.F32"/>.</summary>
@@ -99,6 +99,7 @@ public sealed unsafe class LlmEngine : IDisposable
         : this(weights, (options ?? throw new ArgumentNullException(nameof(options))).MaxContextTokens, options.DecodeThreads, options.BatchThreads, options.GpuBackend, options.RepackWeights)
     {
         _kvCacheType = options.EffectiveKvCacheType;
+        if (!options.ShareLookup) SharedNgrams = null;
         if (options.DraftModel == null) return;
         if (!ReferenceEquals(options.DraftModel.Target, weights)) throw new ArgumentException("The draft model was loaded for other weights.", nameof(options));
         if (!IsGpuActive) DraftModel = options.DraftModel;

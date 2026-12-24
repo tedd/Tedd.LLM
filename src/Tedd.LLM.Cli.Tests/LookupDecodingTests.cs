@@ -3,6 +3,7 @@
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
+using Tedd.LLM.Cli.Server;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Tests;
 using Xunit;
@@ -180,9 +181,46 @@ public sealed class LookupDecodingTests
         }
     }, arch: arch);
 
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("localhost", true)]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("127.0.0.2", true)]
+    [InlineData("::1", true)]
+    [InlineData("[::1]", true)]
+    [InlineData("0.0.0.0", false)]
+    [InlineData("*", false)]
+    [InlineData("::", false)]
+    [InlineData("192.168.1.5", false)]
+    public void ALocalServerIsRecognized(string host, bool isLocal) => Assert.Equal(isLocal, MiniHttpServer.IsLocalOnly(host));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheServerCanKeepTheTextsOfItsClientsSeparate(bool share)
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, $"share-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var path = Path.Combine(dir, "tiny.gguf");
+            TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(path);
+            using var manager = new ModelManager(new ModelStore(Path.Combine(dir, "models"), discoverOllamaStore: false), 64, 0, 2) { ShareLookup = share };
+            using var use = await manager.GetOrLoadAsync(path, null, null, null, null, CancellationToken.None);
+            Assert.Equal(share, use.Model.Engine.SharedNgrams != null);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void LookupIsAnOption()
     {
+        Assert.Null(LlamaCliOptions.Parse(["-m", "a.gguf"]).ShareLookup);
+        Assert.True(LlamaCliOptions.Parse(["--share-lookup"]).ShareLookup);
+        Assert.False(LlamaCliOptions.Parse(["--no-share-lookup"]).ShareLookup);
         Assert.True(LlamaCliOptions.Parse(["-m", "a.gguf"]).Lookup);
         Assert.False(LlamaCliOptions.Parse(["-m", "a.gguf", "--no-lookup"]).Lookup);
         Assert.True(LlamaCliOptions.Parse(["--no-lookup", "--lookup"]).Lookup);

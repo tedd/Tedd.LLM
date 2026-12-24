@@ -48,7 +48,12 @@ public static class OllamaCommandHandler
         var kvCache = KvCacheSettings.ResolveFromEnvironment(opts.KvCache, opts.Quiet);
         var store = new ModelStore();
         store.EnsureDirectories();
-        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache, opts.Parallel, opts.Repack) { Draft = new DraftModelSettings(opts.UseDraftModel) };
+        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache, opts.Parallel, opts.Repack)
+        {
+            Draft = new DraftModelSettings(opts.UseDraftModel),
+            // The time of a reply tells its client something about the replies that lookup has learned. Clients on other computers can be other persons.
+            ShareLookup = opts.ShareLookup ?? MiniHttpServer.IsLocalOnly(host)
+        };
 
         // Preload model if specified (-m or -hf, common for llama-server drop-in usage).
         var preloadRef = opts.Model;
@@ -972,6 +977,7 @@ public static class OllamaCommandHandler
             : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection]");
         Console.WriteLine("         [-md <draft.gguf>] [--no-draft] [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
+        Console.WriteLine("Lookup: --share-lookup learns phrases from the replies to all clients (default if only this computer can connect), --no-share-lookup only from each conversation.");
         PrintKvCacheHelp();
         PrintSamplingHelp("field of the request, option such as --temp");
         Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_NUM_PARALLEL, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE, OLLAMA_ORIGINS");

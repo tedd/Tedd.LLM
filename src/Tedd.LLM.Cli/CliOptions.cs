@@ -22,6 +22,9 @@ public sealed class LlamaCliOptions
     public int BatchSize { get; set; } = 512;
     public bool? Repack { get; set; }
     public bool Lookup { get; set; } = true;
+
+    /// <summary>Whether lookup in the server learns from the replies to all clients. Null: only if other computers cannot connect.</summary>
+    public bool? ShareLookup { get; set; }
     public string DraftModel { get; set; }
     public bool UseDraftModel { get; set; } = true;
     public bool SelectLogits { get; set; } = true;
@@ -102,6 +105,8 @@ public sealed class LlamaCliOptions
                 case "-nr": case "--no-repack": opt.Repack = false; break;
                 case "--lookup": opt.Lookup = true; break;
                 case "--no-lookup": opt.Lookup = false; break;
+                case "--share-lookup": opt.ShareLookup = true; break;
+                case "--no-share-lookup": opt.ShareLookup = false; break;
                 case "-md": case "--model-draft": case "--spec-draft-model": opt.DraftModel = Next(); break;
                 case "--no-draft": opt.UseDraftModel = false; break;
                 // Accepted for compatibility: the file has the type of the draft model, and the number of drafts depends on their measured cost.

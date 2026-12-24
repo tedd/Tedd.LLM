@@ -364,6 +364,31 @@ public sealed class SpeculativeDecoderTests
 
     private static void AssertSameSequence(LlmSequenceState expected, LlmSequenceState actual) => SmallBatchDecodeTests.AssertSameState(expected, actual, "sequence");
 
+    [Fact]
+    public void AnEngineCanKeepTheTextsOfItsSequencesSeparate() => WithModel("llama", GgmlType.F32, first =>
+    {
+        foreach (var share in (bool[])[true, false])
+        {
+            using var engine = new LlmEngine(first.Weights, new LlmEngineOptions { MaxContextTokens = Context, DecodeThreads = 4, BatchThreads = 3, ShareLookup = share });
+            engine.DraftCost.Fixed = 0f;
+            Assert.Equal(share, engine.SharedNgrams != null);
+            Assert.Equal(0, CountDrafts([5, 6, 7, 8, 9, 10], [20])); // Nothing repeats itself.
+            Assert.Equal(share, CountDrafts([5, 6, 7, 8, 9, 10], [21]) > 0);
+            Assert.True(CountDrafts([11, 12, 13, 14, 12, 13, 14, 12], [22]) > 0); // A text that repeats itself has drafts in each case.
+
+            int CountDrafts(int[] text, int[] prompt)
+            {
+                using var seq = engine.CreateSequence();
+                var logits = new float[engine.Weights.Params.VocabSize];
+                engine.ForwardTokens(seq, prompt, logits);
+                var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
+                for (var i = 0; i < text.Length; i++) decoder.Advance(text[i], text.Length - i);
+                decoder.Finish();
+                return decoder.DraftedTokens;
+            }
+        }
+    });
+
     /// <summary>The first text of an engine can have a grammar that permits few tokens at each position, so that no pass with all logits measures the cost of a draft.</summary>
     [Fact]
     public void ATextWithAGrammarHasDraftsInANewEngine() => WithModel("llama", GgmlType.F32, engine =>

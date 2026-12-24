@@ -618,6 +618,9 @@ public sealed class MiniHttpServer : IAsyncDisposable
         return null;
     }
 
+    /// <summary>True if only programs on this computer can connect to a server on <paramref name="host"/>.</summary>
+    internal static bool IsLocalOnly(string host) => IPAddress.IsLoopback(ResolveBindAddress(host));
+
     private static IPAddress ResolveBindAddress(string host)
     {
         if (string.IsNullOrWhiteSpace(host) || host is "localhost" or "127.0.0.1")

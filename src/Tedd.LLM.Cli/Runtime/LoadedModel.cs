@@ -95,7 +95,8 @@ public sealed class LoadedModel : IDisposable
         bool? repackWeights = null,
         int? parallel = null,
         TimeProvider time = null,
-        DraftModelSettings draft = null)
+        DraftModelSettings draft = null,
+        bool shareLookup = true)
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
@@ -145,6 +146,7 @@ public sealed class LoadedModel : IDisposable
                 Compatibility = kvCache?.Compatibility ?? LlmCompatibility.None,
                 KvCacheType = kvCache?.Type,
                 RepackWeights = repack,
+                ShareLookup = shareLookup,
                 DraftModel = draftModel
             });
             sw.Stop();

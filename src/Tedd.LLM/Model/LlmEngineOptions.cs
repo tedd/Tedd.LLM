@@ -52,6 +52,13 @@ public sealed class LlmEngineOptions
     /// </summary>
     public Gemma4DraftModel DraftModel { get; init; }
 
+    /// <summary>
+    /// The n-gram lookup of <see cref="SpeculativeDecoder"/> learns from the texts that the engine generated for all sequences, and not only from the sequence itself. This changes
+    /// the time of a text and the number of its drafts, but never the text. Set it to false if the sequences belong to users who must not learn from each other: the user of a
+    /// sequence can find parts of the other texts by the time or by the number of drafts.
+    /// </summary>
+    public bool ShareLookup { get; init; } = true;
+
     /// <summary>Compatibility preset. It supplies defaults only; an explicit option such as <see cref="KvCacheType"/> has priority.</summary>
     public LlmCompatibility Compatibility { get; init; }
 
