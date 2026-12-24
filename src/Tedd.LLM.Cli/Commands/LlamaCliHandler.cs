@@ -127,6 +127,7 @@ public static class LlamaCliHandler
             IncludeSpecialInOutput = opts.PrintSpecial,
             BatchSize = opts.BatchSize,
             Lookup = opts.Lookup,
+            SelectLogits = opts.SelectLogits,
             Sampling = sampling
         }, chunk =>
         {
@@ -216,6 +217,7 @@ public static class LlamaCliHandler
             IncludeSpecialInOutput = opts.PrintSpecial,
             BatchSize = opts.BatchSize,
             Lookup = opts.Lookup,
+            SelectLogits = opts.SelectLogits,
             Sampling = turnSampling
         }, chunk =>
         {
@@ -254,6 +256,8 @@ public static class LlamaCliHandler
               -nr, --no-repack                Do not copy the CPU weights into the decode layout (less memory, slower decode; env: LLAMA_ARG_REPACK=0)
               -b,  --batch-size <n>           Prefill chunk size (default: 512)
                    --lookup / --no-lookup     Decode repeated text several tokens at a time (same output, CPU only, default: on)
+                   --logit-selection / --no-logit-selection
+                                              Compute only the logits that the sampler can use (same output, CPU only, default: on)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)
                    --device <cpu|none|vulkan> Select execution device
               -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f32; K and V share one type)

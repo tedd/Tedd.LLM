@@ -20,6 +20,8 @@ public sealed class GenerationRequest
     public int BatchSize { get; init; } = 512;
     /// <summary>Draft repeated text by n-gram lookup. Changes the speed only; ignored with GPU layers and for recurrent models.</summary>
     public bool Lookup { get; init; } = true;
+    /// <summary>Compute only the logits that the sampler can use. Changes the speed only; ignored with GPU layers.</summary>
+    public bool SelectLogits { get; init; } = true;
     public SamplingParams Sampling { get; init; } = new();
 }
 
@@ -146,6 +148,8 @@ public static class GenerationRunner
         var sampler = new TokenSampler(tokenizer, sampling);
         sampler.SeedHistory(promptTokens);
 
+        LogitSelection Selection() => request.SelectLogits ? sampler.Selection() : LogitSelection.All;
+
         // 3. Take a slot with the best cached prefix and evaluate the other prompt tokens in chunks. The slot is selected at the start of the first chunk, not when the
         // request arrives: a request with the same system prompt can have finished its prefill in the meantime.
         SequenceSlot slot = null;
@@ -168,7 +172,7 @@ public static class GenerationRunner
             var end = offset + chunkLen;
             var isLast = end == promptTokens.Length;
             var states = engine.ForwardTokensAndSave(seq, promptTokens.AsSpan(offset, chunkLen), isLast ? logits : [], isLast,
-                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? sampler.Selection() : default);
+                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? Selection() : default);
             offset = end;
             if (!request.CachePrompt) return;
             slot.Cached = new(promptTokens, offset);
@@ -264,12 +268,12 @@ public static class GenerationRunner
                 if (isAlone)
                 {
                     var remaining = maxGen - step - 1;
-                    await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, sampler.Selection()));
+                    await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, Selection()));
                     continue;
                 }
                 if (decoder.AdvanceWithoutPass(nextTok)) continue;
             }
-            await scheduler.DecodeAsync(participant, nextTok, logits, sampler.Selection());
+            await scheduler.DecodeAsync(participant, nextTok, logits, Selection());
         }
         participant.Dispose();
         decoder?.Finish();

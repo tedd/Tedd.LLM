@@ -22,6 +22,7 @@ public sealed class LlamaCliOptions
     public int BatchSize { get; set; } = 512;
     public bool? Repack { get; set; }
     public bool Lookup { get; set; } = true;
+    public bool SelectLogits { get; set; } = true;
     /// <summary>Simultaneous generations of the server. Null or less than 1: automatic (see <see cref="Runtime.LoadedModel.ResolveParallel"/>).</summary>
     public int? Parallel { get; set; }
     public bool Interactive { get; set; }
@@ -99,6 +100,8 @@ public sealed class LlamaCliOptions
                 case "-nr": case "--no-repack": opt.Repack = false; break;
                 case "--lookup": opt.Lookup = true; break;
                 case "--no-lookup": opt.Lookup = false; break;
+                case "--logit-selection": opt.SelectLogits = true; break;
+                case "--no-logit-selection": opt.SelectLogits = false; break;
                 case "-ngl": case "--gpu-layers": case "--n-gpu-layers":
                 {
                     var v = Next().Trim().ToLowerInvariant();

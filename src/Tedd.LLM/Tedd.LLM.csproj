@@ -35,6 +35,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Tedd.LLM.Tests" />
+    <InternalsVisibleTo Include="Tedd.LLM.Cli.Tests" />
   </ItemGroup>
 
 </Project>

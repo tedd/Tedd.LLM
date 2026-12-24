@@ -5,6 +5,7 @@ using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
 using Tedd.LLM.Cli.Sampling;
 using Tedd.LLM.Gguf;
+using Tedd.LLM.Kernels;
 using Tedd.LLM.Model;
 using Tedd.LLM.Tests;
 using Xunit;
@@ -88,18 +89,25 @@ public sealed class LogitSelectionTests
     {
         var entry = new ModelStore(Path.Combine(dir, "models"), discoverOllamaStore: false).Resolve(path);
         using var model = LoadedModel.Load(entry, 256, 0, 4, 3, TimeSpan.FromMilliseconds(-1), parallel: 3);
-        Task<GenerationResult> GenerateAsync(int sampler, bool lookup)
+        Task<GenerationResult> GenerateAsync(int sampler, bool lookup, bool select = true, int seed = 3)
         {
             var sampling = Samplers[sampler].Params.Clone();
-            sampling.Seed = 3 + sampler;
+            sampling.Seed = seed + sampler;
             sampling.MaxTokens = 40;
-            return GenerationRunner.GenerateAsync(model, new GenerationRequest { Prompt = "abcdefg hijk abcdefg hijk", Sampling = sampling, Lookup = lookup, CachePrompt = false }, null, freshlyLoaded: false, CancellationToken.None);
+            return GenerationRunner.GenerateAsync(model, new GenerationRequest { Prompt = "abcdefg hijk abcdefg hijk", Sampling = sampling, Lookup = lookup, SelectLogits = select, CachePrompt = false }, null, freshlyLoaded: false, CancellationToken.None);
         }
 
-        // Each sampler decodes different tokens, thus the first round gives the engine the states for the sketch.
+        // Without a selection, the engine makes no sketch, and all logits come from the output matrix.
         var expected = new List<int[]>();
-        for (var i = 0; i < Samplers.Length; i++) expected.Add((await GenerateAsync(i, lookup: false)).GeneratedTokens);
-        Assert.True(expected.SelectMany(t => t).Distinct().Count() > 64);
+        for (var i = 0; i < Samplers.Length; i++) expected.Add((await GenerateAsync(i, lookup: false, select: false)).GeneratedTokens);
+        var sketches = model.Weights.OutputSketches;
+        Assert.Equal(0, sketches.Count);
+
+        // The states for the sketch come from different tokens, thus some generations with other seeds can be necessary.
+        for (var i = 0; i < Samplers.Length; i++) Assert.Equal(expected[i], (await GenerateAsync(i, lookup: false)).GeneratedTokens);
+        for (var seed = 100; seed < 200 && sketches.Count < OutputSketch.StateCount; seed++) await GenerateAsync(6, lookup: false, seed: seed);
+        sketches.WaitForBuild();
+        Assert.NotNull(sketches.Sketch);
         for (var round = 0; round < 3; round++)
         {
             for (var i = 0; i < Samplers.Length; i++) Assert.Equal(expected[i], (await GenerateAsync(i, lookup: round == 1)).GeneratedTokens);
@@ -107,4 +115,12 @@ public sealed class LogitSelectionTests
             for (var i = 0; i < Samplers.Length; i++) Assert.Equal(expected[i], together[i].GeneratedTokens);
         }
     });
+
+    [Fact]
+    public void TheSelectionIsAnOption()
+    {
+        Assert.True(LlamaCliOptions.Parse(["-m", "a.gguf"]).SelectLogits);
+        Assert.False(LlamaCliOptions.Parse(["-m", "a.gguf", "--no-logit-selection"]).SelectLogits);
+        Assert.True(LlamaCliOptions.Parse(["--no-logit-selection", "--logit-selection"]).SelectLogits);
+    }
 }

@@ -76,6 +76,7 @@ public static class OllamaCommandHandler
         await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose)
         {
             Lookup = opts.Lookup,
+            SelectLogits = opts.SelectLogits,
             SamplingPreset = new SamplingPreset(opts.KvCache.Compatibility, opts.SamplingArguments)
         };
         server.Start();
@@ -105,7 +106,7 @@ public static class OllamaCommandHandler
         if (args.Length == 0 || args[0] is "-h" or "--help")
         {
             Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
-            Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup,");
+            Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup, --no-logit-selection,");
             Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, --repeat-penalty <f>, -n <n>, --seed <n>, --system <msg>,");
             Console.WriteLine("         -ctk/--cache-type-k <f32|f16>, -ctv/--cache-type-v <f32|f16>, --compat <none|ollama|llama.cpp>");
             PrintKvCacheHelp();
@@ -119,7 +120,7 @@ public static class OllamaCommandHandler
         int? ctxSize = null, threads = null, gpuLayers = null;
         string systemPrompt = null;
         var kvArgs = new KvCacheArguments();
-        bool verbose = false, insecure = false, raw = false, hideThinking = false, lookup = true;
+        bool verbose = false, insecure = false, raw = false, hideThinking = false, lookup = true, selectLogits = true;
         bool? think = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -134,6 +135,8 @@ public static class OllamaCommandHandler
                 case "--raw": raw = true; break;
                 case "--lookup": lookup = true; break;
                 case "--no-lookup": lookup = false; break;
+                case "--logit-selection": selectLogits = true; break;
+                case "--no-logit-selection": selectLogits = false; break;
                 case "--hidethinking": case "--hide-thinking": hideThinking = true; break;
                 case "--think": think = true; break;
                 case "--no-think": think = false; break;
@@ -223,7 +226,7 @@ public static class OllamaCommandHandler
                 ? cliPrompt
                 : string.IsNullOrEmpty(cliPrompt) ? pipedStdin : $"{cliPrompt}\n{pipedStdin}";
 
-            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, sampling, raw, lookup, think, hideThinking, ct);
+            var res = await RunSingleTurnAsync(loaded, [new ChatMessage("user", combined)], systemPrompt, entry.Template, sampling, raw, lookup, selectLogits, think, hideThinking, ct);
             Console.WriteLine();
             if (verbose) PrintOllamaVerboseStats(res);
             return 0;
@@ -311,7 +314,7 @@ public static class OllamaCommandHandler
                 }
 
                 history.Add(new ChatMessage("user", input));
-                var res = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, lookup, think, hideThinking, ct);
+                var res = await RunSingleTurnAsync(activeModel, history, activeSystem, activeTemplate, activeSampling, raw, lookup, selectLogits, think, hideThinking, ct);
                 Console.WriteLine();
                 Console.WriteLine();
                 if (verbose) PrintOllamaVerboseStats(res);
@@ -339,6 +342,7 @@ public static class OllamaCommandHandler
         SamplingParams sampling,
         bool raw,
         bool lookup,
+        bool selectLogits,
         bool? think,
         bool hideThinking,
         CancellationToken ct)
@@ -364,6 +368,7 @@ public static class OllamaCommandHandler
             Prompt = prompt,
             ParseSpecial = true,
             Lookup = lookup,
+            SelectLogits = selectLogits,
             Sampling = turnSampling
         }, chunk =>
         {
@@ -863,8 +868,8 @@ public static class OllamaCommandHandler
     private static void PrintServeHelp(bool llamaServerMode)
     {
         Console.WriteLine(llamaServerMode
-            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--api-key <key>]"
-            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup]");
+            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection] [--api-key <key>]"
+            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection]");
         Console.WriteLine("         [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
         PrintKvCacheHelp();

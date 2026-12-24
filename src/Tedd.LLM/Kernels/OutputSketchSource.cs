@@ -30,6 +30,9 @@ internal sealed unsafe class OutputSketchSource : IDisposable
     /// <summary>For tests: starts the thread of the build.</summary>
     internal Action<Thread> StartThread { get; init; } = static thread => thread.Start();
 
+    /// <summary>Number of the states that <see cref="Add"/> has collected.</summary>
+    internal int Count { get { lock (_gate) return _tokens.Count; } }
+
     /// <summary>
     /// Add the hidden state after <paramref name="token"/>, if more states are necessary. Each token counts once, because a text that repeats itself gives no useful
     /// statistics. After the last state, the build starts.

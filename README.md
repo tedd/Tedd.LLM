@@ -83,6 +83,8 @@ tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
 
 On the CPU, text that repeats a part of the prompt or the reply (JSON, code edits, quotes) is decoded several tokens at a time (speculative decoding by n-gram lookup). The output is bit-identical to normal decoding for every sampler. Use `--no-lookup` with `run`, `serve`, `server` or the llama-cli flags to turn it off. It is not used with GPU layers or for models with recurrent layers (`qwen35`, `lfm2`).
 
+On the CPU, the engine computes only the logits that the sampler can use: the best tokens for greedy or top-k sampling, or the tokens that a grammar permits. These logits are bit-identical to those of the complete output layer. A small copy of the output matrix (13 to 72 MB for the models above) finds the candidates by an estimate with a margin of 6 standard deviations. Thus a missing candidate is very improbable, but not impossible. Use `--no-logit-selection` to compute all logits. The engine also does this without top-k and with Mirostat.
+
 The server runs up to 4 generations of one model at the same time on the CPU (1 with GPU layers). They share each pass over the weights, so the total speed is much higher than one after the other. Each generation can use the complete context, and each of the last conversations keeps its KV cache. Set the number with `-np <n>`, `OLLAMA_NUM_PARALLEL` or `LLAMA_ARG_N_PARALLEL`.
 
 You can also rename or symlink `tedd-llm` to `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to match their default entry points directly.

@@ -39,6 +39,8 @@ public sealed class ApiServer : IAsyncDisposable
 
     /// <summary>Draft repeated text by n-gram lookup (see <see cref="GenerationRequest.Lookup"/>).</summary>
     public bool Lookup { get; init; } = true;
+    /// <summary>Compute only the logits that the sampler can use (see <see cref="GenerationRequest.SelectLogits"/>).</summary>
+    public bool SelectLogits { get; init; } = true;
 
     /// <summary>Supplies the sampling values that a request does not contain.</summary>
     public SamplingPreset SamplingPreset { get; init; } = new(LlmCompatibility.None, new SamplingArguments());
@@ -364,6 +366,7 @@ public sealed class ApiServer : IAsyncDisposable
             ParseSpecial = true,
             BatchSize = numBatch ?? 512,
             Lookup = Lookup,
+            SelectLogits = SelectLogits,
             Sampling = effectiveSampling
         };
 
@@ -502,6 +505,7 @@ public sealed class ApiServer : IAsyncDisposable
             ParseSpecial = true,
             BatchSize = numBatch ?? 512,
             Lookup = Lookup,
+            SelectLogits = SelectLogits,
             Sampling = effectiveSampling
         };
 
@@ -797,7 +801,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling };
+        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
 
         if (stream)
         {
@@ -896,7 +900,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         var completionId = "cmpl-" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling };
+        var genReq = new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling };
 
         if (stream)
         {
@@ -1022,6 +1026,7 @@ public sealed class ApiServer : IAsyncDisposable
             ParseSpecial = true,
             CachePrompt = cachePrompt,
             Lookup = Lookup,
+            SelectLogits = SelectLogits,
             Sampling = sampling
         };
 
@@ -1087,7 +1092,7 @@ public sealed class ApiServer : IAsyncDisposable
         var sampling = ParseLlamaServerSampling(root, CreateDefaultSampling(loaded));
 
         var prompt = $"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>";
-        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, Sampling = sampling }, null, freshlyLoaded, ct);
+        var result = await GenerationRunner.GenerateAsync(loaded, new GenerationRequest { Prompt = prompt, ParseSpecial = true, Lookup = Lookup, SelectLogits = SelectLogits, Sampling = sampling }, null, freshlyLoaded, ct);
         await resp.SendJsonAsync(200, new
         {
             content = result.FullText,
