@@ -38,6 +38,44 @@ public sealed class ModelStoreTests
 
     private static string ManifestOf(ModelStore store, string model) => store.GetManifestPath(store.PrimaryRoot, "registry.ollama.ai", "library", model, "latest");
 
+    // ---- Templates ----
+
+    [Theory]
+    [InlineData("""{"model_family":"gemma4","renderer":"gemma4","parser":"gemma4"}""", null)] // As the gemma4 models of the Ollama library
+    [InlineData("""{"model_family":"gemma4","renderer":""}""", "{{ .Prompt }}")]
+    [InlineData("""{"model_family":"gemma4"}""", "{{ .Prompt }}")] // A model for prompts without a chat format
+    [InlineData("[]", "{{ .Prompt }}")]
+    [InlineData("no JSON", "{{ .Prompt }}")]
+    [InlineData(null, "{{ .Prompt }}")]
+    public void TheTemplateOfAModelWithARendererIsNotUsed(string config, string template) => WithStore((store, dir) =>
+    {
+        var weights = Path.GetFileName(Pull(store, dir, "a"));
+        var layer = config == null ? "{}" : $$"""{"digest":"{{AddBlob(store, Encoding.UTF8.GetBytes(config))}}"}""";
+        store.SavePulledManifest("b", $$"""
+            {"schemaVersion":2,"config":{{layer}},"layers":[
+            {"mediaType":"application/vnd.ollama.image.template","digest":"{{AddBlob(store, "{{ .Prompt }}"u8.ToArray())}}"},
+            {"mediaType":"application/vnd.ollama.image.model","digest":"{{weights}}"}]}
+            """);
+        Assert.Equal(template, store.Resolve("b").Template);
+
+        store.CreateFromModelfile("c", ModelfileParser.Parse("FROM b"));
+        Assert.Equal(template, store.Resolve("c").Template);
+        Assert.True(store.CopyModel("c", "d"));
+        Assert.Equal(template, store.Resolve("d").Template);
+    });
+
+    [Fact]
+    public void AModelfileWithARendererHasNoTemplate() => WithStore((store, dir) =>
+    {
+        Pull(store, dir, "a");
+        store.CreateFromModelfile("plain", ModelfileParser.Parse("FROM a\nTEMPLATE {{ .Prompt }}\nPARSER gemma4"));
+        Assert.Equal("{{ .Prompt }}", store.Resolve("plain").Template);
+        store.CreateFromModelfile("rendered", ModelfileParser.Parse("FROM a\nTEMPLATE {{ .Prompt }}\nRENDERER gemma4\nPARSER gemma4")); // As the text of ollama show --modelfile
+        Assert.Null(store.Resolve("rendered").Template);
+        store.CreateFromModelfile("child", ModelfileParser.Parse("FROM plain\nRENDERER gemma4"));
+        Assert.Null(store.Resolve("child").Template);
+    });
+
     // ---- Names ----
 
     [Theory]

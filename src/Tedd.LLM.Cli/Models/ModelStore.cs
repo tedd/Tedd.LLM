@@ -447,7 +447,7 @@ public sealed class ModelStore
 
         // Merge inherited parent metadata with Modelfile overrides.
         var system = mf.System ?? parent?.SystemPrompt;
-        var template = mf.Template ?? parent?.Template;
+        var template = string.IsNullOrEmpty(mf.Renderer) ? mf.Template ?? parent?.Template : null;
         var license = mf.License ?? parent?.License;
 
         var mergedParams = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -807,6 +807,8 @@ public sealed class ModelStore
             }
         }
 
+        if (template != null && HasRenderer(root, el)) template = null; // Then the prompt gets the format that the GGUF file shows.
+
         if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath)) // Another request can have replaced the manifest after the read, and deleted the old file.
             return ReadText(manifestPath) is { } now && now != json ? LoadManifestEntry(root, manifestPath, displayName, isOllamaStore) : null;
 
@@ -845,6 +847,23 @@ public sealed class ModelStore
             IsExternalFile = isExternal,
             IsFromOllamaStore = isOllamaStore,
         };
+    }
+
+    /// <summary>
+    /// True if the configuration of a model names a renderer. Then Ollama makes the prompt with program code, and the template of the model is only a placeholder.
+    /// </summary>
+    private bool HasRenderer(string root, JsonElement manifest)
+    {
+        if (!manifest.TryGetProperty("config", out var layer) || layer.ValueKind != JsonValueKind.Object
+            || !layer.TryGetProperty("digest", out var digest) || digest.ValueKind != JsonValueKind.String
+            || FindDigest(digest.GetString()) is not { } blob || ReadText(GetBlobPath(root, blob)) is not { } text) return false;
+        try
+        {
+            using var config = JsonDocument.Parse(text);
+            return config.RootElement.ValueKind == JsonValueKind.Object && config.RootElement.TryGetProperty("renderer", out var renderer)
+                && renderer.ValueKind == JsonValueKind.String && renderer.GetString().Length > 0;
+        }
+        catch (JsonException) { return false; }
     }
 
     private static LocalModelEntry CreateEntryFromDirectFile(string fullPath)

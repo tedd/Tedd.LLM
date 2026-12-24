@@ -609,6 +609,7 @@ public sealed class ApiServer : IAsyncDisposable
                 From = GetString(root, "from"),
                 System = GetString(root, "system"),
                 Template = GetString(root, "template"),
+                Renderer = GetString(root, "renderer"),
                 License = GetString(root, "license"),
             };
 

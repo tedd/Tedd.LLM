@@ -223,7 +223,8 @@ public sealed class DraftModelLoadingTests
         var drafts = new Dictionary<string, string> { ["draft.gguf"] = "sha256:" + new string('0', 64) };
         Assert.Equal(404, (await PostAsync("/api/create", new { model = "a", files, draft_files = drafts, stream = false })).Status);
         drafts["draft.gguf"] = AddBlob(store, File.ReadAllBytes(Path.Combine(dir, "draft.gguf")));
-        Assert.Equal(200, (await PostAsync("/api/create", new { model = "a", files, draft_files = drafts, stream = false })).Status);
+        Assert.Equal(200, (await PostAsync("/api/create", new { model = "a", files, draft_files = drafts, template = "{{ .Prompt }}", renderer = "gemma4", stream = false })).Status);
+        Assert.Null(store.Resolve("a").Template);
 
         using (var use = await manager.GetOrLoadAsync("a")) use.Model.Engine.DraftCost.Fixed = 0f;
         using var reply = JsonDocument.Parse((await PostAsync("/completion", new { model = "a", prompt = "abc", n_predict = 40, temperature = 0 })).Body);

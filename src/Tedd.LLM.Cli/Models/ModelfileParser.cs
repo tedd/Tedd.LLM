@@ -14,6 +14,8 @@ public sealed class ParsedModelfile
     public string Draft { get; set; }
     public string System { get; set; }
     public string Template { get; set; }
+    /// <summary>The program code of Ollama that makes the prompt. A model that has one does not use its template, which is only a placeholder.</summary>
+    public string Renderer { get; set; }
     public string License { get; set; }
     public string Adapter { get; set; }
     public Dictionary<string, List<string>> Parameters { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -125,6 +127,9 @@ public static class ModelfileParser
                     break;
                 case "TEMPLATE":
                     result.Template = ReadValue(content, ref pos);
+                    break;
+                case "RENDERER":
+                    result.Renderer = UnquoteSingleLine(ReadRestOfLine(content, ref pos));
                     break;
                 case "LICENSE":
                     var lic = ReadValue(content, ref pos);
