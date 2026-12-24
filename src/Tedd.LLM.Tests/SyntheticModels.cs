@@ -68,13 +68,18 @@ public sealed partial class ArchitectureAndVulkanParityTests
     /// Write a random model. With a <paramref name="matrixType"/> other than F32, the model is wide enough for 256-column blocks, and every matrix with such rows
     /// has random blocks of that type.
     /// </summary>
-    /// <param name="arch">The architecture. "qwen35" has 2 K heads and 4 V heads in each DeltaNet, and "qwen35-equal" has 4 of both, as Qwen3.5-0.8B. The two use different kernels.</param>
+    /// <param name="arch">
+    /// The architecture. "qwen35" has 2 K heads and 4 V heads in each DeltaNet, and "qwen35-equal" has 4 of both, as Qwen3.5-0.8B. The two use different kernels.
+    /// With "-mtp" at the end, a block for multi-token prediction follows. All other weights are the same.
+    /// </param>
     /// <param name="repeats">Repeats the layer pattern. With 1, the only attention layer of qwen35 and lfm2 is the last layer.</param>
     /// <param name="vocab">Number of tokens. The names of the tokens from 30 are "t" and their number.</param>
     /// <param name="metadata">More metadata: strings, floats and booleans. The keys must not be in the model already.</param>
     internal static void WriteSyntheticArchitectureGguf(string path, string arch, GgmlType matrixType = GgmlType.F32, int repeats = 1, int vocab = 64,
         (string Key, object Value)[] metadata = null, (string Name, int Count)? extraTensor = null)
     {
+        var nextn = arch.EndsWith("-mtp", StringComparison.Ordinal) ? 1 : 0;
+        if (nextn > 0) arch = arch[..^4];
         var ssmKeyHeads = arch == "qwen35-equal" ? 4 : 2;
         if (arch == "qwen35-equal") arch = "qwen35";
         var wide = matrixType != GgmlType.F32;
@@ -104,6 +109,7 @@ public sealed partial class ArchitectureAndVulkanParityTests
         var tensors = new List<(string Name, ulong[] Dims, float[] Data)>();
         // string.GetHashCode is random for each process; a stable seed gives the same model in each test run.
         var rng = new Random(arch.Aggregate(17, (hash, c) => unchecked(hash * 31 + c)) ^ 0x5A5A);
+        var modelRng = rng;
 
         void AddT(string name, float initScale, params int[] dims)
         {
@@ -143,12 +149,13 @@ public sealed partial class ArchitectureAndVulkanParityTests
             AddT("per_layer_proj_norm.weight", 1.0f, pleDim);
         }
 
-        for (var il = 0; il < nLayers; il++)
+        for (var il = 0; il < nLayers + nextn; il++)
         {
             var p = $"blk.{il}.";
+            if (il == nLayers) rng = new Random(11);
             AddT(p + "attn_norm.weight", 1.0f, embd);
 
-            if (arch == "qwen35" && ((il + 1) % 4) != 0)
+            if (arch == "qwen35" && ((il + 1) % 4) != 0 && il < nLayers)
             {
                 const int ssmState = 64, nV = 4, convK = 4;
                 var convDim = ssmState * ssmKeyHeads * 2 + ssmState * nV;
@@ -220,7 +227,13 @@ public sealed partial class ArchitectureAndVulkanParityTests
             AddT(p + "ffn_gate.weight", 0.2f, embd, ff);
             AddT(p + "ffn_up.weight", 0.2f, embd, ff);
             AddT(p + "ffn_down.weight", 0.2f, ff, embd);
+            if (il < nLayers) continue;
+            AddT(p + "nextn.eh_proj.weight", 0.2f, 2 * embd, embd);
+            AddT(p + "nextn.enorm.weight", 1.0f, embd);
+            AddT(p + "nextn.hnorm.weight", 1.0f, embd);
+            AddT(p + "nextn.shared_head_norm.weight", 1.0f, embd);
         }
+        rng = modelRng;
 
         // Build metadata list
         var kvs = new List<Action<BinaryWriter>>();
@@ -234,7 +247,8 @@ public sealed partial class ArchitectureAndVulkanParityTests
 
         KvStr("general.architecture", arch);
         KvStr("general.name", $"synth-{arch}");
-        KvU32($"{arch}.block_count", (uint)nLayers);
+        KvU32($"{arch}.block_count", (uint)(nLayers + nextn));
+        if (nextn > 0) KvU32($"{arch}.nextn_predict_layers", (uint)nextn);
         KvU32($"{arch}.context_length", 128);
         KvU32($"{arch}.embedding_length", (uint)embd);
         KvU32($"{arch}.feed_forward_length", (uint)ff);

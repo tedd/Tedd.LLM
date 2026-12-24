@@ -25,7 +25,10 @@ public sealed class LlmHyperParams
 {
     public LlmArchitectureKind Architecture { get; init; }
     public string ArchitectureName { get; init; }
+    /// <summary>Number of blocks between the token embedding and the output layer.</summary>
     public int BlockCount { get; init; }
+    /// <summary>Number of blocks after those of <see cref="BlockCount"/>, which predict the tokens after the next one (multi-token prediction). They are not a part of the model output.</summary>
+    public int NextnBlockCount { get; init; }
     public int ContextLength { get; init; }
     public int EmbeddingLength { get; init; }
     public int VocabSize { get; init; }
@@ -94,6 +97,11 @@ public sealed class LlmHyperParams
 
         var blockCount = gguf.GetInt(Key("block_count"));
         if (blockCount <= 0 || blockCount > gguf.Tensors.Count) throw new InvalidDataException($"Invalid {Key("block_count")} = {blockCount} for {gguf.Tensors.Count} tensors.");
+
+        // In the draft model of Gemma 4, all blocks are for multi-token prediction. Its own count is then the same.
+        var nextnBlocks = arch == LlmArchitectureKind.Gemma4Assistant ? 0 : gguf.GetInt(Key("nextn_predict_layers"), 0);
+        if (nextnBlocks < 0 || nextnBlocks >= blockCount) throw new InvalidDataException($"Invalid {Key("nextn_predict_layers")} = {nextnBlocks} for {blockCount} blocks.");
+        blockCount -= nextnBlocks;
 
         var contextLength = gguf.GetInt(Key("context_length"), 4096);
         var embd = gguf.GetInt(Key("embedding_length"));
@@ -179,6 +187,7 @@ public sealed class LlmHyperParams
             Architecture = arch,
             ArchitectureName = archName,
             BlockCount = blockCount,
+            NextnBlockCount = nextnBlocks,
             ContextLength = contextLength,
             EmbeddingLength = embd,
             VocabSize = vocabSize,
