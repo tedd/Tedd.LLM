@@ -63,6 +63,13 @@ public sealed unsafe class ScratchBoundsTests
     [InlineData(GgmlType.Q5_0, 288)]
     [InlineData(GgmlType.Q5_1, 288)]
     [InlineData(GgmlType.Q8_0, 288)]
+    [InlineData(GgmlType.IQ4_NL, 288)]
+    [InlineData(GgmlType.IQ4_XS, 512)]
+    [InlineData(GgmlType.IQ3_S, 512)]
+    [InlineData(GgmlType.IQ3_XXS, 512)]
+    [InlineData(GgmlType.IQ2_S, 512)]
+    [InlineData(GgmlType.IQ2_XS, 512)]
+    [InlineData(GgmlType.IQ2_XXS, 512)]
     public void AProductUsesNoMemoryAfterItsBuffers(GgmlType type, int k)
     {
         if (!OperatingSystem.IsWindows()) return; // The kernels are the same on all systems.

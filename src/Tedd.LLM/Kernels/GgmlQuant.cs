@@ -1,5 +1,5 @@
 // Purpose: exact GGML quantization block layouts, dequantization, activation quantization, and AVX2/FMA SIMD dot-product & multi-row MatVec kernels.
-// Responsibilities: implement bit-exact F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K math matching ggml-quants.c.
+// Responsibilities: implement bit-exact F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K math matching ggml-quants.c. The IQ types are in Codebook.cs.
 // Design intent: aligned native FP16 LUT (MEM-05), F32-scale Q8_1 activations with precomputed sums (SIMD-10), branchless K-quant direct vpmaddwd scaling (zero inner horizontal sums, SIMD-09), and 4-row ILP MatVec micro-kernels (JIT-09).
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -363,6 +363,15 @@ public static unsafe class GgmlQuant
             case GgmlType.Q4_K: DequantizeQ4_K((BlockQ4_K*)src, dst, k); return;
             case GgmlType.Q5_K: DequantizeQ5_K((BlockQ5_K*)src, dst, k); return;
             case GgmlType.Q6_K: DequantizeQ6_K((BlockQ6_K*)src, dst, k); return;
+            case GgmlType.IQ4_NL:
+            case GgmlType.IQ4_XS:
+            case GgmlType.IQ3_S:
+            case GgmlType.IQ3_XXS:
+            case GgmlType.IQ2_S:
+            case GgmlType.IQ2_XS:
+            case GgmlType.IQ2_XXS:
+                Codebook.Dequantize(type, src, dst, k);
+                return;
             default:
                 throw new NotSupportedException($"Dequantization not supported for GGML type {type}.");
         }

@@ -129,7 +129,7 @@
     <section class="fact-strip" aria-label="Library characteristics">
       <p><strong>Pure C# + GLSL</strong><span>Zero <code>llama.cpp</code> or <code>LLamaSharp</code> native C++ inference binaries</span></p>
       <p><strong>6 architectures</strong><span>Llama, Qwen2, Qwen3, Qwen3.5 DeltaNet, LFM2 ShortConv, Gemma 4</span></p>
-      <p><strong>13 weight formats</strong><span><code>Q4_0</code>–<code>Q8_0</code>, <code>Q2_K</code>–<code>Q6_K</code>, <code>BF16</code>, <code>F16</code>, and <code>F32</code> kernels</span></p>
+      <p><strong>20 weight formats</strong><span><code>Q4_0</code>–<code>Q8_0</code>, <code>Q2_K</code>–<code>Q6_K</code>, <code>IQ2_XXS</code>–<code>IQ4_NL</code>, <code>BF16</code>, <code>F16</code>, and <code>F32</code> kernels</span></p>
       <p><strong>55 SPIR-V shaders</strong><span>43 SPIR-V 1.5 + 12 SPIR-V 1.6 Tensor Core CoopMat shaders with 128 B BDA push constants</span></p>
     </section>
 
@@ -624,7 +624,7 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
       <div class="section-intro">
         <div>
           <p class="eyebrow">GGML tensor formats</p>
-          <h2>13 quantized &amp; float<br>weight formats.</h2>
+          <h2>20 quantized &amp; float<br>weight formats.</h2>
         </div>
         <p>Exact binary parity with upstream GGML block layouts across both CPU AVX2/FMA kernels and Vulkan 1.2 subgroup compute shaders.</p>
       </div>
@@ -659,6 +659,13 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
               <tr><th scope="row"><code>Q4_K</code></th><td>K-quant 4-bit</td><td>256</td><td>144 B</td><td>4.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
               <tr><th scope="row"><code>Q5_K</code></th><td>K-quant 5-bit</td><td>256</td><td>176 B</td><td>5.50</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
               <tr><th scope="row"><code>Q6_K</code></th><td>K-quant 6-bit</td><td>256</td><td>210 B</td><td>6.56</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
+              <tr class="table-divider"><th scope="row"><code>IQ2_XXS</code></th><td>Table-based 2-bit</td><td>256</td><td>66 B</td><td>2.06</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>IQ2_XS</code></th><td>Table-based 2-bit</td><td>256</td><td>74 B</td><td>2.31</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>IQ2_S</code></th><td>Table-based 2-bit</td><td>256</td><td>82 B</td><td>2.56</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>IQ3_XXS</code></th><td>Table-based 3-bit</td><td>256</td><td>98 B</td><td>3.06</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>IQ3_S</code></th><td>Table-based 3-bit</td><td>256</td><td>110 B</td><td>3.44</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>IQ4_XS</code></th><td>Non-linear 4-bit</td><td>256</td><td>136 B</td><td>4.25</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
+              <tr><th scope="row"><code>IQ4_NL</code></th><td>Non-linear 4-bit</td><td>32</td><td>18 B</td><td>4.50</td><td><span class="status-pill">CPU + Vulkan (F16 upload)</span></td></tr>
               <tr class="table-divider"><th scope="row"><code>BF16</code></th><td>BFloat16</td><td>1</td><td>2 B</td><td>16.00</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
               <tr><th scope="row"><code>F16</code></th><td>IEEE Half</td><td>1</td><td>2 B</td><td>16.00</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>
               <tr><th scope="row"><code>F32</code></th><td>IEEE Single</td><td>1</td><td>4 B</td><td>32.00</td><td><span class="status-pill">CPU + Vulkan</span></td></tr>

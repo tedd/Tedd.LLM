@@ -9,7 +9,7 @@ A pure-C# .NET native CPU and GPU Large Language Model (LLM) inference engine an
 ## Highlights
 
 - **Pure C# + GLSL** — Memory-mapped GGUF v2/v3 reader, tokenizers, GBNF grammar sampler, quantized CPU SIMD kernels, and runtime-compiled SPIR-V Vulkan compute shaders owned directly in managed .NET.
-- **CPU & GPU Execution** — Multi-threaded AVX2/FMA CPU backend (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `BF16`, `F16`, `F32`) and full-offload Vulkan 1.2 Compute backend (Buffer Device Address push constants, subgroup-cooperative quantized MatMul, cooperative matrix tensor cores, single-submit staging fusion, automatic CPU fallback).
+- **CPU & GPU Execution** — Multi-threaded AVX2/FMA CPU backend (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `BF16`, `F16`, `F32`) and full-offload Vulkan 1.2 Compute backend (Buffer Device Address push constants, subgroup-cooperative quantized MatMul, cooperative matrix tensor cores, single-submit staging fusion, automatic CPU fallback).
 - **Modern Model Architectures** — `llama` (Llama / SmolLM2), `qwen2`, `qwen3`, `qwen35` (Gated DeltaNet + Conv1D + QG attention + partial NeoX RoPE), `lfm2` (ShortConv hybrid), and `gemma4` (SWA, shared KV layers, proportional RoPE, Per-Layer Embeddings, final logit softcapping, and its draft model for speculative decoding).
 - **Drop-In CLI & HTTP Server (`tedd-llm`)** — Single self-contained executable supporting both **Ollama** (`serve`, `run`, `pull`, `create`, `list`, `show`, `ps`, `cp`, `rm`, `stop` + `/api/*`) and **llama.cpp** (`-m`, `-p`, `-cnv`, `-ngl`, `--grammar`, `-j`, `server`, `bench` + `/completion`, `/tokenize`, `/v1/*`).
 - **Production Serving Features** — Prefix fork/rewind, FP16 KV checkpoint serialization, lockstep multi-sequence batched decode (`ForwardBatchSingleToken`), zero-allocation `TokenToSpan` UTF-8 decoding, and 3-tier AVX2 GBNF grammar-constrained sampling.
@@ -91,7 +91,7 @@ The server runs up to 4 generations of one model at the same time on the CPU (1 
 
 You can also rename or symlink `tedd-llm` to `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to match their default entry points directly.
 
-For CPU inference, the engine copies the projection weights into a layout that decodes faster. The copy needs private memory of about the size of the model file. `--no-repack` (or `LLAMA_ARG_REPACK=0`) turns it off, as in llama.cpp.
+For CPU inference, the engine copies the projection weights into a layout that decodes faster. The copy needs private memory of about the size of the model file, or up to twice that size for the 2-bit `IQ` types. `--no-repack` (or `LLAMA_ARG_REPACK=0`) turns it off, as in llama.cpp.
 
 ## Library Quick Start
 

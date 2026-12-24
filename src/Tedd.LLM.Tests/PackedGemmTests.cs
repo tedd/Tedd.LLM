@@ -117,6 +117,13 @@ public sealed unsafe class PackedGemmTests
     [InlineData(GgmlType.Q5_0, 1120)]
     [InlineData(GgmlType.Q5_1, 1120)]
     [InlineData(GgmlType.Q8_0, 1120)]
+    [InlineData(GgmlType.IQ4_NL, 1120)]
+    [InlineData(GgmlType.IQ4_XS, 1280)]
+    [InlineData(GgmlType.IQ3_S, 1280)]
+    [InlineData(GgmlType.IQ3_XXS, 1280)]
+    [InlineData(GgmlType.IQ2_S, 1280)]
+    [InlineData(GgmlType.IQ2_XS, 1280)]
+    [InlineData(GgmlType.IQ2_XXS, 1280)]
     [InlineData(GgmlType.F32, 1120)]
     [InlineData(GgmlType.F16, 1003)]
     [InlineData(GgmlType.BF16, 517)]
@@ -158,6 +165,13 @@ public sealed unsafe class PackedGemmTests
     [InlineData(GgmlType.Q5_0)]
     [InlineData(GgmlType.Q5_1)]
     [InlineData(GgmlType.Q8_0)]
+    [InlineData(GgmlType.IQ4_NL)]
+    [InlineData(GgmlType.IQ4_XS)]
+    [InlineData(GgmlType.IQ3_S)]
+    [InlineData(GgmlType.IQ3_XXS)]
+    [InlineData(GgmlType.IQ2_S)]
+    [InlineData(GgmlType.IQ2_XS)]
+    [InlineData(GgmlType.IQ2_XXS)]
     public void ExtremeValuesDoNotOverflow(GgmlType type)
     {
         if (!Avx2.IsSupported || !Fma.IsSupported) return;
@@ -203,6 +217,8 @@ public sealed unsafe class PackedGemmTests
     [Theory]
     [InlineData(GgmlType.Q4_K, GgmlType.Q8_0, GgmlType.Q6_K, GgmlType.Q5_0)]
     [InlineData(GgmlType.Q3_K, GgmlType.Q4_1, GgmlType.Q2_K, GgmlType.Q5_1)]
+    [InlineData(GgmlType.IQ4_XS, GgmlType.IQ4_NL, GgmlType.IQ3_S, GgmlType.IQ3_XXS)]
+    [InlineData(GgmlType.IQ2_S, GgmlType.IQ2_XXS, GgmlType.IQ2_XS, GgmlType.IQ2_S)]
     [InlineData(GgmlType.F16, GgmlType.Q4_K, GgmlType.BF16, GgmlType.Q8_0)]
     [InlineData(GgmlType.BF16, GgmlType.F32, GgmlType.F16, GgmlType.F32)]
     public void MixedProjectionsShareOneActivationPass(params GgmlType[] types)
@@ -290,7 +306,7 @@ public sealed unsafe class PackedGemmTests
         var x = stackalloc float[256 * 8];
         var w = stackalloc byte[4096];
         var o = stackalloc float[64];
-        Assert.False(PackedGemm.TryRun([new(GgmlType.IQ4_NL, w, 144, 1, o)], x, 256, 8, 1));
+        Assert.False(PackedGemm.TryRun([new(GgmlType.Q8_1, w, 288, 1, o)], x, 256, 8, 1));
         Assert.False(PackedGemm.TryRun([new(GgmlType.Q4_K, w, 144, 1, o)], x, 128, 8, 1));
         Assert.False(PackedGemm.TryRun([new(GgmlType.Q4_K, w, 144, 1, o)], x, 256, PackedGemm.MinTokens - 1, 1));
     }

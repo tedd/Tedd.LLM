@@ -32,7 +32,7 @@ const backendProfiles = {
   cpu: {
     barLabel: "CPU · AVX2 / FMA SIMD",
     computeTitle: "Multi-threaded AVX2 / FMA kernels",
-    computeDetail: "13 GGML quant & float formats · separate decode/batch thread pools · zero-copy mmap weights",
+    computeDetail: "20 GGML quant & float formats · separate decode/batch thread pools · zero-copy mmap weights",
     computeTag: "AVX2 · FMA",
     cacheTitle: "Host KV & recurrent state",
     cacheDetail: "Lazy-grown KV buffers · O(1) prefix rewind · fast deep fork · FP16 RAM snapshots",

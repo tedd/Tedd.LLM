@@ -44,10 +44,11 @@ public static class GgmlTypeInfo
     public const int Qk0 = 32;
 
     /// <summary>True for the types with super-blocks of 256 columns. The CPU kernels multiply them with activations in the Q8_K format.</summary>
-    internal static bool IsKQuant(GgmlType type) => type is GgmlType.Q2_K or GgmlType.Q3_K or GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K;
+    internal static bool IsKQuant(GgmlType type) => type is GgmlType.Q2_K or GgmlType.Q3_K or GgmlType.Q4_K or GgmlType.Q5_K or GgmlType.Q6_K
+        or GgmlType.IQ4_XS or GgmlType.IQ3_S or GgmlType.IQ3_XXS or GgmlType.IQ2_S or GgmlType.IQ2_XS or GgmlType.IQ2_XXS;
 
     /// <summary>True for the types with blocks of 32 columns. The CPU kernels multiply them with activations in blocks of 32 columns with one scale.</summary>
-    internal static bool IsBlock32(GgmlType type) => type is GgmlType.Q4_0 or GgmlType.Q4_1 or GgmlType.Q5_0 or GgmlType.Q5_1 or GgmlType.Q8_0;
+    internal static bool IsBlock32(GgmlType type) => type is GgmlType.Q4_0 or GgmlType.Q4_1 or GgmlType.Q5_0 or GgmlType.Q5_1 or GgmlType.Q8_0 or GgmlType.IQ4_NL;
 
     /// <summary>True for the types without quantization that a weight matrix can have.</summary>
     internal static bool IsFloat(GgmlType type) => type is GgmlType.F32 or GgmlType.F16 or GgmlType.BF16;
@@ -87,6 +88,11 @@ public static class GgmlTypeInfo
         GgmlType.Q8_K => 292,
         GgmlType.IQ4_NL => 18,
         GgmlType.IQ4_XS => 136,
+        GgmlType.IQ3_S => 110,
+        GgmlType.IQ3_XXS => 98,
+        GgmlType.IQ2_S => 82,
+        GgmlType.IQ2_XS => 74,
+        GgmlType.IQ2_XXS => 66,
         _ => throw new NotSupportedException($"Unsupported GGML tensor type: {type} ({(uint)type}).")
     };
 

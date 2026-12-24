@@ -1,5 +1,5 @@
 // Purpose: pack the panels of the packed GEMM from the 8-row interleaved weights of decode.
-// Responsibilities: produce the same panel bytes as the packing of GGUF rows, for all quantized types. Q2_K, Q3_K, Q4_1 and Q5_1 always take this way.
+// Responsibilities: produce the same panel bytes as the packing of GGUF rows, for all quantized types. Q2_K, Q3_K, Q4_1, Q5_1 and the IQ types always take this way.
 // Design intent: the interleaved weights are already transposed and are 2 sequential streams per group, so packing only has to split nibbles and widen scales.
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
@@ -28,6 +28,13 @@ internal static unsafe partial class PackedGemm
             case GgmlType.Q4_1: PackInterleavedQ4(scales, scaleCount == 2, w, panelBytes, blocks, dst); break;
             case GgmlType.Q5_0:
             case GgmlType.Q5_1: PackInterleavedQ5(scales, scaleCount == 2, w, panelBytes, blocks, dst); break;
+            case GgmlType.IQ4_NL: PackInterleavedIQ4NL(scales, w, panelBytes, blocks, dst); break;
+            case GgmlType.IQ4_XS: PackInterleavedIQ4XS(scales, w, panelBytes, blocks, dst); break;
+            case GgmlType.IQ3_S: PackInterleavedIQ3S(scales, w, panelBytes, blocks, dst); break;
+            case GgmlType.IQ3_XXS:
+            case GgmlType.IQ2_S:
+            case GgmlType.IQ2_XS:
+            case GgmlType.IQ2_XXS: PackInterleavedCodes16(type, scales, w, panelBytes, blocks, dst); break;
             default: PackInterleavedQ80(scales, w, panelBytes, blocks, dst); break;
         }
     }
@@ -261,6 +268,169 @@ internal static unsafe partial class PackedGemm
             {
                 StoreNibbles(dst + BWeights + s * 64, 512, Avx2.Xor(Avx.LoadVector256(w + s * 32), sign), mask);
                 StoreNibbles(dst + BWeights + s * 64 + 32, 512, Avx2.Xor(Avx.LoadVector256(w + s * 32 + panelBytes), sign), mask);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 4-bit codes of a table (see Codebook)
+    // =========================================================================
+
+    /// <summary>The values of IQ4_NL and IQ4_XS plus 128, as tables of their low and their high nibbles.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PlaneTables(out Vector256<byte> low, out Vector256<byte> high)
+    {
+        var mask = Vector256.Create((byte)0x0F);
+        var values = Avx2.Xor(Codebook.Table(GgmlType.IQ4_XS).AsByte(), Vector256.Create((byte)0x80));
+        low = Avx2.And(values, mask);
+        high = Avx2.And(Avx2.ShiftRightLogical(values.AsUInt16(), 4).AsByte(), mask);
+    }
+
+    /// <summary>Two times 4 columns with a distance of 16 columns. The plane with the high nibbles is 512 bytes after the plane with the low nibbles.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePlanes(byte* o, Vector256<byte> codes, Vector256<byte> low, Vector256<byte> high)
+    {
+        var mask = Vector256.Create((byte)0x0F);
+        var first = Avx2.And(codes, mask);
+        var second = Avx2.And(Avx2.ShiftRightLogical(codes.AsUInt16(), 4).AsByte(), mask);
+        Avx.Store(o, Avx2.Shuffle(low, first));
+        Avx.Store(o + 256, Avx2.Shuffle(low, second));
+        Avx.Store(o + 512, Avx2.Shuffle(high, first));
+        Avx.Store(o + 768, Avx2.Shuffle(high, second));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PackInterleavedIQ4NL(ushort* scales, byte* w, long panelBytes, int blocks, byte* dst)
+    {
+        PlaneTables(out var low, out var high);
+        for (; blocks > 0; blocks--, scales += InterleavedMatVec.Rows, w += 128, dst += B8PanelBytes)
+        {
+            UnpackHalves(scales, panelBytes, (float*)dst);
+            for (var s = 0; s < 4; s++)
+            {
+                StorePlanes(dst + BWeights + s * 64, Avx.LoadVector256(w + s * 32), low, high);
+                StorePlanes(dst + BWeights + s * 64 + 32, Avx.LoadVector256(w + s * 32 + panelBytes), low, high);
+            }
+        }
+    }
+
+    /// <summary>Scale <paramref name="index"/> (0 to 3) of 8 rows, which are 4 signed bytes in each dword, as two equal int16 values in each dword.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> ScalePair(Vector256<byte> scales, int index)
+    {
+        // The byte goes to the high half of each int16 value.
+        var pick = Avx2.Or(Vector256.Create(0x00800080u).AsByte(), Avx2.Add(Avx2.ShiftLeftLogical(RowDwords.AsUInt16(), 8).AsByte(), Vector256.Create((uint)index * 0x01000100u).AsByte()));
+        return Avx2.ShiftRightArithmetic(Avx2.Shuffle(scales, pick).AsInt16(), 8);
+    }
+
+    /// <summary>The 8 integer scales of each row, times <paramref name="factor"/>, as int16 pairs with a distance of <paramref name="stride"/> bytes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreScalePairs(byte* scales, byte* o, int stride, short factor)
+    {
+        for (var i = 0; i < 8; i++)
+            Avx.Store((short*)(o + i * stride), Avx2.MultiplyLow(ScalePair(Avx.LoadVector256(scales + i / 4 * 32), i % 4), Vector256.Create(factor)));
+    }
+
+    /// <summary>The same scales as 4 int16 pairs, each with the scales of two successive groups of 32 columns.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreMinimums(byte* scales, byte* o, short factor)
+    {
+        for (var i = 0; i < 8; i += 2)
+        {
+            var group = Avx.LoadVector256(scales + i / 4 * 32);
+            var pair = Avx2.Blend(ScalePair(group, i % 4), ScalePair(group, i % 4 + 1), 0b10101010);
+            Avx.Store((short*)(o + i * 32), Avx2.MultiplyLow(pair, Vector256.Create(factor)));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PackInterleavedIQ4XS(ushort* scales, byte* w, long panelBytes, int blocks, byte* dst)
+    {
+        PlaneTables(out var low, out var high);
+        for (; blocks > 0; blocks--, scales += InterleavedMatVec.Rows, w += 1088, dst += KTwoPanelBytes)
+        {
+            UnpackHalves(scales, panelBytes, (float*)dst);
+            for (var half = 0; half < 2; half++)
+            {
+                var p = w + half * panelBytes;
+                StoreMinimums(p, dst + KMins + half * 32, 128);
+                StoreScalePairs(p, dst + KScales + half * 32, 128, 1);
+                StoreScalePairs(p, dst + KScales + half * 32 + 64, 128, 16);
+                p += 64;
+                var o = dst + KTwoWeights + half * 32;
+                for (var c = 0; c < 8; c++, p += 128, o += 1024)
+                    for (var s = 0; s < 4; s++)
+                        StorePlanes(o + s * 64, Avx.LoadVector256(p + s * 32), low, high);
+            }
+        }
+    }
+
+    /// <summary>The value of code c is (2 c - 15), so this is a Q4_K panel with two times the scale and with 15 times the scale as the minimum.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PackInterleavedIQ3S(ushort* scales, byte* w, long panelBytes, int blocks, byte* dst)
+    {
+        var mask = Vector256.Create((byte)0x0F);
+        for (; blocks > 0; blocks--, scales += InterleavedMatVec.Rows, w += 1088, dst += KPanelBytes)
+        {
+            UnpackHalves(scales, panelBytes, (float*)dst);
+            UnpackHalves(scales, panelBytes, (float*)dst + 16);
+            for (var half = 0; half < 2; half++)
+            {
+                var p = w + half * panelBytes;
+                StoreMinimums(p, dst + KMins + half * 32, 15);
+                StoreScalePairs(p, dst + KScales + half * 32, 64, 2);
+                p += 64;
+                var o = dst + KWeights + half * 32;
+                for (var c = 0; c < 8; c++, p += 128, o += 512)
+                    for (var s = 0; s < 4; s++)
+                        StoreNibbles(o + s * 64, 256, Avx.LoadVector256(p + s * 32), mask);
+            }
+        }
+    }
+
+    /// <summary>
+    /// IQ3_XXS and the 2-bit types: a Q6_K panel with the values + 32 and an integer scale for each 16 columns.
+    /// The values of the 2-bit types are divided into two almost equal parts, each in its own plane.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PackInterleavedCodes16(GgmlType type, ushort* scales, byte* w, long panelBytes, int blocks, byte* dst)
+    {
+        var mask = Vector256.Create((byte)0x0F);
+        var unit = Vector256.Create(Codebook.Unit(type));
+        var planes = type == GgmlType.IQ3_XXS ? 1 : 2;
+        var scaleBytes = Codebook.ScaleBytes(type);
+        var values = Codebook.Table(type);
+        var part = Vector256<sbyte>.Zero;
+        if (planes == 2)
+            for (var c = 0; c < 32; c++) part = part.WithElement(c, (sbyte)(values[c] / 2));
+        var first = Avx2.Add(Avx2.Subtract(values, part), Vector256.Create((sbyte)32)).AsByte();
+        var second = Avx2.Add(part, Vector256.Create((sbyte)32)).AsByte();
+        for (; blocks > 0; blocks--, scales += InterleavedMatVec.Rows, w += InterleavedMatVec.Rows * (scaleBytes + Codebook.CodeBytes), dst += planes == 2 ? K6TwoPanelBytes : K6PanelBytes)
+        {
+            UnpackHalves(scales, panelBytes, (float*)dst);
+            for (var v = 0; v < Rows; v += 8)
+                Avx.Store((float*)dst + v, Avx.Multiply(Avx.LoadVector256((float*)dst + v), unit));
+            for (var half = 0; half < 2; half++)
+            {
+                var p = w + half * panelBytes;
+                StoreScalePairs(p, dst + K6Scales + half * 32, 128, 1);
+                StoreScalePairs(p + InterleavedMatVec.Rows * (scaleBytes - 8), dst + K6Scales + half * 32 + 64, 128, 1); // The same scales, if there are only 8.
+                p += InterleavedMatVec.Rows * scaleBytes;
+                var o = dst + K6Weights + half * 32;
+                for (var c = 0; c < 8; c++, p += 128, o += planes * 512)
+                {
+                    for (var s = 0; s < 4; s++)
+                    {
+                        var codes = Avx.LoadVector256(p + s * 32);
+                        var low = Avx2.And(codes, mask);
+                        var high = Avx2.And(Avx2.ShiftRightLogical(codes.AsUInt16(), 4).AsByte(), mask);
+                        Avx.Store(o + s * 64, Avx2.Shuffle(first, low));
+                        Avx.Store(o + s * 64 + planes * 256, Avx2.Shuffle(first, high));
+                        if (planes == 1) continue;
+                        Avx.Store(o + s * 64 + 256, Avx2.Shuffle(second, low));
+                        Avx.Store(o + s * 64 + 768, Avx2.Shuffle(second, high));
+                    }
+                }
             }
         }
     }

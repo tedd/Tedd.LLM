@@ -1,8 +1,10 @@
 // Purpose: comprehensive unit coverage for all GGML quantization formats, AVX2 multi-row/packed GEMM micro-kernels, and CPU tensor operators.
 // Responsibilities: assert exact parity between vectorized/multi-row/packed kernels and scalar mathematical reference implementations.
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Security.Cryptography;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Kernels;
 using Tedd.LLM.Model;
@@ -82,6 +84,30 @@ public sealed unsafe class QuantAndKernelTests
         return raw;
     }
 
+    /// <summary>The weights of random blocks have the bits that the functions dequantize_row_* of ggml-base.dll (llama.cpp) calculate. The hashes are from there.</summary>
+    [Theory]
+    [InlineData(GgmlType.IQ4_NL, "A7DF33219091A0B5")]
+    [InlineData(GgmlType.IQ4_XS, "78D717388847C5EB")]
+    [InlineData(GgmlType.IQ3_S, "E287DC5C8CA0D35E")]
+    [InlineData(GgmlType.IQ3_XXS, "4AE9E631B0F6DF2C")]
+    [InlineData(GgmlType.IQ2_S, "AC85C706E86F205D")]
+    [InlineData(GgmlType.IQ2_XS, "9C821F216FE4C66D")]
+    [InlineData(GgmlType.IQ2_XXS, "6A499DB0FB19EE85")]
+    public void TableTypesHaveTheBitsOfGgml(GgmlType type, string expected)
+    {
+        const int k = 256 * 64;
+        var rng = new Random(7);
+        var raw = new byte[GgmlTypeInfo.RowBytes(type, k)];
+        rng.NextBytes(raw);
+        for (var o = 0; o < raw.Length; o += GgmlTypeInfo.TypeSize(type))
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(o), (ushort)(rng.Next(2) << 15 | rng.Next(0x7C00))); // All finite scales
+        var values = new float[k];
+        fixed (byte* w = raw)
+        fixed (float* y = values)
+            GgmlQuant.DequantizeRow(type, w, y, k);
+        Assert.Equal(expected, Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(values.AsSpan())))[..16]);
+    }
+
     [Theory]
     [InlineData(GgmlType.Q2_K)]
     [InlineData(GgmlType.Q3_K)]
@@ -93,6 +119,13 @@ public sealed unsafe class QuantAndKernelTests
     [InlineData(GgmlType.Q4_K)]
     [InlineData(GgmlType.Q5_K)]
     [InlineData(GgmlType.Q6_K)]
+    [InlineData(GgmlType.IQ4_NL)]
+    [InlineData(GgmlType.IQ4_XS)]
+    [InlineData(GgmlType.IQ3_S)]
+    [InlineData(GgmlType.IQ3_XXS)]
+    [InlineData(GgmlType.IQ2_S)]
+    [InlineData(GgmlType.IQ2_XS)]
+    [InlineData(GgmlType.IQ2_XXS)]
     [InlineData(GgmlType.F16)]
     [InlineData(GgmlType.BF16)]
     [InlineData(GgmlType.F32)]
@@ -108,7 +141,7 @@ public sealed unsafe class QuantAndKernelTests
         var q80 = new BlockQ8_0[k / 32];
         var q8k = new BlockQ8_K[k / 256];
 
-        float refDot = 0f, gotDot;
+        float refDot = 0f, magnitude = 0f, gotDot;
         fixed (byte* pW = raw)
         fixed (float* pX = x, pDeq = deq)
         fixed (BlockQ8_0* p80 = q80)
@@ -119,6 +152,7 @@ public sealed unsafe class QuantAndKernelTests
             {
                 Assert.True(float.IsFinite(pDeq[i]), $"{type}: non-finite dequantized element at {i}");
                 refDot += pDeq[i] * pX[i];
+                magnitude += MathF.Abs(pDeq[i] * pX[i]);
             }
             GgmlQuant.QuantizeRowQ8_0(pX, p80, k);
             GgmlQuant.QuantizeRowQ8_K(pX, p8k, k);
@@ -126,7 +160,9 @@ public sealed unsafe class QuantAndKernelTests
         }
 
         var tol = type is GgmlType.F32 or GgmlType.F16 or GgmlType.BF16 or GgmlType.Q2_K or GgmlType.Q3_K or GgmlType.Q4_1 or GgmlType.Q5_1
-            ? 1e-3f
+                or GgmlType.IQ4_NL or GgmlType.IQ4_XS or GgmlType.IQ3_S or GgmlType.IQ3_XXS
+                or GgmlType.IQ2_S or GgmlType.IQ2_XS or GgmlType.IQ2_XXS
+            ? MathF.Max(1e-3f, magnitude * 1e-6f)
             : MathF.Max(0.25f, MathF.Abs(refDot) * 0.03f);
         Assert.True(MathF.Abs(gotDot - refDot) <= tol, $"{type}: got={gotDot:F4}, ref={refDot:F4}, tol={tol:F4}");
     }

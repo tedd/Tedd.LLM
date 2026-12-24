@@ -14,7 +14,8 @@ internal static class SyntheticWeights
     public static readonly GgmlType[] AllTypes =
     [
         GgmlType.F32, GgmlType.F16, GgmlType.BF16, GgmlType.Q4_0, GgmlType.Q4_1, GgmlType.Q5_0, GgmlType.Q5_1, GgmlType.Q8_0,
-        GgmlType.Q2_K, GgmlType.Q3_K, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K
+        GgmlType.Q2_K, GgmlType.Q3_K, GgmlType.Q4_K, GgmlType.Q5_K, GgmlType.Q6_K, GgmlType.IQ4_NL, GgmlType.IQ4_XS, GgmlType.IQ3_S, GgmlType.IQ3_XXS,
+        GgmlType.IQ2_S, GgmlType.IQ2_XS, GgmlType.IQ2_XXS
     ];
 
     /// <summary>Rows with values of about [-magnitude, magnitude]: random quants and block scales that match the integer range of the type.</summary>
@@ -35,6 +36,11 @@ internal static class SyntheticWeights
             GgmlType.Q4_K => (0, 2, 63 * 15, 63),
             GgmlType.Q5_K => (0, 2, 63 * 31, 63),
             GgmlType.Q6_K => (208, -1, 128 * 32, 0),
+            GgmlType.IQ4_NL => (0, -1, 127, 0),
+            GgmlType.IQ4_XS => (0, -1, 32 * 127, 0),
+            GgmlType.IQ3_S => (0, -1, 31 * 15, 0),
+            GgmlType.IQ3_XXS => (0, -1, 31 * 31 / 2, 0),
+            GgmlType.IQ2_S or GgmlType.IQ2_XS or GgmlType.IQ2_XXS => (0, -1, 31 * 43 / 8, 0),
             _ => (-1, -1, 1, 1)
         };
         float Scale() => magnitude * (float)(0.5 + rng.NextDouble());

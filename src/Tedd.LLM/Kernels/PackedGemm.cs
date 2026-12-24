@@ -95,8 +95,12 @@ internal static unsafe partial class PackedGemm
     // float D[16] | float Dmin[16] | min pairs int16 4x32 | scales int16 8x32 | u8 weights [64 steps][16 rows][4 columns].
     private const int KMins = 128, KScales = 384, KWeights = 896, KPanelBytes = KWeights + 4096;
 
+    // IQ4_XS panel: the same, but the weights (the values + 128) are two planes for each 32 columns: low nibbles, then high nibbles. Each plane has its scales, and Dmin is not used.
+    private const int KTwoWeights = KScales + 1024, KTwoPanelBytes = KTwoWeights + 8192;
+
     // Q6_K panel: float D[16] | scales int16 16x32 | u8 weights. Q3_K uses the same panel: 8 * (its weights + 4), with D / 8.
-    private const int K6Scales = 64, K6Weights = K6Scales + 1024, K6PanelBytes = K6Weights + 4096;
+    // The 2-bit IQ types have two weight planes for each 16 columns. The sum of the two is the value.
+    private const int K6Scales = 64, K6Weights = K6Scales + 1024, K6PanelBytes = K6Weights + 4096, K6TwoPanelBytes = K6Weights + 8192;
 
     // Q2_K panel: float D[16] | float Dmin[16] | min pairs int16 8x32 | scales int16 16x32 | u8 weights.
     private const int K2Mins = 128, K2Scales = K2Mins + 512, K2Weights = K2Scales + 1024, K2PanelBytes = K2Weights + 4096;
@@ -124,7 +128,7 @@ internal static unsafe partial class PackedGemm
 
     // Private memory of a unit: a weight panel, then the sums of up to 2 projections [token][16 rows].
     // Private memory of a unit of the preparation, per token: x and the state (only with a prologue), then the quantized activations and their metadata for each kind of weights.
-    private const int PanelBytes = BlockCols / 32 * B8PanelBytes;
+    private const int PanelBytes = BlockCols / 256 * KTwoPanelBytes; // The largest panel
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Job
@@ -551,6 +555,12 @@ internal static unsafe partial class PackedGemm
             case GgmlType.Q4_K: KernelK<TN, Q4KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
             case GgmlType.Q5_K: KernelK<TN, Q5KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
             case GgmlType.Q2_K: KernelK16<TN, Q2KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.IQ4_XS: KernelK<TN, IQ4XSFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.IQ3_S: KernelK<TN, Q4KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.IQ2_S:
+            case GgmlType.IQ2_XS:
+            case GgmlType.IQ2_XXS: KernelK16<TN, IQ2Format>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.IQ3_XXS:
             case GgmlType.Q3_K:
             case GgmlType.Q6_K: KernelK16<TN, Q6KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
             case GgmlType.Q4_0: KernelB<TN, Q40Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride); break;
@@ -1057,7 +1067,9 @@ internal static unsafe partial class PackedGemm
     private readonly struct Q2KFormat : IFormat { public static bool HasMinimum => true; }
     private readonly struct Q4KFormat : IFormat;
     private readonly struct Q5KFormat : IFormat { public static int Splits => 2; }
+    private readonly struct IQ4XSFormat : IFormat { public static bool TwoPlanes => true; }
     private readonly struct Q6KFormat : IFormat;
+    private readonly struct IQ2Format : IFormat { public static bool TwoPlanes => true; }
     private readonly struct Q40Format : IFormat { public static int OffsetShift => 3; }
     private readonly struct Q41Format : IFormat { public static int OffsetShift => 3; public static bool HasMinimum => true; }
     private readonly struct Q50Format : IFormat { public static int OffsetShift => 4; }
@@ -1120,7 +1132,10 @@ internal static unsafe partial class PackedGemm
         }
     }
 
-    /// <summary>Q4_K / Q5_K: u4 products can be summed 8 times in int16 (15 * 127 * 2 * 8 = 30480), u5 products 4 times.</summary>
+    /// <summary>
+    /// Q4_K / Q5_K: u4 products can be summed 8 times in int16 (15 * 127 * 2 * 8 = 30480), u5 products 4 times.
+    /// IQ4_XS is (low nibble + 16 * high nibble - 128) and runs as two planes of 32 columns, because u8 products saturate int16. The scales of the high plane contain the factor 16.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelK<TN, TF>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride)
         where TN : struct, ITokens where TF : struct, IFormat
@@ -1128,12 +1143,12 @@ internal static unsafe partial class PackedGemm
         byte* raw = stackalloc byte[8 * 32 + 32];
         var sum = (int*)(((nint)raw + 31) & ~31);
         nint q1 = (nint)qStride, q2 = 2 * q1, q3 = 3 * q1;
-        for (var sb = 0; sb < superBlocks; sb++, w += KPanelBytes, meta += KMetaBytes)
+        for (var sb = 0; sb < superBlocks; sb++, w += TF.TwoPlanes ? KTwoPanelBytes : KPanelBytes, meta += KMetaBytes)
         {
-            var wp = w + KWeights;
+            var wp = w + (TF.TwoPlanes ? KTwoWeights : KWeights);
             var sc = (short*)(w + KScales);
             for (var i = 0; i < 2 * TN.N; i++) Avx.Store(sum + i * 8, Vector256<int>.Zero);
-            for (var part = 8 * TF.Splits; part > 0; part--)
+            for (var part = TF.TwoPlanes ? 16 : 8 * TF.Splits; part > 0; part--)
             {
                 var a00 = Vector256<short>.Zero; var a01 = a00; var a10 = a00; var a11 = a00; var a20 = a00; var a21 = a00; var a30 = a00; var a31 = a00;
                 Step<TN>(wp, q, q1, q2, q3, 0, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
@@ -1148,7 +1163,7 @@ internal static unsafe partial class PackedGemm
                     Step<TN>(wp, q, q1, q2, q3, 7, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
                 }
                 wp += 512 / TF.Splits;
-                q += 32 / TF.Splits;
+                if (!TF.TwoPlanes || (part & 1) != 0) q += 32 / TF.Splits;
                 var s0 = Avx.LoadVector256(sc);
                 var s1 = Avx.LoadVector256(sc + 16);
                 AddInt32(sum, Avx2.MultiplyAddAdjacent(a00, s0));
@@ -1175,6 +1190,13 @@ internal static unsafe partial class PackedGemm
                         Avx2.Add(Avx2.MultiplyAddAdjacent(b01, Avx.LoadVector256(mp)), Avx2.MultiplyAddAdjacent(b23, Avx.LoadVector256(mp + 32))),
                         Avx2.Add(Avx2.MultiplyAddAdjacent(b45, Avx.LoadVector256(mp + 64)), Avx2.MultiplyAddAdjacent(b67, Avx.LoadVector256(mp + 96))));
                     var a = acc + t * accStride + v * 8;
+                    if (TF.TwoPlanes)
+                    {
+                        // The minimum is an integer times D.
+                        var total = Avx2.Subtract(Avx.LoadVector256(sum + t * 16 + v * 8), mins);
+                        Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + v * 8)), Avx.ConvertToVector256Single(total), Avx.LoadVector256(a)));
+                        continue;
+                    }
                     var f = Fma.MultiplyAddNegated(Avx.Multiply(d, Avx.LoadVector256((float*)w + 16 + v * 8)), Avx.ConvertToVector256Single(mins), Avx.LoadVector256(a));
                     Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + v * 8)), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16 + v * 8)), f));
                 }
@@ -1185,6 +1207,7 @@ internal static unsafe partial class PackedGemm
     /// <summary>
     /// Q2_K / Q3_K / Q6_K: 16 columns have one scale per row. For Q6_K and Q3_K, the int16 sums start at (-32 * column sums), so they end at the exact sums of the
     /// signed weights. Additions wrap, therefore only the end value must fit in int16: at most 32 * 127 * 2 * 4 = 32512.
+    /// The values of the 2-bit IQ types are larger (43), so they are two planes with the same scales.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelK16<TN, TF>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride)
@@ -1194,13 +1217,13 @@ internal static unsafe partial class PackedGemm
         var sum = (int*)(((nint)raw + 31) & ~31);
         nint q1 = (nint)qStride, q2 = 2 * q1, q3 = 3 * q1;
         nint m1 = (nint)metaStride, m2 = 2 * m1, m3 = 3 * m1;
-        for (var sb = 0; sb < superBlocks; sb++, w += TF.HasMinimum ? K2PanelBytes : K6PanelBytes, meta += KMetaBytes)
+        for (var sb = 0; sb < superBlocks; sb++, w += TF.HasMinimum ? K2PanelBytes : TF.TwoPlanes ? K6TwoPanelBytes : K6PanelBytes, meta += KMetaBytes)
         {
             var wp = w + (TF.HasMinimum ? K2Weights : K6Weights);
             var sc = (short*)(w + (TF.HasMinimum ? K2Scales : K6Scales));
             var start = meta + KPairs16;
             for (var i = 0; i < 2 * TN.N; i++) Avx.Store(sum + i * 8, Vector256<int>.Zero);
-            for (var group = 16; group > 0; group--)
+            for (var group = TF.TwoPlanes ? 32 : 16; group > 0; group--)
             {
                 var a00 = TF.HasMinimum ? Vector256<short>.Zero : Avx2.BroadcastScalarToVector256((int*)start).AsInt16(); var a01 = a00;
                 var a10 = TN.N > 1 && !TF.HasMinimum ? Avx2.BroadcastScalarToVector256((int*)(start + m1)).AsInt16() : Vector256<short>.Zero; var a11 = a10;
@@ -1217,7 +1240,9 @@ internal static unsafe partial class PackedGemm
                 if (TN.N > 1) { AddInt32(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); AddInt32(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
                 if (TN.N > 2) { AddInt32(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); AddInt32(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
                 if (TN.N > 3) { AddInt32(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); AddInt32(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
-                wp += 256; q += 16; sc += 32; start += 4;
+                wp += 256;
+                if (TF.TwoPlanes && (group & 1) == 0) continue; // The second plane is next.
+                q += 16; sc += 32; start += 4;
             }
 
             for (var t = 0; t < TN.N; t++)
@@ -1343,6 +1368,13 @@ internal static unsafe partial class PackedGemm
             case GgmlType.Q5_0: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ5), nameof(KernelB), typeof(Q50Format)); break;
             case GgmlType.Q5_1: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ5), nameof(KernelB), typeof(Q51Format)); break;
             case GgmlType.Q8_0: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedQ80), nameof(KernelB), typeof(Q80Format)); break;
+            case GgmlType.IQ4_NL: AddQuantized(nameof(QuantizeB), nameof(PackInterleavedIQ4NL), nameof(KernelB), typeof(Q80Format)); break;
+            case GgmlType.IQ4_XS: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedIQ4XS), nameof(KernelK), typeof(IQ4XSFormat)); break;
+            case GgmlType.IQ3_S: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedIQ3S), nameof(KernelK), typeof(Q4KFormat)); break;
+            case GgmlType.IQ3_XXS: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedCodes16), nameof(KernelK16), typeof(Q6KFormat)); break;
+            case GgmlType.IQ2_S:
+            case GgmlType.IQ2_XS:
+            case GgmlType.IQ2_XXS: AddQuantized(nameof(QuantizeK), nameof(PackInterleavedCodes16), nameof(KernelK16), typeof(IQ2Format)); break;
             case GgmlType.F32: AddFloat(typeof(F32Weights)); break;
             case GgmlType.F16: AddFloat(typeof(F16Weights)); break;
             case GgmlType.BF16: AddFloat(typeof(BF16Weights)); break;

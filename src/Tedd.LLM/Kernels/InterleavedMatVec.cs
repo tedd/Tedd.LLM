@@ -44,6 +44,8 @@ internal static unsafe class InterleavedMatVec
         GgmlType.Q4_K => (256, 1120, 2),
         GgmlType.Q5_K => (256, 1376, 2),
         GgmlType.Q6_K => (256, 1664, 1),
+        GgmlType.IQ4_NL => (32, 128, 1),
+        _ when Codebook.ScaleBytes(type) != 0 => (256, Rows * (Codebook.ScaleBytes(type) + Codebook.CodeBytes), 1),
         _ => throw new NotSupportedException(type.ToString())
     };
 
@@ -96,6 +98,7 @@ internal static unsafe class InterleavedMatVec
         var (columns, vectorBytes, scaleCount) = Shape(type);
         var n = k / columns;
         var scales = (ushort*)panel;
+        byte* decoded = stackalloc byte[Rows * Codebook.MaxDecodedBytes];
         panel += ScaleBytes(n, scaleCount);
         for (var i = 0; i < n; i++, panel += vectorBytes)
         {
@@ -103,6 +106,7 @@ internal static unsafe class InterleavedMatVec
             {
                 case GgmlType.Q4_0:
                 case GgmlType.Q4_1:
+                case GgmlType.IQ4_NL:
                     Scale(src, rowBytes, 0, ref scales);
                     if (type == GgmlType.Q4_1) Scale(src, rowBytes, 2, ref scales);
                     src += 2 * scaleCount;
@@ -153,6 +157,22 @@ internal static unsafe class InterleavedMatVec
                     Dwords(src, rowBytes, 32, panel + 640);
                     src += sizeof(BlockQ6_K);
                     break;
+                case GgmlType.IQ4_XS:
+                case GgmlType.IQ3_S:
+                case GgmlType.IQ3_XXS:
+                case GgmlType.IQ2_S:
+                case GgmlType.IQ2_XS:
+                case GgmlType.IQ2_XXS:
+                {
+                    // 8 or 16 bytes with an integer scale each, then the codes.
+                    Scale(src, rowBytes, 0, ref scales);
+                    var decodedBytes = vectorBytes / Rows;
+                    for (var r = 0; r < Rows; r++)
+                        Codebook.Decode(type, src + r * rowBytes, (sbyte*)decoded + r * decodedBytes, decoded + r * decodedBytes + Codebook.ScaleBytes(type));
+                    Dwords(decoded, decodedBytes, decodedBytes / 4, panel);
+                    src += GgmlTypeInfo.TypeSize(type);
+                    break;
+                }
             }
         }
     }
@@ -225,7 +245,8 @@ internal static unsafe class InterleavedMatVec
     /// <summary>dst[0..8] = the dot products of the 8 rows of one panel. Prefetches stop at <paramref name="last"/>.</summary>
     internal static void Panel(GgmlType tagged, byte* w, byte* last, BlockQ8_1* q81, BlockQ8_K* q8k, int k, float* dst)
     {
-        switch ((GgmlType)((int)tagged & ~Tag))
+        var type = (GgmlType)((int)tagged & ~Tag);
+        switch (type)
         {
             case GgmlType.Q4_0: PanelQ4<Symmetric>(w, last, q81, k / 32, dst); break;
             case GgmlType.Q4_1: PanelQ4<WithMinimum>(w, last, q81, k / 32, dst); break;
@@ -237,7 +258,14 @@ internal static unsafe class InterleavedMatVec
             case GgmlType.Q4_K: PanelQ4K(w, last, q8k, k / 256, dst); break;
             case GgmlType.Q5_K: PanelQ5K(w, last, q8k, k / 256, dst); break;
             case GgmlType.Q6_K: PanelQ6K(w, last, q8k, k / 256, dst); break;
-            default: throw new NotSupportedException(tagged.ToString());
+            case GgmlType.IQ4_NL: PanelIQ4NL(w, last, q81, k / 32, dst); break;
+            case GgmlType.IQ4_XS:
+            case GgmlType.IQ2_XXS: PanelCodes<WideValues>(type, w, last, q8k, k / 256, dst); break;
+            case GgmlType.IQ3_S:
+            case GgmlType.IQ3_XXS: PanelCodes<NarrowValues>(type, w, last, q8k, k / 256, dst); break;
+            case GgmlType.IQ2_S:
+            case GgmlType.IQ2_XS: PanelCodes<TwoScales>(type, w, last, q8k, k / 256, dst); break;
+            default: throw new NotSupportedException(type.ToString());
         }
     }
 
@@ -750,6 +778,112 @@ internal static unsafe class InterleavedMatVec
         Avx.Store(dst, acc);
     }
 
+    // =========================================================================
+    // 4-bit codes of a table (see Codebook)
+    // =========================================================================
+
+    private interface ICodes
+    {
+        /// <summary>The values are at most 31, so that an int16 can hold the sum of 4 products with pairs of activations. Of larger values, it can hold only one.</summary>
+        static virtual bool IsNarrow => false;
+        /// <summary>The second 16 of each 32 columns have their own integer scale.</summary>
+        static virtual bool HasTwoScales => false;
+    }
+    private readonly struct NarrowValues : ICodes { public static bool IsNarrow => true; }
+    private readonly struct WideValues : ICodes;
+    private readonly struct TwoScales : ICodes { public static bool HasTwoScales => true; }
+
+    /// <summary>The products of 4 columns of 8 rows with their activations, as int16 pairs. A shuffle uses the low 4 bits of <paramref name="codes"/>, which must be less than 16.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> CodeDot(Vector256<byte> codes, Vector256<sbyte> table, sbyte* q)
+    {
+        var v = Avx2.Shuffle(table, codes.AsSByte());
+        return Avx2.MultiplyAddAdjacent(Avx2.Abs(v), Avx2.Sign(Four(q), v));
+    }
+
+    /// <summary>The products of 32 columns, times the integer scales of their halves.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> CodeDot32<T>(byte* w, sbyte* q, Vector256<sbyte> table, Vector256<short> scale, Vector256<short> second) where T : struct, ICodes
+    {
+        var low = Vector256.Create((byte)0x0F);
+        var x0 = Avx.LoadVector256(w);
+        var x1 = Avx.LoadVector256(w + 32);
+        var x2 = Avx.LoadVector256(w + 64);
+        var x3 = Avx.LoadVector256(w + 96);
+        var a0 = CodeDot(Avx2.And(x0, low), table, q);
+        var a1 = CodeDot(Avx2.And(x1, low), table, q + 4);
+        var a2 = CodeDot(Avx2.And(x2, low), table, q + 8);
+        var a3 = CodeDot(Avx2.And(x3, low), table, q + 12);
+        var b0 = CodeDot(High(x0), table, q + 16);
+        var b1 = CodeDot(High(x1), table, q + 20);
+        var b2 = CodeDot(High(x2), table, q + 24);
+        var b3 = CodeDot(High(x3), table, q + 28);
+        if (T.IsNarrow)
+        {
+            var a = Avx2.Add(Avx2.Add(a0, a1), Avx2.Add(a2, a3));
+            var b = Avx2.Add(Avx2.Add(b0, b1), Avx2.Add(b2, b3));
+            return Avx2.Add(Avx2.MultiplyAddAdjacent(a, scale), Avx2.MultiplyAddAdjacent(b, second));
+        }
+        var sum = Avx2.Add(Avx2.MultiplyAddAdjacent(a0, scale), Avx2.MultiplyAddAdjacent(a1, scale));
+        sum = Avx2.Add(sum, Avx2.Add(Avx2.MultiplyAddAdjacent(a2, scale), Avx2.MultiplyAddAdjacent(a3, scale)));
+        sum = Avx2.Add(sum, Avx2.Add(Avx2.MultiplyAddAdjacent(b0, second), Avx2.MultiplyAddAdjacent(b1, second)));
+        return Avx2.Add(sum, Avx2.Add(Avx2.MultiplyAddAdjacent(b2, second), Avx2.MultiplyAddAdjacent(b3, second)));
+    }
+
+    /// <summary>Group <paramref name="index"/> of 32 columns in a half block.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> CodeGroup<T>(byte* w, sbyte* q, Vector256<sbyte> table, Vector256<byte> scales, Vector256<byte> second, [ConstantExpected] uint index) where T : struct, ICodes
+    {
+        var scale = SignedScale(scales, index);
+        return CodeDot32<T>(w + 128 * index, q + 32 * index, table, scale, T.HasTwoScales ? SignedScale(second, index) : scale);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PanelIQ4NL(byte* w, byte* last, BlockQ8_1* y, int n, float* dst)
+    {
+        var scales = (ushort*)w;
+        w = Vectors(w, ScaleBytes(n, 1), last);
+        var table = Codebook.Table(GgmlType.IQ4_NL);
+        var acc = Vector256<float>.Zero;
+        for (; n > 0; n--, w += 128, y++, scales += Rows)
+        {
+            PrefetchBlock(w, last, 128);
+            var sum = CodeDot32<WideValues>(w, y->Qs, table, Vector256<short>.One, Vector256<short>.One);
+            acc = Fma.MultiplyAdd(Avx.Multiply(Halves(scales), Avx.BroadcastScalarToVector256(&y->D)), Avx.ConvertToVector256Single(sum), acc);
+        }
+        Avx.Store(dst, acc);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PanelCodes<T>(GgmlType type, byte* w, byte* last, BlockQ8_K* y, int n, float* dst) where T : struct, ICodes
+    {
+        var scales = (ushort*)w;
+        w = Vectors(w, ScaleBytes(n, 1), last);
+        var table = Codebook.Table(type);
+        var unit = Codebook.Unit(type);
+        var acc = Vector256<float>.Zero;
+        for (; n > 0; n--, y++, scales += Rows)
+        {
+            var integerScales = w;
+            var q = y->Qs;
+            var sum = Vector256<int>.Zero;
+            w += T.HasTwoScales ? 128 : 64;
+            for (var half = 0; half < 2; half++, w += 512, q += 128)
+            {
+                PrefetchBlock(w, last, 256);
+                PrefetchBlock(w + 256, last, 256);
+                var first = Avx.LoadVector256(integerScales + half * 32);
+                var second = T.HasTwoScales ? Avx.LoadVector256(integerScales + half * 32 + 64) : first;
+                sum = Avx2.Add(sum, CodeGroup<T>(w, q, table, first, second, 0));
+                sum = Avx2.Add(sum, CodeGroup<T>(w, q, table, first, second, 1));
+                sum = Avx2.Add(sum, CodeGroup<T>(w, q, table, first, second, 2));
+                sum = Avx2.Add(sum, CodeGroup<T>(w, q, table, first, second, 3));
+            }
+            acc = Fma.MultiplyAdd(Avx.Multiply(Halves(scales), Vector256.Create(y->D * unit)), Avx.ConvertToVector256Single(sum), acc);
+        }
+        Avx.Store(dst, acc);
+    }
+
     /// <summary>Names the methods that the first prompt needs for weights of this format.</summary>
     internal static void AddFirstMethods(KernelPreparation list, GgmlType type)
     {
@@ -766,6 +900,13 @@ internal static unsafe class InterleavedMatVec
             case GgmlType.Q5_0: list.Add(self, nameof(PanelQ5), [typeof(Symmetric)]); break;
             case GgmlType.Q5_1: list.Add(self, nameof(PanelQ5), [typeof(WithMinimum)]); break;
             case GgmlType.Q8_0: list.Add(self, nameof(PanelQ80)); break;
+            case GgmlType.IQ4_NL: list.Add(self, nameof(PanelIQ4NL)); break;
+            case GgmlType.IQ4_XS:
+            case GgmlType.IQ2_XXS: list.Add(self, nameof(PanelCodes), [typeof(WideValues)]); break;
+            case GgmlType.IQ2_S:
+            case GgmlType.IQ2_XS: list.Add(self, nameof(PanelCodes), [typeof(TwoScales)]); break;
+            case GgmlType.IQ3_S:
+            case GgmlType.IQ3_XXS: list.Add(self, nameof(PanelCodes), [typeof(NarrowValues)]); break;
             default: return;
         }
         list.Add(self, nameof(MatVecRows), nameof(Panel));
