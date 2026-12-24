@@ -146,7 +146,9 @@ public static class GenerationRunner
         var sampler = new TokenSampler(tokenizer, sampling, request.Grammar);
         sampler.SeedHistory(promptTokens);
 
+        // Not in the scheduler: with a grammar, this can take longer than a pass of the model, and other generations would wait.
         LogitSelection Selection() => request.SelectLogits ? sampler.Selection() : LogitSelection.All;
+        var firstSelection = Selection();
 
         // 3. Take a slot with the best cached prefix and evaluate the other prompt tokens in chunks. The slot is selected at the start of the first chunk, not when the
         // request arrives: a request with the same system prompt can have finished its prefill in the meantime.
@@ -170,7 +172,7 @@ public static class GenerationRunner
             var end = offset + chunkLen;
             var isLast = end == promptTokens.Length;
             var states = engine.ForwardTokensAndSave(seq, promptTokens.AsSpan(offset, chunkLen), isLast ? logits : [], isLast,
-                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? Selection() : default);
+                Array.FindAll(savePositions, p => p >= offset && p < end), isLast ? firstSelection : default);
             offset = end;
             if (!request.CachePrompt) return;
             slot.Cached = new(promptTokens, offset);
@@ -268,7 +270,8 @@ public static class GenerationRunner
                     if (isAlone)
                     {
                         var remaining = maxGen - step - 1;
-                        await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, Selection()));
+                        var selection = Selection();
+                        await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, selection));
                         continue;
                     }
                     if (decoder.AdvanceWithoutPass(nextTok, Selection())) continue;

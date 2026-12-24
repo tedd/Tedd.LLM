@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Tedd.LLM.Cli.Models;
 using Tedd.LLM.Cli.Runtime;
+using Tedd.LLM.Cli.Sampling;
 using Tedd.LLM.Cli.Server;
 using Xunit;
 
@@ -95,6 +96,30 @@ public sealed class GrammarRequestTests
         Assert.Equal(HttpStatusCode.OK, status);
         using (var result = JsonDocument.Parse(body)) Assert.Equal("abc", result.RootElement.GetProperty("content").GetString());
     });
+
+    /// <summary>The first choice of a token needs millions of steps of this grammar. They must not occupy the engine.</summary>
+    [Fact]
+    public Task ASlowGrammarDoesNotDelayOtherGenerations() => LookupDecodingTests.WithModelsAsync(1, async models =>
+    {
+        var copies = string.Join(" | ", Enumerable.Range(0, 16).Select(i => $"([a-z]?){{0,2000}} \"{(char)('A' + i)}\""));
+        var slow = new SamplingParams { GrammarText = "root ::= [a-z] root \"1\" | copies \"1\"\ncopies ::= " + copies, Temperature = 0, MaxTokens = 1 };
+        var hasText = false;
+        var first = Task.Run(() => GenerationRunner.GenerateAsync(
+            models[0],
+            new GenerationRequest { Prompt = "ab", Sampling = slow, Grammar = slow.CompileGrammar() },
+            _ => { Volatile.Write(ref hasText, true); return Task.CompletedTask; },
+            freshlyLoaded: false,
+            CancellationToken.None));
+        await Task.Delay(100);
+        for (var i = 0; i < 3; i++)
+        {
+            var other = new GenerationRequest { Prompt = "cd", Sampling = LookupDecodingTests.CreateSampling("greedy", 1) };
+            await GenerationRunner.GenerateAsync(models[0], other, _ => Task.CompletedTask, freshlyLoaded: false, CancellationToken.None);
+        }
+        Assert.False(Volatile.Read(ref hasText));
+        await first;
+        Assert.True(hasText);
+    }, parallel: 2);
 
     /// <summary>As a socket, it keeps the order of the calls, but a call is complete only when the client reads.</summary>
     private sealed class SlowStream : MemoryStream
