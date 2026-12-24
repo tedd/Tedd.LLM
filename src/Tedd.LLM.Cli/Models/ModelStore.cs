@@ -1,5 +1,7 @@
 // Purpose: local GGUF & Ollama-compatible model registry managing manifests, blobs, Modelfile definitions, and read-only Ollama store discovery.
 // Responsibilities: resolve model names or direct .gguf paths, add verified blobs, list/create/copy/delete/inspect models, and format Ollama-compatible model metadata.
+// Design intent: a file gets its name only when it is complete, so that requests can read the store without a lock while other requests or programs change it.
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -49,6 +51,9 @@ public sealed class ModelStore
 
     public string PrimaryRoot { get; }
     public string OllamaReadOnlyRoot { get; }
+
+    /// <summary>Time in which a change tries again while another request or program has the file open.</summary>
+    internal TimeSpan InUseTimeout { get; init; } = TimeSpan.FromSeconds(2);
 
     public ModelStore(string explicitRoot = null, bool discoverOllamaStore = true)
     {
@@ -201,14 +206,69 @@ public sealed class ModelStore
         }
     }
 
-    /// <summary>Delete the parts of blobs that stayed because their process ended. A file that is less than one day old can belong to another process that still writes it.</summary>
+    /// <summary>
+    /// Delete the parts of blobs and manifests that stayed because their process ended. A file that is less than one day old can belong to another process that still writes it.
+    /// </summary>
     public void DeleteOldParts()
     {
-        if (!Directory.Exists(BlobsDir)) return;
-        foreach (var part in Directory.EnumerateFiles(BlobsDir, "*.part", new EnumerationOptions { IgnoreInaccessible = true }))
+        foreach (var dir in new[] { BlobsDir, ManifestsDir })
         {
-            if (File.GetLastWriteTimeUtc(part) >= DateTime.UtcNow.AddDays(-1)) continue;
-            try { File.Delete(part); } catch { } // The next start tries again.
+            if (!Directory.Exists(dir)) continue;
+            foreach (var part in Directory.EnumerateFiles(dir, "*.part", new EnumerationOptions { IgnoreInaccessible = true }))
+            {
+                if (File.GetLastWriteTimeUtc(part) >= DateTime.UtcNow.AddDays(-1)) continue;
+                try { File.Delete(part); } catch { } // The next start tries again.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Read a small file of the store. The result is null if the file is not there, for example because another request has deleted it. Windows needs the sharing mode: without it, the read fails
+    /// while another request replaces the file, and a deletion fails during the read.
+    /// </summary>
+    private static string ReadText(string path)
+    {
+        try
+        {
+            using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8);
+            return reader.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (UnauthorizedAccessException) when (!File.Exists(path)) { return null; } // The answer of Windows while the deletion runs.
+    }
+
+    /// <summary>Write a manifest. Readers find the old or the new text, but never a part of it, also if this process ends during the write.</summary>
+    /// <param name="write">Writes the manifest to a new file.</param>
+    private void WriteManifest(string path, Action<string> write)
+    {
+        var part = Path.Combine(ManifestsDir, $"{Guid.NewGuid():N}.part"); // Not in the directory of a model, because each file there is a tag.
+        try
+        {
+            write(part);
+            RetryWhileInUse(() =>
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!); // Each time, because the deletion of another model can remove the empty directory.
+                File.Move(part, path, overwrite: true);
+            });
+        }
+        finally
+        {
+            try { File.Delete(part); } catch { } // No effect if the manifest is complete. If it fails, DeleteOldParts deletes the file later.
+        }
+    }
+
+    /// <summary>Do a change of a file, and try again for a short time if it fails. In Windows, a file cannot be replaced while it is open, and other programs can also prevent its deletion.</summary>
+    private void RetryWhileInUse(Action change)
+    {
+        var time = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                change();
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && time.Elapsed < InUseTimeout) { Thread.Sleep(5); }
         }
     }
 
@@ -256,7 +316,8 @@ public sealed class ModelStore
             var manifestsRoot = Path.Combine(root, "manifests");
             if (!Directory.Exists(manifestsRoot)) return;
 
-            foreach (var file in Directory.EnumerateFiles(manifestsRoot, "*", SearchOption.AllDirectories))
+            // Another request can delete a model at this time. Then its directory is not accessible.
+            foreach (var file in Directory.EnumerateFiles(manifestsRoot, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }))
             {
                 try
                 {
@@ -385,8 +446,7 @@ public sealed class ModelStore
             manifest.ExternalModelPath = ggufPath;
 
         var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
-        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-        File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest, JsonOpts), Encoding.UTF8);
+        WriteManifest(manifestPath, part => File.WriteAllText(part, JsonSerializer.Serialize(manifest, JsonOpts), Encoding.UTF8));
 
         return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
     }
@@ -397,8 +457,7 @@ public sealed class ModelStore
         EnsureDirectories();
         var (reg, ns, model, tag, display) = ParseModelName(modelName);
         var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
-        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-        File.WriteAllText(manifestPath, manifestJson, Encoding.UTF8);
+        WriteManifest(manifestPath, part => File.WriteAllText(part, manifestJson, Encoding.UTF8));
         return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
     }
 
@@ -425,9 +484,7 @@ public sealed class ModelStore
         var srcManifest = GetManifestPath(PrimaryRoot, sReg, sNs, sModel, sTag);
         if (File.Exists(srcManifest))
         {
-            var dstManifest = GetManifestPath(PrimaryRoot, dReg, dNs, dModel, dTag);
-            Directory.CreateDirectory(Path.GetDirectoryName(dstManifest)!);
-            File.Copy(srcManifest, dstManifest, overwrite: true);
+            WriteManifest(GetManifestPath(PrimaryRoot, dReg, dNs, dModel, dTag), part => File.Copy(srcManifest, part));
             return true;
         }
 
@@ -451,7 +508,7 @@ public sealed class ModelStore
             return false;
 
         var oldDigests = ExtractReferencedDigests(manifestPath);
-        File.Delete(manifestPath);
+        RetryWhileInUse(() => File.Delete(manifestPath));
         CleanupEmptyParents(Path.GetDirectoryName(manifestPath), ManifestsDir);
 
         // Garbage-collect unreferenced blobs inside PrimaryRoot/blobs (never touches external files or ~/.ollama).
@@ -517,7 +574,8 @@ public sealed class ModelStore
 
     private LocalModelEntry LoadManifestEntry(string root, string manifestPath, string displayName, bool isOllamaStore)
     {
-        var json = File.ReadAllText(manifestPath, Encoding.UTF8);
+        var json = ReadText(manifestPath);
+        if (json == null) return null;
         using var doc = JsonDocument.Parse(json);
         var el = doc.RootElement;
 
@@ -594,15 +652,15 @@ public sealed class ModelStore
                     if (!File.Exists(blobPath)) continue;
 
                     if (mediaType == MediaTypeTemplate && template == null)
-                        template = File.ReadAllText(blobPath, Encoding.UTF8);
+                        template = ReadText(blobPath);
                     else if (mediaType == MediaTypeSystem && system == null)
-                        system = File.ReadAllText(blobPath, Encoding.UTF8);
+                        system = ReadText(blobPath);
                     else if (mediaType == MediaTypeLicense && license == null)
-                        license = File.ReadAllText(blobPath, Encoding.UTF8);
+                        license = ReadText(blobPath);
                     else if (mediaType == MediaTypeParams && parameters.Count == 0)
-                        ParseOllamaParamsBlob(File.ReadAllText(blobPath, Encoding.UTF8), parameters);
+                        ParseOllamaParamsBlob(ReadText(blobPath), parameters);
                     else if (mediaType == MediaTypeMessages && messages.Count == 0)
-                        ParseOllamaMessagesBlob(File.ReadAllText(blobPath, Encoding.UTF8), messages);
+                        ParseOllamaMessagesBlob(ReadText(blobPath), messages);
                 }
             }
         }
@@ -723,7 +781,7 @@ public sealed class ModelStore
         var list = new List<string>();
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+            using var doc = JsonDocument.Parse(ReadText(manifestPath));
             if (doc.RootElement.TryGetProperty("externalModelPath", out var ext) && ext.ValueKind == JsonValueKind.String)
                 return list; // External files are never stored as managed blobs.
             if (doc.RootElement.TryGetProperty("config", out var cfg) && cfg.TryGetProperty("digest", out var cd) && cd.ValueKind == JsonValueKind.String)

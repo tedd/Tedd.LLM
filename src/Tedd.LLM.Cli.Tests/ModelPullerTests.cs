@@ -95,20 +95,22 @@ public sealed class ModelPullerTests
         {
             var store = new ModelStore(Path.Combine(dir, "store"), discoverOllamaStore: false);
             store.EnsureDirectories();
-            void Add(string name, int days)
+            void Add(string directory, string name, int days)
             {
-                var path = Path.Combine(store.BlobsDir, name);
+                var path = Path.Combine(directory, name);
                 File.WriteAllText(path, name);
                 File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-days));
             }
-            Add("download-1.part", 2);
-            Add("sha256-1.part", 2);
-            Add("running.part", 0); // Another process can still write this file.
-            Add("sha256-1", 2);
+            Add(store.BlobsDir, "download-1.part", 2);
+            Add(store.BlobsDir, "sha256-1.part", 2);
+            Add(store.BlobsDir, "running.part", 0); // Another process can still write this file.
+            Add(store.BlobsDir, "sha256-1", 2);
+            Add(store.ManifestsDir, "manifest.part", 2);
             using var manager = new ModelManager(store);
             await using var server = new ApiServer(manager, "127.0.0.1", 0);
             server.Start();
             Assert.Equal(["running.part", "sha256-1"], Directory.GetFiles(store.BlobsDir).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+            Assert.Empty(Directory.GetFiles(store.ManifestsDir));
         }
         finally { TeddLlmCliTests.CleanupTempDir(dir); }
     }
