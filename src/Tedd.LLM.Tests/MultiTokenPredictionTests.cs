@@ -192,6 +192,56 @@ public sealed class MultiTokenPredictionTests
     });
 
     [Fact]
+    public void TheRowsOfSharedPassesFollowInParts() => WithModel("qwen35-mtp", GgmlType.F32, weights =>
+    {
+        using var engine = CreateEngine(weights);
+        var vocab = weights.Params.VocabSize;
+        var tokens = RandomTokens(weights, 155, new Random(12));
+        var states = States(engine, tokens);
+        var logits = new float[vocab];
+        using var seq = engine.CreateSequence();
+        using var other = engine.CreateSequence();
+        engine.ForwardTokens(seq, tokens.AsSpan(0, 11), logits);
+        void Share(int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                engine.ForwardBatchSingleToken([other, seq], [tokens[i], tokens[seq.TokenCount]], [new float[vocab], logits]);
+                Assert.Equal(seq.TokenCount, seq.NextnEnd + seq.WaitingTokens.Length);
+                Assert.InRange(seq.WaitingTokens.Length, 0, LlmEngine.MaxWaitingRows - 1);
+                Assert.InRange(seq.HiddenCount, 1, LlmEngine.MaxWaitingRows);
+            }
+        }
+        Share(85);
+        Assert.Equal(11 + 64, seq.NextnEnd);
+        var saved = seq.SaveRecurrentState(); // At token 96, with 21 waiting tokens
+        Share(5);
+        using (var fork = engine.ForkSequence(seq, saved)) Assert.InRange(Compare(engine, fork, tokens, states, 0), 0, 1e-3);
+        engine.RewindSequence(seq, saved);
+        Assert.Equal(21, seq.WaitingTokens.Length);
+        Share(2); // Fewer tokens than the 5 removed ones
+        using (var fork = engine.ForkSequence(seq))
+        {
+            engine.ForwardTokens(fork, tokens.AsSpan(fork.TokenCount, 3), logits);
+            Assert.InRange(Compare(engine, fork, tokens, states, 0), 0, 1e-3);
+        }
+        engine.RewindSequence(seq, saved);
+        Share(2);
+        engine.ForwardTokens(seq, tokens.AsSpan(seq.TokenCount, 3), logits);
+        Assert.InRange(Compare(engine, seq, tokens, states, 0), 0, 1e-3);
+        engine.RewindSequence(seq, saved);
+        Share(9);
+        Assert.InRange(Compare(engine, seq, tokens, states, 0), 0, 1e-3);
+        Assert.Equal(0, seq.NextnStart);
+        Assert.True(other.WaitingTokens.Length > 0);
+        engine.RewindSequence(other, 0);
+        Assert.Equal(0, other.WaitingTokens.Length);
+        Share(3);
+        Assert.Equal((0, 3), (other.WaitingStart, other.WaitingTokens.Length));
+        Assert.InRange(Compare(engine, other, tokens, states, 0), 0, 1e-3);
+    });
+
+    [Fact]
     public void RowsBeforeAGapAreNotUsed() => WithModel("qwen35-mtp", GgmlType.F32, weights =>
     {
         using var engine = CreateEngine(weights);
@@ -215,15 +265,20 @@ public sealed class MultiTokenPredictionTests
             Assert.NotSame(seq.Vocabulary, fork.Vocabulary);
         }
 
-        // A shared pass of several sequences leaves the hidden states, but it writes no rows.
+        // The rows of shared passes are written later: at the start of the next draft, or before the next pass of the sequence alone.
         using var other = engine.CreateSequence();
         engine.ForwardTokens(other, tokens.AsSpan(30, 10), logits);
         for (var i = 20; i < 23; i++) engine.ForwardBatchSingleToken([seq, other], [tokens[i], tokens[i + 20]], [logits, new float[vocab]]);
-        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 23);
-        Check(seq, states, 23);
+        Assert.Equal((20, 3), (seq.NextnEnd, seq.WaitingTokens.Length));
+        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 0);
+        using (var fork = engine.ForkSequence(seq))
+        {
+            engine.ForwardTokens(fork, tokens.AsSpan(23, 9), logits);
+            Check(fork, states, 0);
+        }
         engine.ForwardTokens(seq, tokens.AsSpan(23, 9), logits);
-        Check(seq, states, 23);
-        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 23);
+        Check(seq, states, 0);
+        using (var fork = engine.ForkSequence(seq)) Check(fork, states, 0);
 
         // A snapshot has no rows and no hidden state.
         using (var restored = LlmSequenceState.DeserializeCheckpoint(weights.Params, Context, seq.SerializeCheckpoint(seq.TokenCount)))
@@ -239,12 +294,12 @@ public sealed class MultiTokenPredictionTests
         using (var fork = engine.ForkSequence(seq, saved))
         {
             engine.ForwardTokens(fork, tokens.AsSpan(32, 10), logits);
-            Check(fork, Without(31), 23);
+            Check(fork, Without(31), 0);
         }
         engine.RewindSequence(seq, saved);
         Assert.False(engine.BeginNextn(seq, 5, 1));
         engine.ForwardTokens(seq, tokens.AsSpan(32, 10), logits);
-        Check(seq, Without(31), 23);
+        Check(seq, Without(31), 0);
         engine.RewindSequence(seq, 0);
         engine.ForwardTokens(seq, tokens.AsSpan(0, 4), logits);
         Check(seq, states, 0);

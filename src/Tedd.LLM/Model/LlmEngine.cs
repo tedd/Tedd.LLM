@@ -488,6 +488,7 @@ public sealed unsafe partial class LlmEngine : IDisposable
     // tokens stay in _norm.
     private void ForwardCpuTokens(LlmSequenceState seq, ReadOnlySpan<int> tokens, Span<float> outLogits, int firstLogit, int threads, ReadOnlySpan<LogitSelection> selections = default)
     {
+        if (_nextn != null) WriteWaitingRows(seq, threads);
         var nTok = tokens.Length;
         var startPos = seq.TokenCount;
         seq.EnsureKvCapacity(startPos + nTok);
@@ -774,8 +775,12 @@ public sealed unsafe partial class LlmEngine : IDisposable
         for (var b = 0; b < bCount; b++)
         {
             Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
-            seqs[b].KeepHidden(positions[b], KeepsHidden ? new ReadOnlySpan<float>(normPtr + (long)b * embd, embd) : default);
+            var state = new ReadOnlySpan<float>(normPtr + (long)b * embd, embd);
+            if (_nextn != null) seqs[b].AddWaiting(positions[b], tokens[b], state);
+            else seqs[b].KeepHidden(positions[b], KeepsHidden ? state : default);
         }
+        foreach (var seq in seqs)
+            if (seq.WaitingTokens.Length >= MaxWaitingRows) WriteWaitingRows(seq, threads);
         GC.KeepAlive(this); // As in ForwardCpuTokens
     }
 

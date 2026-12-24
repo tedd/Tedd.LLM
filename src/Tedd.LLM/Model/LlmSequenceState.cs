@@ -168,6 +168,8 @@ public sealed class LlmSequenceState : IDisposable
         {
             _tokenCount = value;
             NextnEnd = Math.Min(NextnEnd, value); // The rows of removed tokens do not become valid again.
+            var waiting = Math.Clamp(value - WaitingStart, 0, _waiting.Count);
+            _waiting.RemoveRange(waiting, _waiting.Count - waiting);
             DraftSequence?.Limit(value);
         }
     }
@@ -195,6 +197,24 @@ public sealed class LlmSequenceState : IDisposable
     /// <summary>The rows of <see cref="NextnKv"/> from the first position up to the second one are valid.</summary>
     internal int NextnStart { get; set; }
     internal int NextnEnd { get; set; }
+
+    // Tokens of shared passes, which did not write the rows of the block. Their hidden states follow the one of the token before them in _hidden.
+    private readonly List<int> _waiting = [];
+    internal int WaitingStart { get; private set; }
+    internal ReadOnlySpan<int> WaitingTokens => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_waiting);
+
+    /// <summary>The rows of the waiting tokens are written. Only the state of the last one is necessary for the next row.</summary>
+    internal void ClearWaiting()
+    {
+        _waiting.Clear();
+        var embd = Params.EmbeddingLength;
+        if (_hiddenCount <= 1) return;
+        _hidden.AsSpan((_hiddenCount - 1) * embd, embd).CopyTo(_hidden);
+        (_hiddenStart, _hiddenCount) = (_hiddenStart + _hiddenCount - 1, 1);
+    }
+
+    /// <summary>The number of hidden states in memory, for tests.</summary>
+    internal int HiddenCount => _hiddenCount;
 
     /// <summary>Statistics of the text for the drafts of this block, or null. The sequence of an ordinary draft model has them too.</summary>
     internal VocabularyUse Vocabulary { get; set; }
@@ -246,6 +266,19 @@ public sealed class LlmSequenceState : IDisposable
         states.CopyTo(_hidden);
         _hiddenStart = start;
         _hiddenCount = states.Length / Params.EmbeddingLength;
+    }
+
+    /// <summary>Keep a token of a shared pass and its hidden state until the block writes its row.</summary>
+    internal void AddWaiting(int position, int token, ReadOnlySpan<float> state)
+    {
+        if (_waiting.Count == 0) WaitingStart = position;
+        _waiting.Add(token);
+        var row = position - _hiddenStart;
+        if (row < 0 || row > _hiddenCount) (_hiddenStart, row) = (position, 0);
+        _hiddenCount = row + 1; // The states of removed tokens end here.
+        var end = _hiddenCount * state.Length;
+        if (_hidden.Length < end) Array.Resize(ref _hidden, Math.Max(end, 2 * _hidden.Length));
+        state.CopyTo(_hidden.AsSpan(row * state.Length));
     }
 
     /// <summary>The normalized hidden state of the last token, or an empty list if the last pass did not calculate it.</summary>
@@ -340,12 +373,20 @@ public sealed class LlmSequenceState : IDisposable
         var recurrent = new LlmRecurrentState(Params);
         recurrent.CopyFrom(saved ?? _recurrent);
         var copy = new LlmSequenceState(Params, MaxContextTokens, KvCacheType, prefixTokens, [.. KvLayers.Select(kv => kv?.Clone(prefixTokens))], recurrent);
-        if (NextnStart < prefixTokens && NextnEnd >= prefixTokens)
+        var rows = Math.Min(NextnEnd, prefixTokens);
+        var isWaiting = _waiting.Count > 0 && WaitingStart < prefixTokens;
+        if (NextnStart < rows && rows == (isWaiting ? WaitingStart : prefixTokens))
         {
-            copy.NextnKv = NextnKv.Clone(prefixTokens);
-            (copy.NextnStart, copy.NextnEnd) = (NextnStart, prefixTokens);
+            copy.NextnKv = NextnKv.Clone(rows);
+            (copy.NextnStart, copy.NextnEnd) = (NextnStart, rows);
         }
-        if (prefixTokens == TokenCount && !LastHidden.IsEmpty) copy.KeepHidden(TokenCount - 1, LastHidden);
+        if (isWaiting)
+        {
+            copy.KeepHidden(_hiddenStart, _hidden.AsSpan(0, Math.Min(_hiddenCount, prefixTokens - _hiddenStart) * Params.EmbeddingLength));
+            copy._waiting.AddRange(_waiting[..(prefixTokens - WaitingStart)]);
+            copy.WaitingStart = WaitingStart;
+        }
+        else if (prefixTokens == TokenCount && !LastHidden.IsEmpty) copy.KeepHidden(TokenCount - 1, LastHidden);
         copy.Vocabulary = Vocabulary?.Clone();
         return copy;
     }

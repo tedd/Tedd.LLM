@@ -23,6 +23,12 @@ public sealed unsafe partial class LlmEngine
     // The drafts start from the hidden states of the passes.
     private bool KeepsHidden => _nextn != null || DraftModel is { NeedsHiddenStates: true };
 
+    /// <summary>
+    /// A shared pass does not write the rows of the block, because its sequences have no drafts. The rows follow in one batch, which needs much less time, when a sequence is alone
+    /// again, or when this number of tokens waits. Without them, the drafts of the rest of the text would not see the prompt.
+    /// </summary>
+    internal const int MaxWaitingRows = 64;
+
     /// <summary>The search for the drafts of the block, or null.</summary>
     internal DraftSearch NextnSearch { get; }
 
@@ -66,8 +72,16 @@ public sealed unsafe partial class LlmEngine
             AddStates(tokens[..without], states, 0);
         }
 
+        WriteNextnRows(seq, tokens, startPos, threads);
+    }
+
+    // The hidden states are already in _nextnInput.
+    private void WriteNextnRows(LlmSequenceState seq, ReadOnlySpan<int> tokens, int startPos, int threads)
+    {
+        var count = tokens.Length;
+        var input = _nextnInput.Pointer;
         var x = _x.Pointer;
-        for (var t = 0; t < count; t++) ReadNextnEmbedding(tokens[t], input + t * stride);
+        for (var t = 0; t < count; t++) ReadNextnEmbedding(tokens[t], input + t * 2L * _hp.EmbeddingLength);
         CpuTensorOps.MatMul(_nextn.Projection, input, x, count, threads, null, default, [_nextnInput.Array]);
         PrepareNextnRows(seq, startPos, startPos + count);
         RunAttentionCpu(seq, _nextn.Block, _norm.Pointer, _q.Pointer, _k.Pointer, _v.Pointer, _gate.Pointer, _attnOut.Pointer, _proj.Pointer, startPos, count, threads,
@@ -78,6 +92,25 @@ public sealed unsafe partial class LlmEngine
         var tokenizer = _weights.Tokenizer;
         foreach (var token in tokens[Math.Max(0, count - 1024)..])
             if (tokenizer.GetTokenType(token) == LlmTokenType.Normal) seq.Vocabulary.Add(token); // The other types are a part of the chat format.
+    }
+
+    private void WriteWaitingRows(LlmSequenceState seq, int threads)
+    {
+        var tokens = seq.WaitingTokens;
+        if (tokens.IsEmpty) return;
+        var embd = _hp.EmbeddingLength;
+        var stride = 2L * embd;
+        EnsureScratch(tokens.Length);
+        WorkBuffer.Ensure(ref _nextnInput, tokens.Length * 2 * embd);
+        for (var t = 0; t < tokens.Length; t++)
+        {
+            var before = seq.HiddenAt(seq.WaitingStart + t - 1);
+            var output = _nextnInput.Pointer + t * stride + embd;
+            if (before.IsEmpty) new Span<float>(output, embd).Clear();
+            else fixed (float* p = before) CpuTensorOps.RmsNorm(p, (float*)_nextn.HiddenNorm.DataPointer, output, embd, _hp.RmsNormEps);
+        }
+        WriteNextnRows(seq, tokens, seq.WaitingStart, threads);
+        seq.ClearWaiting();
     }
 
     private void ReadNextnEmbedding(int token, float* output)
@@ -166,6 +199,7 @@ public sealed unsafe partial class LlmEngine
     {
         var hidden = seq.LastHidden;
         if (hidden.IsEmpty) return false;
+        WriteWaitingRows(seq, _decodeThreads);
         EnsureScratch(1);
         WorkBuffer.Ensure(ref _nextnInput, 2 * _hp.EmbeddingLength);
         WorkBuffer.Ensure(ref _nextnState, _hp.EmbeddingLength);
