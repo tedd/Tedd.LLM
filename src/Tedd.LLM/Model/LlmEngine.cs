@@ -57,6 +57,12 @@ public sealed unsafe class LlmEngine : IDisposable
     /// <summary>The draft model of <see cref="LlmEngineOptions.DraftModel"/>. Null if there is none, or if the GPU backend is active.</summary>
     public Gemma4DraftModel DraftModel { get; }
 
+    /// <summary>The cost of drafts, for all decoders of this engine.</summary>
+    internal DraftCost DraftCost { get; }
+
+    /// <summary>The texts that the decoders of this engine have generated without a draft model.</summary>
+    internal SharedNgrams SharedNgrams { get; } = new();
+
     /// <summary>KV cache element type of new sequences. The Vulkan backend always uses <see cref="Model.KvCacheType.F32"/>.</summary>
     public KvCacheType KvCacheType => IsGpuActive ? Model.KvCacheType.F32 : _kvCacheType;
 
@@ -81,6 +87,7 @@ public sealed unsafe class LlmEngine : IDisposable
         _decodeThreads = Math.Max(1, decodeThreads);
         _batchThreads = Math.Max(1, batchThreads);
         _gpu = gpuBackend;
+        DraftCost = new DraftCost(_decodeThreads);
         if (repackWeights && !IsGpuActive)
             weights.InterleaveForDecode(_decodeThreads);
     }

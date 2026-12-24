@@ -37,9 +37,6 @@ public sealed unsafe class Gemma4DraftModel : IDisposable
     private bool _hasNorm; // _norm belongs to the last draft, thus the next one starts from it.
     private bool _disposed;
 
-    /// <summary>The cost of drafts for this pair of models, which all decoders share.</summary>
-    internal DraftCost Cost { get; } = new();
-
     /// <summary>The large model that this draft model was loaded for.</summary>
     public LlmWeights Target { get; }
 

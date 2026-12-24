@@ -56,7 +56,7 @@ public sealed class DraftModelLoadingTests
     private static LoadedModel Load(LocalModelEntry entry, DraftModelSettings draft = null, int parallel = 1)
     {
         var model = LoadedModel.Load(entry, Context, 0, 4, 3, TimeSpan.FromMilliseconds(-1), parallel: parallel, draft: draft);
-        if (model.Engine.DraftModel != null) model.Engine.DraftModel.Cost.Fixed = 0f; // All drafts that the draft model can make.
+        model.Engine.DraftCost.Fixed = 0f; // All drafts that the draft model can make.
         return model;
     }
 
@@ -225,7 +225,7 @@ public sealed class DraftModelLoadingTests
         drafts["draft.gguf"] = AddBlob(store, File.ReadAllBytes(Path.Combine(dir, "draft.gguf")));
         Assert.Equal(200, (await PostAsync("/api/create", new { model = "a", files, draft_files = drafts, stream = false })).Status);
 
-        using (var use = await manager.GetOrLoadAsync("a")) use.Model.Engine.DraftModel.Cost.Fixed = 0f;
+        using (var use = await manager.GetOrLoadAsync("a")) use.Model.Engine.DraftCost.Fixed = 0f;
         using var reply = JsonDocument.Parse((await PostAsync("/completion", new { model = "a", prompt = "abc", n_predict = 40, temperature = 0 })).Body);
         var timings = reply.RootElement.GetProperty("timings");
         Assert.InRange(timings.GetProperty("draft_n_accepted").GetInt32(), 0, timings.GetProperty("draft_n").GetInt32());

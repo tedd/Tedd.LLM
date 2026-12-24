@@ -1,14 +1,12 @@
 // Purpose: predict the next tokens of a sequence from earlier occurrences of its last tokens, as drafts for speculative decoding without a draft model.
-// Responsibilities: count the continuations of every 4-, 3- and 2-token context, estimate how probable it is that a draft is correct, and stop when it is not worth its cost.
-// Design intent: a wrong draft costs time only, so the estimates adapt to the observed text; Append costs less than 1 µs per token and does not allocate while the table has room.
-using System.Numerics;
-
+// Responsibilities: use the text of the sequence and the generated texts of the model, estimate how probable it is that a draft is correct, and stop when it is not worth its cost.
+// Design intent: a wrong draft costs time only, so the estimates adapt to the observed text.
 namespace Tedd.LLM.Model;
 
 /// <summary>N-gram lookup over the prompt and the reply of one sequence.</summary>
 public sealed class NgramDrafter
 {
-    private const int MinOrder = 2, MaxOrder = 4;
+    private const int MinOrder = 2, MaxOrder = NgramContext.MaxOrder;
 
     // A draft must be worth 20 % more than its cost, because both the probability and the cost are estimates.
     private const float Margin = 1.2f;
@@ -26,68 +24,46 @@ public sealed class NgramDrafter
         0.08f, 0.10f, 0.15f, 0.20f
     ];
 
-    /// <summary>The two most frequent continuations of one context. An empty slot has the key 0.</summary>
-    private struct Slot
-    {
-        public ulong Key;
-        public int First, Second;
-        public int FirstCount, SecondCount, Total;
-    }
-
-    /// <summary>The last tokens, the newest in D.</summary>
-    private struct Window
-    {
-        public int A, B, C, D, Count;
-
-        public void Push(int token)
-        {
-            (A, B, C, D) = (B, C, D, token);
-            Count = Math.Min(Count + 1, MaxOrder);
-        }
-
-        // Never 0. The order is above the bits of a token, so no token can cancel it. A collision of two contexts gives a bad draft at worst.
-        public readonly ulong Key(int order)
-        {
-            var h = Mix(Mix((ulong)order << 32, C), D);
-            if (order > 2) h = Mix(h, B);
-            if (order > 3) h = Mix(h, A);
-            return h | 1;
-        }
-
-        private static ulong Mix(ulong h, int token)
-        {
-            h = (h ^ (uint)token) * 0x9E3779B97F4A7C15UL;
-            return h ^ (h >> 32);
-        }
-    }
+    private readonly record struct Prediction(int Token, float Acceptance, int Kind, bool IsShared);
 
     private readonly float[] _acceptance = InitialAcceptance.ToArray();
-    private Slot[] _slots;
-    private int _usedSlots;
-    private Window _window;
+    private readonly NgramTable _table;
+    private readonly SharedNgrams _shared; // Null: predict from this sequence only.
+    private NgramContext _context;
     private int _correctRun;
 
     /// <summary>Learn the tokens that are already in the sequence.</summary>
-    public NgramDrafter(ReadOnlySpan<int> context)
+    public NgramDrafter(ReadOnlySpan<int> context) : this(context, null) { }
+
+    /// <summary>The same with the predictions of <paramref name="shared"/>, which learns the tokens of <see cref="Append"/>.</summary>
+    internal NgramDrafter(ReadOnlySpan<int> context, SharedNgrams shared)
     {
-        _slots = new Slot[BitOperations.RoundUpToPowerOf2((uint)Math.Max(1024, context.Length * 4))];
-        foreach (var token in context) Learn(token);
+        _shared = shared;
+        _table = new NgramTable(MinOrder, MaxOrder, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(1024, context.Length * 4)), 1 << 28);
+        foreach (var token in context)
+        {
+            _table.Learn(_context, token);
+            _context.Push(token);
+        }
     }
 
-    /// <summary>Add the next token of the sequence. Whether the table had predicted it changes the acceptance estimates.</summary>
+    /// <summary>Add the next token of the sequence. Whether it was predicted changes the acceptance estimates.</summary>
     public void Append(int token)
     {
-        if (TryPredict(_window, _correctRun, out var predicted, out var kind))
+        if (TryPredict(_context, _correctRun, out var predicted))
         {
-            var correct = predicted == token;
-            _acceptance[kind] += ((correct ? 1f : 0f) - _acceptance[kind]) * LearningRate;
+            var correct = predicted.Token == token;
+            if (predicted.IsShared) _shared.Observe(predicted.Kind, correct);
+            else _acceptance[predicted.Kind] += ((correct ? 1f : 0f) - _acceptance[predicted.Kind]) * LearningRate;
             _correctRun = correct ? _correctRun + 1 : 0;
         }
         else
         {
             _correctRun = 0;
         }
-        Learn(token);
+        _table.Learn(_context, token);
+        _shared?.Learn(_context, token);
+        _context.Push(token);
     }
 
     /// <summary>
@@ -96,84 +72,38 @@ public sealed class NgramDrafter
     /// </summary>
     public int Draft(Span<int> draft, float cost)
     {
-        var window = _window;
+        var context = _context;
         var run = _correctRun;
         float probability = 1f, expectedTokens = 1f;
         var count = 0;
-        while (count < draft.Length && TryPredict(window, run, out var token, out var kind))
+        while (count < draft.Length && TryPredict(context, run, out var predicted))
         {
-            probability *= _acceptance[kind];
+            probability *= predicted.Acceptance;
             if (probability * (1f + cost * count) <= Margin * cost * expectedTokens) break;
-            draft[count++] = token;
+            draft[count++] = predicted.Token;
             expectedTokens += probability;
-            window.Push(token);
+            context.Push(predicted.Token);
             run++;
         }
         return count;
     }
 
-    // The longest known context decides. kind is the index in the acceptance table.
-    private bool TryPredict(in Window window, int correctRun, out int token, out int kind)
+    // The longest known context in the text of the sequence decides, unless the texts of the model give a more probable token.
+    private bool TryPredict(in NgramContext context, int correctRun, out Prediction prediction)
     {
-        for (var order = window.Count; order >= MinOrder; order--)
+        prediction = default;
+        var isKnown = _table.Find(context, out var entry) > 0;
+        if (isKnown)
         {
-            ref var slot = ref Find(window.Key(order));
-            if (slot.Key == 0) continue;
-            token = slot.First;
-            var certainty = slot.FirstCount == slot.Total ? (slot.Total == 1 ? 0 : 1) : slot.FirstCount * 2 > slot.Total ? 2 : 3;
-            kind = certainty * 4 + correctRun switch { 0 => 0, <= 3 => 1, <= 7 => 2, _ => 3 };
-            return true;
+            var certainty = entry.FirstCount == entry.Total ? (entry.Total == 1 ? 0 : 1) : entry.FirstCount * 2 > entry.Total ? 2 : 3;
+            var kind = certainty * 4 + correctRun switch { 0 => 0, <= 3 => 1, <= 7 => 2, _ => 3 };
+            prediction = new Prediction(entry.First, _acceptance[kind], kind, IsShared: false);
         }
-        token = kind = 0;
-        return false;
-    }
-
-    private void Learn(int token)
-    {
-        if ((_usedSlots + MaxOrder) * 4 > _slots.Length * 3) Grow();
-        for (var order = MinOrder; order <= _window.Count; order++)
+        if (_shared != null && _shared.TryPredict(context, out var token, out var sharedKind, out var acceptance) && !(isKnown && prediction.Acceptance >= acceptance))
         {
-            var key = _window.Key(order);
-            ref var slot = ref Find(key);
-            if (slot.Key == 0)
-            {
-                slot = new Slot { Key = key, First = token, FirstCount = 1, Total = 1 };
-                _usedSlots++;
-                continue;
-            }
-
-            slot.Total++;
-            if (slot.First == token)
-            {
-                slot.FirstCount++;
-                continue;
-            }
-            // A new continuation replaces the less frequent one. With equal counts, the newer continuation is the better prediction.
-            slot.SecondCount = slot.SecondCount > 0 && slot.Second == token ? slot.SecondCount + 1 : 1;
-            slot.Second = token;
-            if (slot.SecondCount >= slot.FirstCount)
-            {
-                (slot.First, slot.Second) = (slot.Second, slot.First);
-                (slot.FirstCount, slot.SecondCount) = (slot.SecondCount, slot.FirstCount);
-            }
+            prediction = new Prediction(token, acceptance, sharedKind, IsShared: true);
+            isKnown = true;
         }
-        _window.Push(token);
-    }
-
-    // The slot of the key, or the empty slot where it belongs.
-    private ref Slot Find(ulong key)
-    {
-        var mask = _slots.Length - 1;
-        var i = (int)(key >> 32) & mask;
-        while (_slots[i].Key != key && _slots[i].Key != 0) i = (i + 1) & mask;
-        return ref _slots[i];
-    }
-
-    private void Grow()
-    {
-        var old = _slots;
-        _slots = new Slot[old.Length * 2];
-        foreach (var slot in old)
-            if (slot.Key != 0) Find(slot.Key) = slot;
+        return isKnown;
     }
 }

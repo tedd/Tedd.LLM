@@ -13,13 +13,9 @@ namespace Tedd.LLM.Model;
 /// </summary>
 public sealed class SpeculativeDecoder
 {
-    // Measured cost of a drafted token: 0.75 passes with 1 thread, 0.4-0.5 with 4 and 0.15 with 16, because more threads wait longer for the weights.
-    private const float InitialCost = 0.5f, MinCost = 0.1f;
-
     private readonly LlmEngine _engine;
     private readonly LlmSequenceState _seq;
     private readonly NgramDrafter _drafter; // Null with a draft model
-    private readonly DraftCost _draftCost;  // Null without a draft model
     private readonly int _vocab;
     private readonly int[] _batch = new int[LlmEngine.MaxAllLogitsTokens];
     private readonly float[] _singleLogits;
@@ -28,8 +24,6 @@ public sealed class SpeculativeDecoder
     private int _batchLength; // Tokens of the last pass. 0 before the first pass.
     private int _batchTop;    // The number of best tokens whose logits the last pass with drafts has calculated. 0: all logits.
     private int _position;    // The last token of _batch that the caller chose.
-    private double _singleTime;
-    private float _cost = InitialCost;
 
     // The drafts of the last passes, for a draft model: the sum of their estimated probabilities, and the number of them that the caller chose
     private float _expected, _chosen;
@@ -46,8 +40,7 @@ public sealed class SpeculativeDecoder
         _seq = seq;
         _vocab = engine.Weights.Params.VocabSize;
         _singleLogits = _logits = logits;
-        _draftCost = engine.DraftModel?.Cost;
-        if (_draftCost == null) _drafter = new NgramDrafter(context);
+        if (engine.DraftModel == null) _drafter = new NgramDrafter(context, engine.SharedNgrams);
     }
 
     /// <summary>False with GPU layers, where one more token is not cheap, and for recurrent layers, which cannot go back to an earlier position.</summary>
@@ -55,9 +48,6 @@ public sealed class SpeculativeDecoder
 
     /// <summary>Logits after the last token of <see cref="Advance(int, int, LogitSelection)"/>.</summary>
     public ReadOnlySpan<float> Logits => _logits.AsSpan(_position * _vocab, _vocab);
-
-    /// <summary>Use this cost of a token from the n-gram lookup instead of the measured one, so that the drafts of a test do not depend on time.</summary>
-    internal float? FixedCost { get; init; }
 
     /// <summary>Drafts of the last pass that the caller has not chosen yet, for tests.</summary>
     internal ReadOnlySpan<int> Pending => _batch.AsSpan(_position, _batchLength - _position)[(_batchLength > 0 ? 1 : 0)..];
@@ -84,7 +74,7 @@ public sealed class SpeculativeDecoder
         if (AdvanceWithoutPass(token, selection)) return;
         var accepted = selection.TopCount == 0 ? selection.Tokens.Span : default;
         var drafts = _batch.AsSpan(1, Math.Clamp(Math.Min(remaining, _engine.MaxContextTokens - _seq.TokenCount) - 1, 0, _batch.Length - 1));
-        var drafted = _drafter == null ? DraftWithModel(token, accepted, drafts) : _drafter.Draft(drafts, FixedCost ?? Math.Max(_cost, MinCost));
+        var drafted = _drafter == null ? DraftWithModel(token, accepted, drafts) : _drafter.Draft(drafts, _engine.DraftCost.LookupTime);
         // The caller cannot choose a draft that the grammar rejects.
         if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
         // The logits after an end-of-generation token are never used.
@@ -97,7 +87,7 @@ public sealed class SpeculativeDecoder
             _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, selection);
             if (!accepted.IsEmpty)
             {
-                _draftCost?.AddPassWithoutTime(); // It is shorter than a pass with all logits.
+                _engine.DraftCost.AddPassWithoutTime(); // It is shorter than a pass with all logits.
                 return;
             }
         }
@@ -113,7 +103,7 @@ public sealed class SpeculativeDecoder
             _batchTop = selection.TopCount;
             DraftedTokens += drafted;
         }
-        UpdateCost(Stopwatch.GetTimestamp() - start);
+        _engine.DraftCost.AddPass(_batchLength, Stopwatch.GetTimestamp() - start);
     }
 
     /// <summary>
@@ -159,36 +149,15 @@ public sealed class SpeculativeDecoder
     private int DraftWithModel(int token, ReadOnlySpan<int> accepted, Span<int> drafts)
     {
         const float firstDrafts = 4; // So many good drafts are assumed at the start, so that a few wrong ones do not end the drafts.
-        var limit = 1.6f * _draftCost.DraftTime * Math.Max(1, (_expected + firstDrafts) / (_chosen + firstDrafts));
+        var limit = 1.6f * _engine.DraftCost.DraftTime * Math.Max(1, (_expected + firstDrafts) / (_chosen + firstDrafts));
         var (count, steps, expected) = (0, 0, 0f);
         var start = Stopwatch.GetTimestamp();
         if (limit < 1) count = _engine.Draft(_seq, token, accepted, drafts, limit, out steps, out expected);
-        _draftCost.AddSteps(steps, Stopwatch.GetTimestamp() - start);
+        _engine.DraftCost.AddSteps(steps, Stopwatch.GetTimestamp() - start);
         // Old passes lose their weight. Thus the drafts also come back after some passes without them.
         var weight = count > 0 ? 1 - 1 / 32f : 1 - 1 / 64f;
         _expected = weight * _expected + expected;
         _chosen *= weight;
         return count;
-    }
-
-    // Moving averages, with limits against interruptions by other processes. Single-token passes pull the cost back to its initial value, so that an estimate that is
-    // too high for any draft does not stay forever.
-    private void UpdateCost(double time)
-    {
-        if (_draftCost != null)
-        {
-            _draftCost.AddPass(_batchLength, time);
-            return;
-        }
-        if (_batchLength == 1)
-        {
-            _singleTime = _singleTime == 0 ? time : _singleTime + (Math.Min(time, 2 * _singleTime) - _singleTime) / 8;
-            _cost += (InitialCost - _cost) / 64;
-        }
-        else if (_singleTime > 0)
-        {
-            var cost = (time / _singleTime - 1) / (_batchLength - 1);
-            _cost += ((float)Math.Clamp(cost, 0, 1) - _cost) / 4;
-        }
     }
 }

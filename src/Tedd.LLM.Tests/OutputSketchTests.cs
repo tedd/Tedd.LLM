@@ -550,7 +550,8 @@ public sealed unsafe class OutputSketchTests
         var first = new float[Vocab];
         engine.ForwardTokens(a, prompt, single);
         engine.ForwardTokens(b, prompt, first);
-        var decoder = new SpeculativeDecoder(engine, b, prompt, first) { FixedCost = 0f };
+        engine.DraftCost.Fixed = 0f;
+        var decoder = new SpeculativeDecoder(engine, b, prompt, first);
         var other = next switch { "only" => LogitSelection.Only(new[] { 500, 6000 }), "all" => LogitSelection.All, _ => LogitSelection.Top(40) };
         for (var step = 0; step < 60; step++)
         {
@@ -607,7 +608,8 @@ public sealed unsafe class OutputSketchTests
             var first = new float[Vocab];
             engine.ForwardTokens(a, prompt, single);
             engine.ForwardTokensSelectedLogits(b, prompt, first, LogitSelection.Top(topCount, prompt[^8..]));
-            var decoder = new SpeculativeDecoder(engine, b, prompt, first) { FixedCost = 0.1f };
+            engine.DraftCost.Fixed = 0.1f;
+            var decoder = new SpeculativeDecoder(engine, b, prompt, first);
             List<int> expected = [.. prompt], actual = [.. prompt];
             for (var step = 0; step < 80; step++)
             {

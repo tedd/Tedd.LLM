@@ -263,7 +263,7 @@ public sealed class DraftModelTests
             var first = new float[vocab];
             plain.ForwardTokens(expected, prompt, single);
             engine.ForwardTokens(actual, prompt, first);
-            draft.Cost.Fixed = run % 2 == 0 ? 0f : 0.02f;
+            engine.DraftCost.Fixed = run % 2 == 0 ? 0f : 0.02f;
             var decoder = new SpeculativeDecoder(engine, actual, prompt, first);
             for (var step = 0; step < steps; step++)
             {
@@ -361,7 +361,7 @@ public sealed class DraftModelTests
     public void DraftsBecomeRareWhenTheCallerDoesNotChooseThem() => WithModels(GgmlType.F32, (weights, draft) =>
     {
         using var engine = CreateEngine(weights, draft);
-        draft.Cost.Fixed = 0.3f;
+        engine.DraftCost.Fixed = 0.3f;
         SpeculativeDecoder Start(LlmSequenceState seq)
         {
             var logits = new float[weights.Params.VocabSize];
@@ -401,18 +401,18 @@ public sealed class DraftModelTests
         var logits = new float[weights.Params.VocabSize];
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(seq, [5, 6, 7], logits);
-        draft.Cost.Fixed = 0.7f;
+        engine.DraftCost.Fixed = 0.7f;
         var decoder = new SpeculativeDecoder(engine, seq, [5, 6, 7], logits);
-        var stepCost = draft.Cost.StepCost;
+        var stepCost = engine.DraftCost.StepCost;
         for (var i = 0; i < 20; i++) decoder.Advance(5 + i % 3, 20 - i);
         Assert.Equal(0, decoder.DraftedTokens);
         Assert.Equal(23, seq.TokenCount);
-        Assert.Equal(stepCost, draft.Cost.StepCost); // The draft model did not run.
-        draft.Cost.Fixed = 0f;
+        Assert.Equal(stepCost, engine.DraftCost.StepCost); // The draft model did not run.
+        engine.DraftCost.Fixed = 0f;
         decoder = new SpeculativeDecoder(engine, seq, [5, 6, 7], logits);
         for (var i = 0; i < 20; i++) decoder.Advance(5 + i % 3, 20 - i);
         Assert.InRange(decoder.DraftedTokens, 1, 120);
-        Assert.NotEqual(stepCost, draft.Cost.StepCost);
+        Assert.NotEqual(stepCost, engine.DraftCost.StepCost);
     });
 
     /// <summary>Change numbers of a GGUF file. A number is at an offset after the key of a metadata value (type, value) or after the name of a tensor (count of dimensions, dimensions).</summary>
@@ -493,7 +493,7 @@ public sealed class DraftModelTests
     public void TheCostOfATokenFollowsTheTimeOfThePasses(double cost)
     {
         var rng = new Random(1);
-        var drafts = new DraftCost();
+        var drafts = new DraftCost(16);
         for (var i = 0; i < 600; i++)
         {
             var tokens = rng.Next(1, 8);
@@ -505,7 +505,10 @@ public sealed class DraftModelTests
 
         // The estimate goes back to its first value when nothing confirms it.
         for (var i = 0; i < 800; i++) drafts.AddPass(1, 5000);
-        Assert.InRange(drafts.TokenCost, 0.095, 0.105);
+        var initial = new DraftCost(16).TokenCost;
+        Assert.InRange(initial, 0.08f, 0.13f);
+        Assert.InRange(new DraftCost(1).TokenCost, 0.65f, 0.9f);
+        Assert.InRange(drafts.TokenCost, 0.95f * initial, 1.05f * initial);
         Assert.InRange(drafts.SingleTime, 4990, 5010);
     }
 
@@ -522,7 +525,7 @@ public sealed class DraftModelTests
     {
         foreach (var length in new[] { 1, 2, 4, 7 })
         {
-            var drafts = new DraftCost();
+            var drafts = new DraftCost(16);
             int stopped = 0, wrong = 0;
             for (var i = 0; i < 100; i++)
             {
@@ -541,7 +544,7 @@ public sealed class DraftModelTests
     public void AChangeOfTheLoadStartsTheMeasurementAgain()
     {
         // Another program uses the computer and ends during a pass. Then a token costs less.
-        var drafts = new DraftCost();
+        var drafts = new DraftCost(16);
         for (var i = 0; i < 200; i++) drafts.AddPass(1 + i % 7, 900 * (1 + 0.3 * (i % 7)));
         Assert.InRange(drafts.TokenCost, 0.27f, 0.33f);
         var wrong = 0;
@@ -556,7 +559,7 @@ public sealed class DraftModelTests
     [Fact]
     public void SlowFirstPassesOfARealTextDoNotStopTheDrafts()
     {
-        var drafts = new DraftCost();
+        var drafts = new DraftCost(16);
         foreach (var (tokens, time) in new[] { (7, 1596), (5, 578), (1, 271), (1, 325), (1, 333), (1, 310) })
         {
             drafts.AddPass(tokens, time);
@@ -570,15 +573,15 @@ public sealed class DraftModelTests
     public void ACostThatIsTooHighDoesNotStayWithAGrammar() => WithModels(GgmlType.F32, (weights, draft) =>
     {
         using var engine = CreateEngine(weights, draft);
-        for (var i = 0; i < 100; i++) draft.Cost.AddPass(1 + i % 7, 1e9 * (1 + i % 7));
-        var cost = draft.Cost.TokenCost;
+        for (var i = 0; i < 100; i++) engine.DraftCost.AddPass(1 + i % 7, 1e9 * (1 + i % 7));
+        var cost = engine.DraftCost.TokenCost;
         Assert.InRange(cost, 0.8f, 1f);
 
         // The grammar permits only a few tokens at each position.
         int[] list = [5, 6, 7];
         var logits = new float[weights.Params.VocabSize];
         var passes = 0;
-        bool IsTooHigh() => passes < 1000 && 1.6f * draft.Cost.DraftTime >= 1;
+        bool IsTooHigh() => passes < 1000 && 1.6f * engine.DraftCost.DraftTime >= 1;
         while (IsTooHigh())
         {
             using var seq = engine.CreateSequence();
@@ -593,15 +596,15 @@ public sealed class DraftModelTests
     [Fact]
     public void TheCostOfATokenHasLimits()
     {
-        var drafts = new DraftCost();
+        var drafts = new DraftCost(16);
         Assert.Equal(0, drafts.SingleTime);
         for (var i = 0; i < 100; i++) drafts.AddPass(1 + i % 7, i % 7 == 0 ? 1 : 1e12);
         Assert.InRange(drafts.TokenCost, 0.01f, 1f);
         Assert.True(double.IsFinite(drafts.SingleTime) && drafts.SingleTime > 0);
-        drafts = new DraftCost();
+        drafts = new DraftCost(16);
         for (var i = 0; i < 100; i++) drafts.AddPass(1 + i % 7, 700 - 100 * (i % 7)); // More tokens are faster.
         Assert.Equal(0.01f, drafts.TokenCost);
-        drafts = new DraftCost();
+        drafts = new DraftCost(16);
         for (var i = 0; i < 100; i++) drafts.AddPass(3, 0);
         Assert.InRange(drafts.TokenCost, 0.01f, 1f);
         Assert.False(double.IsNaN(drafts.SingleTime));
@@ -610,7 +613,7 @@ public sealed class DraftModelTests
     [Fact]
     public void TheCostOfTheDraftModelHasALimit()
     {
-        var drafts = new DraftCost();
+        var drafts = new DraftCost(16);
         var initial = drafts.StepCost;
         drafts.AddSteps(3, 1e9); // Without a pass, there is no unit.
         Assert.Equal(initial, drafts.StepCost);

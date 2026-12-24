@@ -75,6 +75,7 @@ public sealed class LookupDecodingTests
     [MemberData(nameof(Samplers))]
     public Task ConversationsAreIdenticalWithAndWithoutLookup(string sampler) => WithModelsAsync(2, async models =>
     {
+        models[1].Engine.DraftCost.Fixed = 0.1f; // In a pass of this small model, one more token costs too much for drafts.
         int accepted = 0, stopped = 0;
         for (var seed = 1; seed <= 12; seed++)
         {

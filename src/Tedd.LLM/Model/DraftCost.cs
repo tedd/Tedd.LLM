@@ -1,26 +1,33 @@
-// Purpose: measure what the drafts of a draft model cost, so that speculative decoding can compare their cost with their use.
+// Purpose: measure what drafts cost, so that speculative decoding can compare their cost with their use.
 // Responsibilities: fit a line through the times of passes with different numbers of tokens, average the time of the draft model, and forget old values.
 // Design intent: no pass serves the measurement only. The load of the computer and the length of the text change, thus the estimates follow them.
 namespace Tedd.LLM.Model;
 
 /// <summary>The cost of drafts, relative to the time of a pass with one token.</summary>
-internal sealed class DraftCost
+/// <param name="threads">Threads of a pass. With more threads, a pass waits longer for the weights, thus one more token costs less.</param>
+internal sealed class DraftCost(int threads)
 {
     private const int MaxPasses = 64;         // The newest pass has the weight 1/64, and more after the start of the measurement.
     private const double Prior = 0.1;         // With this variance of the number of tokens, the initial cost and the passes have the same weight.
-    private const float InitialTokenCost = 0.1f, MinTokenCost = 0.01f, MaxTokenCost = 1f;
+    private const float MinTokenCost = 0.01f, MaxTokenCost = 1f;
 
     private const float InitialStepCost = 0.02f, MaxStepCost = 1f;
+
+    // Measured: 0.65-0.9 with 1 thread, 0.2-0.45 with 4, 0.12-0.28 with 8, and 0.08-0.13 with 16.
+    private readonly float _initialTokenCost = GetInitialTokenCost(threads);
 
     // Linear regression of the time of a pass on its number of tokens, with exponentially decreasing weights
     private double _tokens, _time, _variance, _covariance;
     private int _passes;
 
     /// <summary>The time that one more token adds to a pass.</summary>
-    public float TokenCost { get; private set; } = InitialTokenCost;
+    public float TokenCost { get; private set; } = GetInitialTokenCost(threads);
 
     /// <summary>The time in which the draft model calculates one token.</summary>
     public float StepCost { get; private set; } = InitialStepCost;
+
+    /// <summary>The time that one more draft needs in the pass, if it is known without a draft model.</summary>
+    public float LookupTime => Fixed ?? TokenCost;
 
     /// <summary>The time that one more draft needs in the draft model and in the pass.</summary>
     public float DraftTime => Fixed ?? TokenCost + StepCost;
@@ -30,6 +37,8 @@ internal sealed class DraftCost
 
     /// <summary>Estimated time of a pass with one token, in the unit of the caller. 0 before the first pass.</summary>
     public double SingleTime { get; private set; }
+
+    private static float GetInitialTokenCost(int threads) => 0.75f / MathF.Pow(threads, 0.7f);
 
     public void AddPass(int tokens, double time)
     {
@@ -52,7 +61,7 @@ internal sealed class DraftCost
         }
         // Without passes of different lengths, the variance decreases, and the cost goes back to its initial value.
         var more = _tokens - 1; // The average number of tokens after the first one
-        var perToken = (_covariance + Prior * InitialTokenCost * _time) / (_variance + Prior * (1 + InitialTokenCost * more));
+        var perToken = (_covariance + Prior * _initialTokenCost * _time) / (_variance + Prior * (1 + _initialTokenCost * more));
         var single = _time - perToken * more;
         TokenCost = single > 0 ? Math.Clamp((float)(perToken / single), MinTokenCost, MaxTokenCost) : MaxTokenCost;
         SingleTime = _time / (1 + TokenCost * more);

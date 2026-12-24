@@ -135,6 +135,145 @@ public sealed class NgramDrafterTests
         }
         Assert.True(predictions > 1000);
     }
+
+    // ---- The texts of the other sequences ----
+
+    private static NgramDrafter Generate(SharedNgrams shared, params int[] tokens)
+    {
+        var drafter = new NgramDrafter([], shared);
+        foreach (var token in tokens) drafter.Append(token);
+        return drafter;
+    }
+
+    [Fact]
+    public void ContinuesTheTextsOfOtherSequences()
+    {
+        var shared = new SharedNgrams();
+        Generate(shared, 10, 11, 12, 13);
+        Assert.Equal([11, 12, 13], Draft(Generate(shared, 10))); // One token is a context here.
+        Assert.Empty(Draft(Generate(shared, 10), cost: 0.2f)); // Few predictions of an unknown text are correct...
+        for (var i = 0; i < 100; i++) Generate(shared, 10, 11, 12, 13);
+        Assert.Equal([11, 12, 13], Draft(Generate(shared, 10), cost: 0.2f)); // ...but this model repeats its texts.
+        Assert.Equal(13, Draft(Generate(shared, 90, 11, 12), 1)[0]);
+
+        // The longest known context decides, up to three tokens.
+        for (var i = 0; i < 9; i++)
+        {
+            Generate(shared, 31, 32, 33, 40);
+            if (i % 2 == 0) Generate(shared, 37, 32, 33, 50);
+        }
+        Assert.Equal(40, Draft(Generate(shared, 91, 32, 33), 1, cost: 0f)[0]);
+        Assert.Equal(50, Draft(Generate(shared, 37, 32, 33), 1, cost: 0f)[0]);
+
+        // If the text of the sequence has another continuation, the more probable one is used.
+        int Continue(SharedNgrams texts)
+        {
+            var drafter = new NgramDrafter([10, 11, 20, 10], texts);
+            drafter.Append(11);
+            return Draft(drafter, 1)[0];
+        }
+        Assert.Equal(12, Continue(shared));
+        shared = new SharedNgrams();
+        Generate(shared, 10, 11, 12);
+        Assert.Equal(20, Continue(shared));
+    }
+
+    [Fact]
+    public void OnlyFrequentAndCertainContinuationsOfOtherTextsAreUsed()
+    {
+        // The token after 10 is always the same, and the one after 20 is one of eight. Each new token comes twice, with different continuations.
+        var shared = new SharedNgrams();
+        var rng = new Random(1);
+        for (var i = 0; i < 400; i++)
+        {
+            Generate(shared, 10, 11);
+            Generate(shared, 20, 21 + rng.Next(8));
+            Generate(shared, 1000 + i, 2000 + i);
+            Generate(shared, 1000 + i, 3000 + i);
+        }
+        Generate(shared, 4000, 4001);
+        Assert.Equal([11], Draft(Generate(shared, 10), cost: 0.3f));
+        Assert.Empty(Draft(Generate(shared, 20), cost: 0.3f));
+        Assert.Empty(Draft(Generate(shared, 4000), cost: 0.3f));
+        Assert.Equal([4001], Draft(Generate(shared, 4000), cost: 0f)); // It is known, but probably wrong.
+    }
+
+    [Fact]
+    public void OtherSequencesDoNotSeeAPrompt()
+    {
+        var shared = new SharedNgrams();
+        var drafter = new NgramDrafter([10, 11, 12, 13, 10, 11], shared);
+        Assert.Equal(12, Draft(drafter, 1)[0]);
+        Assert.Empty(Draft(Generate(shared, 10)));
+        Assert.Empty(Draft(Generate(shared, 10, 11)));
+    }
+
+    [Fact]
+    public void SimultaneousSequencesCanShareTheirTexts()
+    {
+        var shared = new SharedNgrams();
+        Parallel.For(0, 16, seed =>
+        {
+            var rng = new Random(seed);
+            var drafter = new NgramDrafter([], shared);
+            for (var i = 0; i < 20_000; i++)
+            {
+                drafter.Append(rng.Next(3) == 0 ? rng.Next(100_000) : i % 50);
+                foreach (var token in Draft(drafter, cost: 0.01f)) Assert.InRange(token, 0, 99_999);
+            }
+        });
+        Assert.Equal([8, 9, 10], Draft(Generate(shared, 5, 6, 7), 3, cost: 0f));
+
+        // No observation is lost: 21 is a little more frequent than 22.
+        Parallel.For(0, 16, _ =>
+        {
+            for (var i = 0; i < 5000; i++) Learn(21);
+        });
+        for (var i = 0; i < 16 * 5000 - 100; i++) Learn(22);
+        Assert.Equal(21, Draft(Generate(shared, 20), 1, cost: 0f)[0]);
+
+        void Learn(int next)
+        {
+            var context = new NgramContext();
+            context.Push(20);
+            shared.Learn(context, next);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(1, 3)]
+    [InlineData(2, 4)]
+    public void AFullTableForgetsRareContexts(int minOrder, int maxOrder)
+    {
+        const int Length = 1024;
+        var table = new NgramTable(minOrder, maxOrder, 64, Length);
+        var rng = new Random(1);
+        var context = new NgramContext();
+        int known = 0, rare = 0;
+        for (var i = 0; i < 40_000; i++)
+        {
+            // Each round has the phrase 1 2 3 4 5 and then 11 new tokens.
+            var token = i % 16 < 5 ? 1 + i % 16 : 1000 + i;
+            if (i > 1000 && i % 16 == 4)
+            {
+                Assert.True(table.Find(context, out var entry) >= minOrder);
+                Assert.Equal(5, entry.First);
+                known++;
+            }
+            table.Learn(context, token);
+            context.Push(token);
+        }
+        Assert.Equal(Length, table.Length);
+        for (var i = 1000; i < 41_000; i++)
+        {
+            var old = new NgramContext();
+            for (var k = maxOrder - 1; k >= 0; k--) old.Push(i - k);
+            if (table.Find(old, out _) > 0) rare++;
+        }
+        Assert.InRange(rare, 1, Length);
+        Assert.True(known > 2000);
+    }
 }
 
 [Collection(WorkerPoolOwnerCollection.Name)]
@@ -152,7 +291,8 @@ public sealed class SpeculativeDecoderTests
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(plain, prompt, expected);
         engine.ForwardTokens(seq, prompt, logits);
-        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0f };
+        engine.DraftCost.Fixed = 0f;
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
         for (var i = 0; i < 90; i++)
         {
             var token = i % 17 == 16 ? rng.Next(3, 60) : pattern[i % pattern.Length];
@@ -164,6 +304,35 @@ public sealed class SpeculativeDecoderTests
         decoder.Finish();
         Assert.True(decoder.AcceptedTokens > 0);
         AssertSameSequence(plain, seq);
+    });
+
+    [Fact]
+    public void TheNextTextHasDraftsFromTheLastOne() => WithModel("llama", GgmlType.Q4_K, engine =>
+    {
+        Assert.Equal(new DraftCost(4).TokenCost, engine.DraftCost.TokenCost); // The first estimate is for the threads of this engine.
+        engine.DraftCost.Fixed = 0f;
+        int Decode(int first)
+        {
+            var expected = new float[engine.Weights.Params.VocabSize];
+            var logits = new float[expected.Length];
+            using var plain = engine.CreateSequence();
+            using var seq = engine.CreateSequence();
+            engine.ForwardTokens(plain, [first], expected);
+            engine.ForwardTokens(seq, [first], logits);
+            var decoder = new SpeculativeDecoder(engine, seq, [first], logits);
+            for (var token = 10; token < 40; token++)
+            {
+                engine.ForwardTokens(plain, [token], expected);
+                decoder.Advance(token, 40 - token);
+                Assert.True(SameBits(expected, decoder.Logits), $"token {token}");
+            }
+            decoder.Finish();
+            AssertSameSequence(plain, seq);
+            return decoder.AcceptedTokens;
+        }
+        Assert.Equal(0, Decode(5)); // No token comes twice in this text.
+        Assert.InRange(engine.DraftCost.SingleTime, 1, double.MaxValue);
+        Assert.InRange(Decode(6), 20, 30);
     });
 
     private const int Context = 160;
@@ -228,7 +397,8 @@ public sealed class SpeculativeDecoderTests
             var first = new float[vocab];
             engine.ForwardTokens(expected, prompt, single);
             engine.ForwardTokens(actual, prompt, first);
-            var decoder = new SpeculativeDecoder(engine, actual, prompt, first) { FixedCost = 0.1f + 0.1f * (run % 3) };
+            engine.DraftCost.Fixed = 0.1f * (run % 4);
+            var decoder = new SpeculativeDecoder(engine, actual, prompt, first);
             Assert.True(SameBits(single, decoder.Logits));
             for (var step = 0; step < steps; step++)
             {
@@ -260,7 +430,8 @@ public sealed class SpeculativeDecoderTests
         var logits = new float[engine.Weights.Params.VocabSize];
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(seq, prompt, logits);
-        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0.2f };
+        engine.DraftCost.Fixed = 0.2f;
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
         for (var n = prompt.Length; n < Context; n++) decoder.Advance(5 + n % 4, int.MaxValue);
         decoder.Finish();
         Assert.Equal(Context, seq.TokenCount);
@@ -279,7 +450,8 @@ public sealed class SpeculativeDecoderTests
         using var seq = small.CreateSequence();
         engine.ForwardTokens(plain, prompt, expected);
         engine.ForwardTokens(seq, prompt, logits);
-        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0f };
+        engine.DraftCost.Fixed = 0f;
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits);
         Assert.Throws<InvalidOperationException>(() => decoder.Advance(5, 100));
         Assert.True(decoder.Pending.IsEmpty);
         Assert.Equal(0, decoder.DraftedTokens);
