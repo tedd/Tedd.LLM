@@ -8,14 +8,15 @@ namespace Tedd.LLM.Cli.Sampling;
 
 public static class JsonSchemaToGbnf
 {
+    // The white space and the digits have the limits of llama.cpp. Without them, a model can write spaces until it reaches the token limit.
     public const string GenericJsonGrammar = """
         root   ::= object | array
         value  ::= object | array | string | number | ("true" | "false" | "null") ws
         object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
         array  ::= "[" ws ( value ("," ws value)* )? "]" ws
         string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt/] | "u" [0-9a-fA-F]{4}) )* "\"" ws
-        number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9]{1,3})? ws
-        ws     ::= [ \t\n\r]*
+        number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})? ws
+        ws     ::= | " " | "\n"{1,2} [ \t]{0,20}
         """;
 
     public static string Convert(string jsonSchema)
@@ -55,10 +56,10 @@ public static class JsonSchemaToGbnf
             }
 
             sb.AppendLine("""
-                space   ::= [ \t\n\r]*
+                space   ::= | " " | "\n"{1,2} [ \t]{0,20}
                 string  ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt/] | "u" [0-9a-fA-F]{4}) )* "\"" space
                 integer ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) space
-                number  ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9]{1,3})? space
+                number  ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})? space
                 boolean ::= ("true" | "false") space
                 null    ::= "null" space
                 value   ::= object | array | string | number | boolean | null
@@ -158,14 +159,22 @@ public static class JsonSchemaToGbnf
             _ => "value"
         };
 
+        // An error is better than a list without its limit. A number such as 5.0 is an integer in JSON Schema.
+        private static int? GetCount(JsonElement node, string keyword)
+        {
+            if (!node.TryGetProperty(keyword, out var el)) return null;
+            if (el.ValueKind == JsonValueKind.Number && el.GetDouble() is >= 0 and <= int.MaxValue and var count && count == Math.Truncate(count)) return (int)count;
+            throw new ArgumentException($"JSON schema: {keyword} must be a non-negative integer");
+        }
+
         private string VisitArray(JsonElement node, string nameHint)
         {
             var itemExpr = node.TryGetProperty("items", out var itemsProp) && itemsProp.ValueKind == JsonValueKind.Object
                 ? Visit(itemsProp, nameHint + "-item")
                 : "value";
 
-            var minItems = node.TryGetProperty("minItems", out var minP) && minP.TryGetInt32(out var minV) ? Math.Max(0, minV) : 0;
-            var maxItems = node.TryGetProperty("maxItems", out var maxP) && maxP.TryGetInt32(out var maxV) ? maxV : -1;
+            var minItems = GetCount(node, "minItems") ?? 0;
+            var maxItems = GetCount(node, "maxItems") ?? -1;
 
             var ruleName = AllocRule(nameHint + "-arr");
             if (minItems == 0 && maxItems < 0)

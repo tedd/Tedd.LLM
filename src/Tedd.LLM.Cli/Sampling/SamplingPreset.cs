@@ -27,11 +27,17 @@ public sealed class SamplingArguments
 public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArguments arguments)
 {
     /// <summary>Make the sampling values for a model. Each source replaces the values of the one before it: defaults, GGUF file, Modelfile, options. The fields of a request come after these. Stop sequences add up.</summary>
-    public SamplingParams CreateFor(LoadedModel model)
+    public SamplingParams CreateFor(LoadedModel model) => CreateFor(model.Weights.File.Metadata, model.Entry.Parameters);
+
+    /// <summary>The token limit of the options (-n), or a negative number if they have none.</summary>
+    public int OptionLimit
     {
-        var sampling = CreateFor(model.Weights.File.Metadata, model.Entry.Parameters);
-        sampling.RepeatLastN = Math.Min(sampling.RepeatLastN, model.ContextLength); // The sampler allocates this window, and a GGUF file can contain any number.
-        return sampling;
+        get
+        {
+            var sampling = new SamplingParams();
+            arguments.ApplyTo(sampling);
+            return sampling.MaxTokens;
+        }
     }
 
     internal SamplingParams CreateFor(IReadOnlyDictionary<string, object> gguf, Dictionary<string, List<string>> modelfile)
@@ -73,8 +79,8 @@ public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArgum
         if (TryGet("top_p", out value)) s.TopP = (float)value;
         if (TryGet("min_p", out value)) s.MinP = (float)value;
         if (TryGet("temp", out value)) s.Temperature = (float)value;
-        if (TryGet("penalty_last_n", out value)) s.RepeatLastN = ToInt(value);
-        if (TryGet("penalty_repeat", out value)) s.RepeatPenalty = (float)value;
+        if (TryGet("penalty_last_n", out value)) s.RepeatLastN = ToInt(compatibility == LlmCompatibility.LlamaCpp ? Math.Max(value, 0) : value); // Only there, a negative number is no window.
+        if (TryGet("penalty_repeat", out value) && value > 0) s.RepeatPenalty = (float)value;
         if (TryGet("mirostat", out value)) s.Mirostat = ToInt(value);
         if (TryGet("mirostat_tau", out value)) s.MirostatTau = (float)value;
         if (TryGet("mirostat_eta", out value)) s.MirostatEta = (float)value;
@@ -90,7 +96,7 @@ public sealed class SamplingPreset(LlmCompatibility compatibility, SamplingArgum
             number = gguf.TryGetValue("general.sampling." + name, out var raw) && raw is byte or sbyte or ushort or short or uint or int or ulong or long or float or double
                 ? Convert.ToDouble(raw, CultureInfo.InvariantCulture)
                 : double.NaN;
-            return double.IsFinite(number);
+            return float.IsFinite((float)number);
         }
 
         static int ToInt(double number) => (int)Math.Clamp(number, int.MinValue, int.MaxValue);

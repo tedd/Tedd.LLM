@@ -16,10 +16,10 @@ public sealed class TokenSampler
     private readonly GreedyGrammarSampler _greedyGrammar;
     private readonly GbnfState _grammarState;
     private readonly GrammarTokenFilter _grammarFilter;
-    private readonly int[] _recentRing;
-    private readonly Dictionary<int, int> _tokenCounts = [];
-    private int _recentCount;
-    private int _recentWrite;
+    private readonly int _window; // Number of the last tokens that get a penalty
+    private readonly Queue<int> _recent = new();
+    private readonly Dictionary<int, int> _tokenCounts = []; // How often each token is in _recent
+    private readonly int _mirostat; // 0: off, or the version
     private ulong _rngS0, _rngS1, _rngS2, _rngS3;
     private float _mirostatMu;
 
@@ -40,8 +40,12 @@ public sealed class TokenSampler
 
         _mirostatMu = 2.0f * _params.MirostatTau;
 
-        var ringCap = _params.RepeatLastN > 0 ? _params.RepeatLastN : 0;
-        _recentRing = ringCap > 0 ? new int[ringCap] : [];
+        _mirostat = Math.Clamp(_params.Mirostat, 0, 2); // as in llama-server
+
+        // A negative number is the complete context, as in Ollama: the prompt and the reply always fit in it, thus no token leaves this window.
+        // The queue grows with use, because a request can contain any number.
+        if (MathF.Abs(_params.RepeatPenalty - 1.0f) > 1e-6f || MathF.Abs(_params.FrequencyPenalty) > 1e-6f || MathF.Abs(_params.PresencePenalty) > 1e-6f)
+            _window = _params.RepeatLastN < 0 ? int.MaxValue : _params.RepeatLastN;
 
         if (_grammar != null)
         {
@@ -54,17 +58,13 @@ public sealed class TokenSampler
     /// <summary>Record prompt tokens into the repetition penalty window without advancing grammar state.</summary>
     public void SeedHistory(ReadOnlySpan<int> promptTokens)
     {
-        if (_recentRing.Length == 0) return;
-        var start = Math.Max(0, promptTokens.Length - _recentRing.Length);
-        for (var i = start; i < promptTokens.Length; i++)
-            PushRecent(promptTokens[i]);
+        foreach (var token in promptTokens[Math.Max(0, promptTokens.Length - _window)..]) PushRecent(token);
     }
 
     /// <summary>Reset sampler history, grammar state, and Mirostat state for a fresh turn.</summary>
     public void Reset()
     {
-        _recentCount = 0;
-        _recentWrite = 0;
+        _recent.Clear();
         _tokenCounts.Clear();
         _mirostatMu = 2.0f * _params.MirostatTau;
         _greedyGrammar?.Reset();
@@ -94,15 +94,12 @@ public sealed class TokenSampler
     {
         if (_grammar != null) return LogitSelection.Only(AcceptedTokens().ToArray());
         if (IsGreedy) return LogitSelection.Top(1, PenalizedTokens());
-        return _params.Mirostat is 1 or 2 || _params.TopK <= 0 ? LogitSelection.All : LogitSelection.Top(_params.TopK, PenalizedTokens());
+        return _mirostat != 0 || _params.TopK <= 0 ? LogitSelection.All : LogitSelection.Top(_params.TopK, PenalizedTokens());
     }
 
-    private bool IsGreedy => _params.Mirostat == 0 && (_params.Temperature <= 0f || _params.TopK == 1);
+    private bool IsGreedy => _mirostat == 0 && (_params.Temperature <= 0f || _params.TopK == 1);
 
-    private bool HasPenalties => _recentCount > 0 &&
-        (MathF.Abs(_params.RepeatPenalty - 1.0f) > 1e-6f ||
-         MathF.Abs(_params.FrequencyPenalty) > 1e-6f ||
-         MathF.Abs(_params.PresencePenalty) > 1e-6f);
+    private bool HasPenalties => _recent.Count > 0; // Without a penalty, the window is empty.
 
     private int[] PenalizedTokens() => HasPenalties ? [.. _tokenCounts.Keys] : [];
 
@@ -181,8 +178,7 @@ public sealed class TokenSampler
     private int SampleStochastic(float[] logits, int vocab)
     {
         int candCount;
-        var useMirostat = _params.Mirostat is 1 or 2;
-        var effectiveTopK = !useMirostat && _params.TopK > 0 && _params.TopK < vocab ? _params.TopK : vocab;
+        var effectiveTopK = _mirostat == 0 && _params.TopK > 0 && _params.TopK < vocab ? _params.TopK : vocab;
 
         if (_grammarFilter != null)
         {
@@ -206,13 +202,13 @@ public sealed class TokenSampler
         if (candCount == 0)
             return GreedyGrammarSampler.SimdArgMax(logits.AsSpan(0, vocab), out _);
 
-        if (candCount == 1)
-            return _candidates[0].Id;
-
         var temp = MathF.Max(_params.Temperature, 1e-6f);
 
-        if (_params.Mirostat == 2)
-            return SampleMirostatV2(candCount, temp);
+        if (_mirostat != 0)
+            return SampleMirostat(candCount, temp, vocab); // also for one candidate, because it changes mu
+
+        if (candCount == 1)
+            return _candidates[0].Id;
 
         // Compute temperature-scaled softmax probabilities over active candidates.
         var maxLogit = _candidates[0].Logit;
@@ -292,7 +288,7 @@ public sealed class TokenSampler
         return _candidates[candCount - 1].Id;
     }
 
-    private int SampleMirostatV2(int candCount, float temp)
+    private int SampleMirostat(int candCount, float temp, int vocab)
     {
         var maxLogit = _candidates[0].Logit;
         var probs = new float[candCount];
@@ -304,12 +300,12 @@ public sealed class TokenSampler
             sum += p;
         }
         var invSum = (float)(1.0 / Math.Max(sum, 1e-30));
+        var limit = _mirostat == 1 ? MirostatTopK(_candidates.AsSpan(0, candCount), temp, _mirostatMu, vocab) : candCount;
         var keep = 1;
-        for (var i = 0; i < candCount; i++)
+        for (var i = 0; i < limit; i++)
         {
             probs[i] *= invSum;
-            var surprisal = -MathF.Log2(MathF.Max(probs[i], 1e-12f));
-            if (i > 0 && surprisal > _mirostatMu) break;
+            if (_mirostat == 2 && i > 0 && -MathF.Log2(MathF.Max(probs[i], 1e-12f)) > _mirostatMu) break;
             keep = i + 1;
         }
 
@@ -330,6 +326,27 @@ public sealed class TokenSampler
         return _candidates[chosenIdx].Id;
     }
 
+    /// <summary>
+    /// The number of tokens that Mirostat 1 keeps, as in llama.cpp: the best 100 tokens give the exponent s of Zipf's law, and s gives the number of tokens that agrees with mu.
+    /// <paramref name="vocab"/> is the size of the complete vocabulary, also when a grammar permits only some tokens.
+    /// </summary>
+    internal static int MirostatTopK(ReadOnlySpan<TokenCandidate> best, float temp, float mu, int vocab)
+    {
+        float sumTb = 0f, sumTt = 0f;
+        for (var i = 0; i < Math.Min(100, best.Length) - 1; i++)
+        {
+            var t = MathF.Log((i + 2f) / (i + 1f));
+            var b = (best[i].Logit - best[i + 1].Logit) / temp; // log(p[i] / p[i + 1]), also when a probability is too small for a float
+            sumTb += t * b;
+            sumTt += t * t;
+        }
+        var s = sumTb / sumTt;
+        var epsilon = s - 1f;
+        // k = (epsilon * 2^mu / (1 - vocab^-epsilon))^(1 / s), but without 2^mu, which can be too large for a float.
+        var k = MathF.Pow(2f, (mu + MathF.Log2(epsilon / (1f - MathF.Pow(vocab, -epsilon)))) / s);
+        return k >= 1f ? (int)MathF.Min(k, best.Length) : 1; // One token also for NaN, which one candidate gives.
+    }
+
     private void AcceptGrammarToken(GbnfState state, int tokenId)
     {
         if (_tokenizer.IsEndOfGeneration(tokenId)) return;
@@ -339,23 +356,18 @@ public sealed class TokenSampler
 
     private void PushRecent(int tokenId)
     {
-        if (_recentRing.Length == 0) return;
-        if (_recentCount == _recentRing.Length)
+        if (_window <= 0) return;
+        if (_recent.Count == _window)
         {
-            var evicted = _recentRing[_recentWrite];
+            var evicted = _recent.Dequeue();
             if (_tokenCounts.TryGetValue(evicted, out var c))
             {
                 if (c <= 1) _tokenCounts.Remove(evicted);
                 else _tokenCounts[evicted] = c - 1;
             }
         }
-        else
-        {
-            _recentCount++;
-        }
 
-        _recentRing[_recentWrite] = tokenId;
-        _recentWrite = (_recentWrite + 1) % _recentRing.Length;
+        _recent.Enqueue(tokenId);
         _tokenCounts[tokenId] = _tokenCounts.TryGetValue(tokenId, out var cur) ? cur + 1 : 1;
     }
 

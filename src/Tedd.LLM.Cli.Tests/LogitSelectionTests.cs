@@ -44,7 +44,8 @@ public sealed class LogitSelectionTests
         ("mirostat", new() { Mirostat = 2 }, false),
         ("mirostat 1", new() { Mirostat = 1, Temperature = 0f }, false),
         ("grammar", new() { GrammarText = "root ::= (\"abcd\" | \"abce\" | \"fgh\")+", TopK = 10 }, true),
-        ("greedy grammar", new() { GrammarText = "root ::= (\"abcd\" | \"abce\" | \"fgh\")+", Temperature = 0f }, true)
+        ("greedy grammar", new() { GrammarText = "root ::= (\"abcd\" | \"abce\" | \"fgh\")+", Temperature = 0f }, true),
+        ("mirostat 1, temperature", new() { Mirostat = 1, Temperature = 0.8f }, false)
     ];
 
     [Fact]
