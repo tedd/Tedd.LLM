@@ -21,25 +21,32 @@ public sealed class MiniHttpRequest
     public string BodyText => Body.Length == 0 ? string.Empty : Encoding.UTF8.GetString(Body);
 }
 
+/// <summary>
+/// The response to one request. The token of the request ends the work for it, for example the wait for a model, but no write: a client that has closed only its send direction can still read. A write
+/// ends when the server stops or when the client does not read for the time limit, and fails when the connection is gone.
+/// </summary>
 public sealed class MiniHttpResponse
 {
-    /// <summary>The time limit applies to each part of this size, thus a slow client also gets a large response.</summary>
+    /// <summary>The time limit applies to each part of this size, thus a client that reads slowly also gets a large response.</summary>
     private const int MaxWriteBytes = 64 * 1024;
 
     private readonly Stream _stream;
     private readonly bool _isHead;
     private readonly string _corsOrigin;
     private readonly TimeSpan _writeTimeout;
+    private readonly CancellationToken _stop;
     private bool _headersSent;
     private bool _chunked;
     private bool _ended;
 
-    internal MiniHttpResponse(Stream stream, bool isHead, string corsOrigin, TimeSpan writeTimeout)
+    /// <param name="stop">Ends the writes when the server stops.</param>
+    internal MiniHttpResponse(Stream stream, bool isHead, string corsOrigin, TimeSpan writeTimeout, CancellationToken stop = default)
     {
         _stream = stream;
         _isHead = isHead;
         _corsOrigin = corsOrigin;
         _writeTimeout = writeTimeout;
+        _stop = stop;
     }
 
     public bool HeadersSent => _headersSent;
@@ -82,10 +89,10 @@ public sealed class MiniHttpResponse
         sb.Append("\r\n");
 
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await WriteAsync(headerBytes, ct);
+        await WriteAsync(headerBytes);
         if (!_isHead && body.Length > 0)
-            await WriteAsync(body, ct);
-        await _stream.FlushAsync(ct);
+            await WriteAsync(body);
+        await _stream.FlushAsync(_stop);
     }
 
     public async Task BeginStreamAsync(int statusCode, string contentType, CancellationToken ct)
@@ -104,8 +111,8 @@ public sealed class MiniHttpResponse
         sb.Append("\r\n");
 
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await WriteAsync(headerBytes, ct);
-        await _stream.FlushAsync(ct);
+        await WriteAsync(headerBytes);
+        await _stream.FlushAsync(_stop);
     }
 
     public Task WriteChunkAsync(string text, CancellationToken ct)
@@ -115,10 +122,10 @@ public sealed class MiniHttpResponse
     {
         if (!_chunked || _ended || _isHead || data.IsEmpty) return;
         var prefix = Encoding.ASCII.GetBytes(data.Length.ToString("x", CultureInfo.InvariantCulture) + "\r\n");
-        await WriteAsync(prefix, ct);
-        await WriteAsync(data, ct);
-        await WriteAsync(CrLf, ct);
-        await _stream.FlushAsync(ct);
+        await WriteAsync(prefix);
+        await WriteAsync(data);
+        await WriteAsync(CrLf);
+        await _stream.FlushAsync(_stop);
     }
 
     public async Task EndStreamAsync(CancellationToken ct)
@@ -127,19 +134,24 @@ public sealed class MiniHttpResponse
         _ended = true;
         if (!_isHead)
         {
-            await WriteAsync(FinalChunk, ct);
-            await _stream.FlushAsync(ct);
+            await WriteAsync(FinalChunk);
+            await _stream.FlushAsync(_stop);
         }
     }
 
     /// <summary>Write all bytes, or cancel the request if the client does not read for the time limit.</summary>
-    private async Task WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    private async Task WriteAsync(ReadOnlyMemory<byte> data)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop);
         for (var start = 0; start < data.Length; start += MaxWriteBytes)
         {
             limit.CancelAfter(_writeTimeout);
-            await _stream.WriteAsync(data.Slice(start, Math.Min(MaxWriteBytes, data.Length - start)), limit.Token);
+            try { await _stream.WriteAsync(data.Slice(start, Math.Min(MaxWriteBytes, data.Length - start)), limit.Token); }
+            catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+            {
+                Console.Error.WriteLine($"A client did not read its response for {_writeTimeout.TotalSeconds:0} s. The response is not complete.");
+                throw;
+            }
         }
     }
 
@@ -189,8 +201,11 @@ public sealed class MiniHttpServer : IAsyncDisposable
     /// <summary>Time that <see cref="StopAsync"/> waits for the running requests. They cannot stop during a forward pass or while a model is loaded.</summary>
     internal TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>Time that a write waits for a client that does not read. The request of this client uses a model, and without a limit no other model could take its place.</summary>
-    internal TimeSpan WriteTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    /// <summary>
+    /// Time that a write waits for a client that does not read. The request of this client uses a model, and without a limit no other model could take its place. The system reports free space for
+    /// the client only after it has read approximately 64 KB, thus a client that reads the text aloud needs some minutes for each write.
+    /// </summary>
+    internal TimeSpan WriteTimeout { get; init; } = TimeSpan.FromMinutes(5);
 
     public IPEndPoint BoundEndPoint => (IPEndPoint)_listener.LocalEndpoint;
     public string BaseUrl
@@ -266,7 +281,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
     {
         using (client)
         {
-            client.NoDelay = true;
+            Configure(client.Client);
             await using var stream = client.GetStream();
             using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
             var ct = reqCts.Token;
@@ -275,9 +290,10 @@ public sealed class MiniHttpServer : IAsyncDisposable
             {
                 var req = await ReadRequestAsync(stream, ct);
                 if (req == null) return;
+                _ = CancelWhenClosedAsync(stream, reqCts);
 
                 var corsOrigin = ResolveCorsOrigin(req.Headers.TryGetValue("Origin", out var orig) ? orig : null);
-                var resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin, WriteTimeout);
+                var resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin, WriteTimeout, serverCt);
 
                 if (string.Equals(req.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                 {
@@ -298,12 +314,41 @@ public sealed class MiniHttpServer : IAsyncDisposable
             {
                 try
                 {
-                    var errResp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*", WriteTimeout);
+                    var errResp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*", WriteTimeout, serverCt);
                     await errResp.SendJsonAsync(500, new { error = ex.Message }, DefaultJsonOptions, CancellationToken.None);
                 }
                 catch { }
             }
         }
+    }
+
+    /// <summary>
+    /// Set the options of a connection. A client that loses its network or goes to sleep sends no packet, and the server would keep its request forever. Thus the system asks a silent client each 15 s
+    /// if it is still there. It ends the connection after some minutes without an answer, and <see cref="CancelWhenClosedAsync"/> then cancels the request.
+    /// </summary>
+    internal static void Configure(Socket client)
+    {
+        client.NoDelay = true;
+        client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+        client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
+        client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 15);
+    }
+
+    /// <summary>
+    /// Cancel the work for a request when its client closes the connection, so that it does not wait for a model and does not generate text for nobody. Each connection has one request, thus the
+    /// client sends nothing more. The server cannot see if the client closes only its send direction. As in Ollama, such a client gets no generated text. It gets the response to a request that needs no
+    /// loaded model.
+    /// </summary>
+    private static async Task CancelWhenClosedAsync(NetworkStream stream, CancellationTokenSource request)
+    {
+        try
+        {
+            var buffer = new byte[256];
+            while (await stream.ReadAsync(buffer, request.Token) > 0) { }
+        }
+        catch { } // The connection was reset, or the request has ended.
+        try { request.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 
     private static readonly JsonSerializerOptions DefaultJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

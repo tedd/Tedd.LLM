@@ -589,7 +589,7 @@ public sealed class ApiServer : IAsyncDisposable
         else if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
         {
             baseDir = Path.GetDirectoryName(Path.GetFullPath(path));
-            mf = ModelfileParser.Parse(await File.ReadAllTextAsync(path, ct));
+            mf = ModelfileParser.Parse(await File.ReadAllTextAsync(path, CancellationToken.None)); // A quick request also ends for a client that has closed its send direction.
         }
         else
         {
@@ -709,13 +709,25 @@ public sealed class ApiServer : IAsyncDisposable
         }
         if (req.Method == "POST")
         {
+            if (File.Exists(blobPath))
+            {
+                await resp.SendStatusAsync(200, ct); // As in Ollama. A loaded model can use the file.
+                return;
+            }
             var actual = "sha256:" + Convert.ToHexString(SHA256.HashData(req.Body)).ToLowerInvariant();
             if (!string.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
             {
                 await resp.SendJsonAsync(400, new { error = $"digest mismatch: expected {digest}, got {actual}" }, JsonOpts, ct);
                 return;
             }
-            await File.WriteAllBytesAsync(blobPath, req.Body, ct);
+            // The file gets the name of the blob only when it is complete. If the client left during a write with the token of the request, a part of the blob would stay.
+            var tmpPath = Path.Combine(_manager.Store.BlobsDir, $"{Guid.NewGuid():N}.part");
+            try
+            {
+                await File.WriteAllBytesAsync(tmpPath, req.Body, CancellationToken.None);
+                File.Move(tmpPath, blobPath, overwrite: true);
+            }
+            finally { File.Delete(tmpPath); }
             await resp.SendStatusAsync(201, ct);
             return;
         }

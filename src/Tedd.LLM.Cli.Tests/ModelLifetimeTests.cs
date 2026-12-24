@@ -1,7 +1,7 @@
 // Purpose: prove that a request cannot lose its model, get the model of another request, delay the requests that can use a loaded model, or stop the process, also when other requests or the
 // shutdown release the model at the same time.
 // Responsibilities: uses during deletion, eviction, expiry and shutdown, requests that wait for the end of other uses, simultaneous loads, the number of models in memory, files with equal names,
-// models that are created again or deleted, the default model of the server, clients that do not read, token ids from clients, and the memory of idle KV caches.
+// models that are created again or deleted, the default model of the server, clients that do not read or are gone, token ids from clients, and the memory of idle KV caches.
 // Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net;
@@ -969,7 +969,28 @@ public sealed class ModelLifetimeTests
         Assert.All(model.Slots.All, s => Assert.Null(s.Sequence));
     });
 
-    // ---- Clients that do not read ----
+    // ---- Clients that are gone or do not read ----
+
+    [Fact]
+    public async Task ARequestEndsWhenItsClientIsGone()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new MiniHttpServer("127.0.0.1", 0, async (_, _, ct) =>
+        {
+            started.SetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            finally { ended.SetResult(); }
+        });
+        server.Start();
+        using var client = new TcpClient();
+        await SendAsync(client, server);
+        await started.Task.WaitAsync(Limit);
+        await Task.Delay(100);
+        Assert.False(ended.Task.IsCompleted);
+        client.Close();
+        await ended.Task.WaitAsync(Limit);
+    }
 
     [Fact]
     public async Task ARequestEndsWhenItsClientDoesNotRead()
