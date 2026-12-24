@@ -130,15 +130,15 @@ tedd-llm -m model.gguf -p "Hello" --compat llama.cpp
 | `top_p` / `min_p` | 0.95 / 0.05 | 0.95 / 0.05 | 0.9 / 0 (off) |
 
 - **Scope:** `run`, `serve`, `server`, and the llama-cli options use the complete preset. `bench` always selects the most probable token, so it uses only the KV cache type. In the library, `LlmEngineOptions.Compatibility` also selects only the KV cache type.
-- **Limits:** a preset sets values. It does not change the other defaults below, such as the sampler order, and it does not make the output identical to the other tool. Tedd.LLM does not use `general.sampling.sequence` and `general.sampling.xtc_*`, and it has Mirostat 2 but not Mirostat 1. It uses `mirostat` from a Modelfile, but Ollama ignores it. A renamed or symlinked `tedd-llm` does not select a preset.
+- **Limits:** a preset sets values. It does not change the other defaults below, such as the sampler order, and it does not make the output identical to the other tool. Tedd.LLM does not use `general.sampling.sequence` and `general.sampling.xtc_*`, and with Mirostat it still applies the penalties, but llama.cpp does not. It uses `mirostat` from a Modelfile, but Ollama ignores it. A renamed or symlinked `tedd-llm` does not select a preset.
 
 ### Priority of Sampling Values
 
 With and without a preset, Tedd.LLM takes each sampling value from the first of these sources that contains it:
 
 1. The HTTP request. The `/v1/*` endpoints also accept the sampling fields of `/completion`, such as `top_k` and `repeat_last_n`.
-2. The command-line options, such as `--temp` and `-n`. For `serve` and `server`, they are the defaults for all requests. In a chat with `run`, `/set` replaces them.
-3. The Modelfile of a stored model. A pulled model can also contain such values, and a model that you create `FROM` another stored model inherits them. `tedd-llm show <model> --parameters` shows them all.
+2. The command-line options, such as `--temp` and `-n`. For `serve` and `server`, they are the defaults for all requests. A request with a negative token limit, such as `num_predict` -1, does not remove the limit of `-n`. In a chat with `run`, `/set` replaces the options.
+3. The Modelfile of a stored model. A pulled model can also contain such values, and a model that you create `FROM` another stored model inherits them. `tedd-llm show <model> --parameters` shows them all. `/save <model>` in a chat stores the values of the options and of `/set` in a new model.
 4. The GGUF file (`general.sampling.*`). For example, a GGUF file of Qwen2.5 can contain a repeat penalty of 1.1. With `--compat llama.cpp`, Tedd.LLM ignores `typ_p`, `penalty_present`, and `penalty_freq`, because llama.cpp does not read them.
 5. The defaults. The table above shows those that a preset changes. The others are the same with and without a preset, for example temperature 0.8 and `top_k` 40.
 
@@ -209,9 +209,18 @@ For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash
 | Position of temperature in the sampler order | before `min_p` and `top_p` | last | last |
 | Random generator (the same seed gives different text) | xoshiro256** | MT19937 | MT19937 |
 | Context length | model length, maximum 4,096 | model length, less if the memory is not sufficient | 4,096, 32,768, or 262,144, by VRAM, maximum the model length |
-| Prompt longer than the context | the start is removed without a warning, and the output has at most 1 token | error | the oldest messages of a chat, or the start of the prompt, are removed; some models give an error |
+| Prompt longer than the context, with `/api/*` and `run` | the oldest messages of a chat are removed; if one prompt is too long, its first tokens and its end are used | – | the same; some models give an error |
+| Prompt longer than the context, with `/v1/*`, `/completion`, `/infill`, and the llama-cli options | error | error; `/infill` always shortens the text | the same as with `/api/*` |
+| Space for the reply after the removal of messages | `num_predict`, or a quarter of the context, maximum half of it | – | none |
 | Output reaches the context length | stops | stops | discards older tokens and continues; stops with some models, such as Qwen3.5 |
 | Context of the `tg` test in `bench` | the prompt of the `pp` test | empty (`-d` sets a length) | – |
+| Lists of values in `bench`, such as `-p 512,1024`, and options that it does not support | error | one test for each value | – |
+| Prompt that starts with the text of the BOS token | one BOS token | two in a prompt without a chat template | two in a prompt without a chat template |
+| `/save` in a chat | stores the system prompt, the template, and the parameters | – | stores also the messages |
+
+In a chat, Tedd.LLM removes several messages at a time. The next turns then start with the same text, and the server can use its prompt cache. To get an error in `/api/generate` and `/api/chat` instead of a shorter prompt, set the field `truncate` or `shift` to `false`.
+
+Tedd.LLM reads the RoPE scaling of a GGUF file: the factors of Llama 3.1 to 3.3, linear scaling, and YaRN. A model with LongRoPE tables gives an error.
 
 To compare the text of the tools, use greedy decoding with a preset, because the repeat penalty also changes greedy output: `--temp 0 --compat llama.cpp`, or `temperature` 0 in a request to a server with a preset. For a comparison with `llama-cli`, also add `-st` to both commands: `llama-cli` always applies the chat template to `-p`, and `tedd-llm` applies it only with an option such as `-st`. Small numerical differences can still change the text: in a test with 12 prompts for each of the four models and 32 new tokens, the greedy text was equal to that of `llama-server` for 22 of 48 prompts with the preset, and for 4 with only `-ctk f16`. `llama-server` was equal to itself for 21 prompts after a change of its CPU kernels and threads (`-nr -t 4` instead of `-t 2`). With random sampling, the text differs even with a preset.
 
