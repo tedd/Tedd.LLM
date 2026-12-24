@@ -535,6 +535,47 @@ public sealed unsafe class OutputSketchTests
     });
 
     [Theory]
+    [InlineData("only")]
+    [InlineData("all")]
+    [InlineData("top")]
+    public void AnAcceptedDraftHasTheLogitsOfANewSelection(string next) => WithModel("qwen3", GgmlType.Q4_K, engine =>
+    {
+        BuildSketch(engine);
+        var rng = new Random(1);
+        var phrase = Enumerable.Range(0, 9).Select(_ => rng.Next(3, Vocab)).ToArray();
+        var prompt = Enumerable.Range(0, 40).Select(i => phrase[i % phrase.Length]).ToArray();
+        using var a = engine.CreateSequence();
+        using var b = engine.CreateSequence();
+        var single = new float[Vocab];
+        var first = new float[Vocab];
+        engine.ForwardTokens(a, prompt, single);
+        engine.ForwardTokens(b, prompt, first);
+        var decoder = new SpeculativeDecoder(engine, b, prompt, first) { FixedCost = 0f };
+        var other = next switch { "only" => LogitSelection.Only(new[] { 500, 6000 }), "all" => LogitSelection.All, _ => LogitSelection.Top(40) };
+        for (var step = 0; step < 60; step++)
+        {
+            var token = phrase[(40 + step) % phrase.Length];
+            var selection = step % 3 != 2 ? LogitSelection.Top(1) : other;
+            engine.ForwardTokens(a, [token], single);
+            if (step % 4 != 0) decoder.Advance(token, 60 - step, selection);
+            else if (!decoder.AdvanceWithoutPass(token, selection)) engine.ForwardTokensSelectedLogits(b, [token], first, selection);
+            if (selection.TopCount > 0) AssertSelected(single, decoder.Logits, selection, $"step {step}");
+            else foreach (var t in selection.IsAll ? Enumerable.Range(0, Vocab) : selection.Tokens.ToArray()) Assert.Equal(single[t], decoder.Logits[t]);
+        }
+        Assert.True(decoder.AcceptedTokens > 5, $"{decoder.AcceptedTokens} accepted drafts");
+
+        // A pass for the 3 best tokens does not know the fourth one.
+        var length = 40 + 60;
+        foreach (var count in new[] { 3, 2, 4 })
+        {
+            decoder.Finish();
+            decoder.Advance(phrase[length++ % phrase.Length], 20, LogitSelection.Top(3));
+            Assert.Equal(phrase[length % phrase.Length], decoder.Pending[0]);
+            Assert.Equal(count <= 3, decoder.AdvanceWithoutPass(phrase[length++ % phrase.Length], LogitSelection.Top(count)));
+        }
+    });
+
+    [Theory]
     [InlineData(1)]
     [InlineData(40)]
     public void SpeculativeDecodingWithASelectionGivesTheSameText(int topCount) => WithModel("qwen3", GgmlType.Q4_K, engine =>

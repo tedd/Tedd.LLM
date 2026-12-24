@@ -26,6 +26,7 @@ public sealed class SpeculativeDecoder
     private float[] _batchLogits = [];
     private float[] _logits;  // The buffer of the last pass.
     private int _batchLength; // Tokens of the last pass. 0 before the first pass.
+    private int _batchTop;    // The number of best tokens whose logits the last pass with drafts has calculated. 0: all logits.
     private int _position;    // The last token of _batch that the caller chose.
     private double _singleTime;
     private float _cost = InitialCost;
@@ -76,13 +77,13 @@ public sealed class SpeculativeDecoder
 
     /// <summary>
     /// The same with the logits that the caller will read at the position after <paramref name="token"/>. For best tokens, the list in <paramref name="selection"/> has
-    /// the tokens of the text whose logits the caller changes. Tokens that a draft adds to the text are added to it.
+    /// the tokens of the text whose logits the caller changes. Tokens that a draft adds to the text are added to it. Other tokens must be in the list of each call.
     /// </summary>
     public void Advance(int token, int remaining, LogitSelection selection)
     {
-        if (AdvanceWithoutPass(token)) return;
+        if (AdvanceWithoutPass(token, selection)) return;
         var accepted = selection.TopCount == 0 ? selection.Tokens.Span : default;
-        var drafts = _batch.AsSpan(1, Math.Clamp(remaining - 1, 0, _batch.Length - 1));
+        var drafts = _batch.AsSpan(1, Math.Clamp(Math.Min(remaining, _engine.MaxContextTokens - _seq.TokenCount) - 1, 0, _batch.Length - 1));
         var drafted = _drafter == null ? DraftWithModel(token, accepted, drafts) : _drafter.Draft(drafts, FixedCost ?? Math.Max(_cost, MinCost));
         // The caller cannot choose a draft that the grammar rejects.
         if (drafted > 0 && !accepted.IsEmpty && !accepted.Contains(_batch[1])) drafted = 0;
@@ -90,8 +91,6 @@ public sealed class SpeculativeDecoder
         for (var i = 1; i <= drafted; i++)
             if (_engine.Weights.Tokenizer.IsEndOfGeneration(_batch[i])) drafted = i - 1;
 
-        _batchLength = 1 + drafted;
-        DraftedTokens += drafted;
         var start = Stopwatch.GetTimestamp();
         if (drafted == 0)
         {
@@ -101,22 +100,28 @@ public sealed class SpeculativeDecoder
         else
         {
             if (_batchLogits.Length == 0) _batchLogits = GC.AllocateUninitializedArray<float>(_batch.Length * _vocab);
-            _logits = _batchLogits;
-            var batch = _batch.AsSpan(0, _batchLength);
+            var batch = _batch.AsSpan(0, 1 + drafted);
             // The list of a grammar is valid for the first position only.
-            _engine.ForwardTokensAllLogits(_seq, batch, _logits, selection.TopCount == 0 ? default : LogitSelection.Top(selection.TopCount, (int[])[.. selection.Tokens.Span, .. batch]));
+            _engine.ForwardTokensAllLogits(_seq, batch, _batchLogits, selection.TopCount == 0 ? default : LogitSelection.Top(selection.TopCount, (int[])[.. selection.Tokens.Span, .. batch]));
+            // Not before the end of the pass: if it fails, the sequence has none of these tokens.
+            _logits = _batchLogits;
+            _batchLength = batch.Length;
+            _batchTop = selection.TopCount;
+            DraftedTokens += drafted;
         }
         UpdateCost(Stopwatch.GetTimestamp() - start);
     }
 
     /// <summary>
-    /// As <see cref="Advance(int, int, LogitSelection)"/>, but never run a pass. Returns true if <see cref="Logits"/> are known already from an accepted draft. Otherwise the caller must append the
-    /// token to the sequence itself and write the logits into the buffer that it gave to the constructor. This lets a caller decode several sequences in one batch.
+    /// As <see cref="Advance(int, int, LogitSelection)"/>, but never run a pass. Returns true if <see cref="Logits"/> are known already from an accepted draft. Otherwise the
+    /// caller must append the token to the sequence itself and write the logits into the buffer that it gave to the constructor. This lets a caller decode several
+    /// sequences in one batch. Without a <paramref name="selection"/>, the caller needs all logits.
     /// </summary>
-    public bool AdvanceWithoutPass(int token)
+    public bool AdvanceWithoutPass(int token, LogitSelection selection = default)
     {
         _drafter?.Append(token);
-        if (_position + 1 < _batchLength && _batch[_position + 1] == token)
+        var hasLogits = _batchTop == 0 || selection.TopCount > 0 && selection.TopCount <= _batchTop;
+        if (_position + 1 < _batchLength && _batch[_position + 1] == token && hasLogits)
         {
             _position++;
             AcceptedTokens++;

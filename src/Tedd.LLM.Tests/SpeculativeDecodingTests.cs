@@ -261,10 +261,35 @@ public sealed class SpeculativeDecoderTests
         using var seq = engine.CreateSequence();
         engine.ForwardTokens(seq, prompt, logits);
         var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0.2f };
-        for (var n = prompt.Length; n < Context; n++) decoder.Advance(5 + n % 4, Context - n);
+        for (var n = prompt.Length; n < Context; n++) decoder.Advance(5 + n % 4, int.MaxValue);
         decoder.Finish();
         Assert.Equal(Context, seq.TokenCount);
         Assert.True(decoder.AcceptedTokens > Context / 2);
+    });
+
+    [Fact]
+    public void AFailedPassDoesNotChangeTheSequence() => WithModel("llama", GgmlType.F32, engine =>
+    {
+        // The sequence has less space than the engine expects, thus the pass with drafts fails.
+        using var small = new LlmEngine(engine.Weights, 40, decodeThreads: 4, batchThreads: 3);
+        var prompt = Enumerable.Range(0, 36).Select(i => 5 + i % 4).ToArray();
+        var expected = new float[engine.Weights.Params.VocabSize];
+        var logits = new float[expected.Length];
+        using var plain = engine.CreateSequence();
+        using var seq = small.CreateSequence();
+        engine.ForwardTokens(plain, prompt, expected);
+        engine.ForwardTokens(seq, prompt, logits);
+        var decoder = new SpeculativeDecoder(engine, seq, prompt, logits) { FixedCost = 0f };
+        Assert.Throws<InvalidOperationException>(() => decoder.Advance(5, 100));
+        Assert.True(decoder.Pending.IsEmpty);
+        Assert.Equal(0, decoder.DraftedTokens);
+        decoder.Finish();
+        AssertSameSequence(plain, seq);
+
+        engine.ForwardTokens(plain, [5], expected);
+        decoder.Advance(5, 1);
+        Assert.True(SameBits(expected, decoder.Logits));
+        AssertSameSequence(plain, seq);
     });
 
     [Theory]

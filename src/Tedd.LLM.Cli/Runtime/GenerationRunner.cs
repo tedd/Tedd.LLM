@@ -271,7 +271,7 @@ public static class GenerationRunner
                     await scheduler.RunAsync(() => decoder.Advance(nextTok, remaining, Selection()));
                     continue;
                 }
-                if (decoder.AdvanceWithoutPass(nextTok)) continue;
+                if (decoder.AdvanceWithoutPass(nextTok, Selection())) continue;
             }
             await scheduler.DecodeAsync(participant, nextTok, logits, Selection());
         }
