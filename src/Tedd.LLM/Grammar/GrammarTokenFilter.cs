@@ -97,7 +97,7 @@ public sealed class GrammarTokenFilter
     private bool IsAccepted(int id)
     {
         var first = _tokenizer.SamplerFirstByte[id];
-        return first <= 128 ? _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)) : first == 254 && _state.CanTerminate;
+        return first <= 128 ? _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(id)) : first == 254 && _state.CanTerminate;
     }
 
     /// <summary>

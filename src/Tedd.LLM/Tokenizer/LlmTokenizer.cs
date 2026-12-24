@@ -26,7 +26,7 @@ public enum LlmTokenType
 }
 
 /// <summary>Pure-C# GGUF tokenizer supporting GPT-2 byte-level BPE and Gemma 4 SPM-BPE vocabularies.</summary>
-public sealed class LlmTokenizer
+public sealed partial class LlmTokenizer
 {
     private enum PreTokenizerKind
     {
@@ -42,37 +42,33 @@ public sealed class LlmTokenizer
     private static readonly char[] ByteToUnicode = BuildByteToUnicode();
     private static readonly short[] UnicodeToByteLut = BuildUnicodeToByteLut(ByteToUnicode);
 
-    // Compiled pre-tokenizer regexes matching llama-vocab.cpp (used for non-ASCII fragments).
-    private static readonly Regex RegexGpt2 = new(
-        @"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    // Pre-tokenizer regexes matching llama-vocab.cpp (used for non-ASCII fragments). Their code is generated at compile time, because its generation at run time delays each start.
+    [GeneratedRegex(@"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex RegexGpt2();
 
-    private static readonly Regex RegexNum1 = new(@"\p{N}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"\p{N}", RegexOptions.CultureInvariant)]
+    private static partial Regex RegexNum1();
 
-    private static readonly Regex RegexQwen2 = new(
-        @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex RegexQwen2();
 
-    private static readonly Regex RegexQwen35 = new(
-        @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex RegexQwen35();
 
-    private static readonly Regex RegexLlama3 = new(
-        @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex RegexLlama3();
 
     // Compact open-addressed hash table mapping (leftId, rightId) -> (rank, mergedId) with zero string allocation.
     private readonly ulong[] _mergeKeys;
     private readonly ulong[] _mergeVals;
     private readonly int _mergeMask;
-    private readonly bool _useFastIdMerges;
     private readonly string[] _extraSymTexts; // synthetic intermediate merge strings (empty for standard GGUFs)
-    private readonly Dictionary<string, int> _mergesFallback; // null unless ambiguous multi-space merge exists
 
-    private readonly string[] _tokens;
+    private readonly Utf8Strings _texts;
+    private readonly TokenTable _table;
     private readonly LlmTokenType[] _types;
-    private readonly byte[][] _decodedNormalPieces;
-    private readonly byte[][] _decodedSpecialPieces;
+    private readonly TokenPieces _normalPieces; // Empty for control tokens
+    private readonly TokenPieces _allPieces;
     internal readonly byte[] SamplerFirstByte; // 0..127=ASCII first byte, 128=non-ASCII, 254=EOG, 255=disallowed/empty
     internal readonly byte[] SamplerPieceLen;  // 0=empty/disallowed, 1=single-byte, 2=multi-byte
     internal readonly int[] SamplerBucketOffsets; // CSR offsets [0..127]=ASCII, [128]=non-ASCII, [129]=EOG, [130]=total
@@ -80,9 +76,8 @@ public sealed class LlmTokenizer
     private GrammarTokenIndex _grammarIndex;
 
     /// <summary>The tokens in byte order. The first use with a grammar builds it.</summary>
-    internal GrammarTokenIndex GrammarIndex => _grammarIndex ??= new GrammarTokenIndex(_decodedNormalPieces, SamplerBucketOffsets, SamplerBucketTokens);
+    internal GrammarTokenIndex GrammarIndex => _grammarIndex ??= new GrammarTokenIndex(_normalPieces, SamplerBucketOffsets, SamplerBucketTokens);
 
-    private readonly Dictionary<string, int> _tokenToId;
     private readonly bool[] _isEog;
     private readonly int[] _byteTokenIds;
     private readonly int[] _gpt2ByteToTokenId; // direct UTF-8 byte -> GPT-2 single-byte token ID
@@ -96,7 +91,7 @@ public sealed class LlmTokenizer
     private readonly bool _addSpacePrefix;
     private readonly SpecialTokenTrie _specialTrie;
 
-    public int VocabSize => _tokens.Length;
+    public int VocabSize => _types.Length;
     public int BosTokenId { get; }
     public int EosTokenId { get; }
     public int UnknownTokenId { get; }
@@ -119,21 +114,19 @@ public sealed class LlmTokenizer
         int eosId,
         int unkId,
         int padId,
-        string[] tokens,
+        Utf8Strings texts,
+        TokenTable table,
         LlmTokenType[] types,
-        byte[][] decodedNormalPieces,
-        byte[][] decodedSpecialPieces,
+        TokenPieces normalPieces,
+        TokenPieces allPieces,
         byte[] samplerFirstByte,
         byte[] samplerPieceLen,
         int[] samplerBucketOffsets,
         int[] samplerBucketTokens,
-        Dictionary<string, int> tokenToId,
         ulong[] mergeKeys,
         ulong[] mergeVals,
         int mergeMask,
-        bool useFastIdMerges,
         string[] extraSymTexts,
-        Dictionary<string, int> mergesFallback,
         bool[] isEog,
         int[] byteTokenIds,
         int[] gpt2ByteToTokenId,
@@ -154,21 +147,19 @@ public sealed class LlmTokenizer
         EosTokenId = eosId;
         UnknownTokenId = unkId;
         PaddingTokenId = padId;
-        _tokens = tokens;
+        _texts = texts;
+        _table = table;
         _types = types;
-        _decodedNormalPieces = decodedNormalPieces;
-        _decodedSpecialPieces = decodedSpecialPieces;
+        _normalPieces = normalPieces;
+        _allPieces = allPieces;
         SamplerFirstByte = samplerFirstByte;
         SamplerPieceLen = samplerPieceLen;
         SamplerBucketOffsets = samplerBucketOffsets;
         SamplerBucketTokens = samplerBucketTokens;
-        _tokenToId = tokenToId;
         _mergeKeys = mergeKeys;
         _mergeVals = mergeVals;
         _mergeMask = mergeMask;
-        _useFastIdMerges = useFastIdMerges;
         _extraSymTexts = extraSymTexts;
-        _mergesFallback = mergesFallback;
         _isEog = isEog;
         _byteTokenIds = byteTokenIds;
         _gpt2ByteToTokenId = gpt2ByteToTokenId;
@@ -184,24 +175,14 @@ public sealed class LlmTokenizer
         var preType = (gguf.GetString("tokenizer.ggml.pre") ?? "").Trim().ToLowerInvariant();
         var arch = (gguf.GetString("general.architecture") ?? "").Trim().ToLowerInvariant();
 
-        var tokens = gguf.GetStringArray("tokenizer.ggml.tokens")
+        var texts = gguf.GetUtf8Strings("tokenizer.ggml.tokens")
             ?? throw new InvalidDataException("GGUF file is missing tokenizer.ggml.tokens.");
-        var vocabSize = tokens.Length;
+        var vocabSize = texts.Count;
 
         var rawTypes = gguf.GetIntArray("tokenizer.ggml.token_type");
         var types = new LlmTokenType[vocabSize];
-        if (rawTypes != null)
-        {
-            var copyLen = Math.Min(vocabSize, rawTypes.Length);
-            for (var i = 0; i < copyLen; i++)
-                types[i] = (LlmTokenType)rawTypes[i];
-            for (var i = copyLen; i < vocabSize; i++)
-                types[i] = LlmTokenType.Normal;
-        }
-        else
-        {
-            Array.Fill(types, LlmTokenType.Normal);
-        }
+        Array.Fill(types, LlmTokenType.Normal);
+        MemoryMarshal.Cast<int, LlmTokenType>(rawTypes.AsSpan(0, Math.Min(vocabSize, rawTypes?.Length ?? 0))).CopyTo(types);
 
         var isGemma4 = modelType == "gemma4" || arch == "gemma4";
         var preKind = ResolvePreKind(modelType, preType, isGemma4);
@@ -218,479 +199,212 @@ public sealed class LlmTokenizer
         var eotId = gguf.GetInt("tokenizer.ggml.eot_token_id", -1);
         var eomId = gguf.GetInt("tokenizer.ggml.eom_token_id", -1);
 
-        var tokenToId = new Dictionary<string, int>(vocabSize, StringComparer.Ordinal);
-        var byteTokenIds = new int[256];
-        Array.Fill(byteTokenIds, -1);
-        var gpt2ByteToTokenId = new int[256];
-        Array.Fill(gpt2ByteToTokenId, -1);
-        var asciiCharToTokenId = new int[128];
-        Array.Fill(asciiCharToTokenId, -1);
-        var gemmaSpaceTokenId = -1;
-
-        var specialTrie = new SpecialTokenTrie();
-        var decodedNormal = new byte[vocabSize][];
-        var decodedSpecial = new byte[vocabSize][];
-        var lut = UnicodeToByteLut;
-        var utf8 = Encoding.UTF8;
-        Span<byte> decodeScratch = stackalloc byte[512];
-
-        for (var i = 0; i < vocabSize; i++)
-        {
-            var text = tokens[i];
-            tokenToId.TryAdd(text, i);
-
-            var tt = types[i];
-            if (text.Length == 1)
-            {
-                var c0 = text[0];
-                if (c0 < 128 && asciiCharToTokenId[c0] < 0)
-                    asciiCharToTokenId[c0] = i;
-                if (c0 == '\u2581' && gemmaSpaceTokenId < 0)
-                    gemmaSpaceTokenId = i;
-                if (byteEncode && c0 < lut.Length)
-                {
-                    var mapped = lut[c0];
-                    if (mapped >= 0)
-                    {
-                        if (gpt2ByteToTokenId[mapped] < 0) gpt2ByteToTokenId[mapped] = i;
-                        if (byteTokenIds[mapped] < 0) byteTokenIds[mapped] = i;
-                    }
-                }
-            }
-
-            if (tt == LlmTokenType.Byte && text.Length == 6 && text[0] == '<' && text[1] == '0' && text[2] == 'x' && text[5] == '>'
-                && TryParseHexByte(text[3], text[4], out var rawByte))
-            {
-                byteTokenIds[rawByte] = i;
-                var arr = new[] { rawByte };
-                decodedNormal[i] = arr;
-                decodedSpecial[i] = arr;
-                continue;
-            }
-
-            if ((tt is LlmTokenType.Control or LlmTokenType.UserDefined) && text.Length > 0)
-                specialTrie.Insert(text, i);
-
-            if (tt is LlmTokenType.Control or LlmTokenType.Unused or LlmTokenType.Unknown)
-            {
-                decodedNormal[i] = [];
-                decodedSpecial[i] = text.Length == 0 ? [] : utf8.GetBytes(text);
-                continue;
-            }
-
-            byte[] bytes;
-            if (isGemma4)
-            {
-                bytes = DecodeGemma4Bytes(text, utf8, decodeScratch);
-            }
-            else if (byteEncode)
-            {
-                bytes = DecodeGpt2BytesFast(text, lut, utf8, decodeScratch);
-            }
-            else
-            {
-                bytes = text.Length == 0 ? [] : utf8.GetBytes(text);
-            }
-
-            decodedNormal[i] = bytes;
-            decodedSpecial[i] = bytes;
-        }
-
-        specialTrie.FinalizeSearchValues();
+        var table = new TokenTable(texts);
+        var vocabulary = new Vocabulary(texts, types, isGemma4, byteEncode);
 
         // Build EOG mask matching llama-vocab.cpp conventions.
         var isEog = new bool[vocabSize];
         MarkEog(isEog, eosId);
         MarkEog(isEog, eotId);
         MarkEog(isEog, eomId);
-        ReadOnlySpan<string> knownEog = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<turn|>", "<end_of_turn>", "<|end|>", "<eos>"];
+        string[] knownEog = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<turn|>", "<end_of_turn>", "<|end|>", "<eos>"];
         for (var k = 0; k < knownEog.Length; k++)
         {
-            if (tokenToId.TryGetValue(knownEog[k], out var tid) && types[tid] is LlmTokenType.Control or LlmTokenType.UserDefined)
+            var tid = table.Find(knownEog[k]);
+            if (tid >= 0 && types[tid] is LlmTokenType.Control or LlmTokenType.UserDefined)
                 isEog[tid] = true;
         }
         if (isGemma4)
         {
-            if (tokenToId.TryGetValue("<eos>", out var gEos)) isEog[gEos] = true;
-            if (tokenToId.TryGetValue("<turn|>", out var gTurn)) isEog[gTurn] = true;
+            MarkEog(isEog, table.Find("<eos>"));
+            MarkEog(isEog, table.Find("<turn|>"));
         }
 
-        // Precompute compact 2-byte/token metadata + CSR first-byte buckets for O(candidates) GreedyGrammarSampler.
-        var samplerFirstByte = GC.AllocateUninitializedArray<byte>(vocabSize);
-        var samplerPieceLen = GC.AllocateUninitializedArray<byte>(vocabSize);
-        Span<int> bucketCounts = stackalloc int[130];
-        bucketCounts.Clear();
-        for (var i = 0; i < vocabSize; i++)
-        {
-            if (isEog[i])
-            {
-                samplerFirstByte[i] = 254;
-                samplerPieceLen[i] = 0;
-                bucketCounts[129]++;
-                continue;
-            }
-            var tt = types[i];
-            if (tt is LlmTokenType.Control or LlmTokenType.Unused or LlmTokenType.Unknown)
-            {
-                samplerFirstByte[i] = 255;
-                samplerPieceLen[i] = 0;
-                continue;
-            }
-            var p = decodedNormal[i];
-            if (p.Length == 0)
-            {
-                samplerFirstByte[i] = 255;
-                samplerPieceLen[i] = 0;
-            }
-            else
-            {
-                var b0 = p[0];
-                var fb = b0 < 128 ? b0 : (byte)128;
-                samplerFirstByte[i] = fb;
-                samplerPieceLen[i] = p.Length == 1 ? (byte)1 : (byte)2;
-                bucketCounts[fb]++;
-            }
-        }
-
-        var samplerBucketOffsets = new int[131];
-        Span<int> writePos = stackalloc int[130];
-        var totalBucketTokens = 0;
-        for (var b = 0; b < 130; b++)
-        {
-            samplerBucketOffsets[b] = totalBucketTokens;
-            writePos[b] = totalBucketTokens;
-            totalBucketTokens += bucketCounts[b];
-        }
-        samplerBucketOffsets[130] = totalBucketTokens;
-
-        var samplerBucketTokens = GC.AllocateUninitializedArray<int>(totalBucketTokens);
-        for (var i = 0; i < vocabSize; i++)
-        {
-            var fb = samplerFirstByte[i];
-            if (fb <= 128) samplerBucketTokens[writePos[fb]++] = i;
-            else if (fb == 254) samplerBucketTokens[writePos[129]++] = i;
-        }
+        BuildSamplerTables(isEog, types, vocabulary.NormalPieces, out var samplerFirstByte, out var samplerPieceLen, out var samplerBucketOffsets, out var samplerBucketTokens);
 
         // Build flat open-addressed ID-keyed BPE merge table (zero string allocs at tokenization time!).
-        var mergeStrings = gguf.GetStringArray("tokenizer.ggml.merges") ?? [];
         BuildMergeTable(
-            mergeStrings, tokenToId, vocabSize,
-            out var mergeKeys, out var mergeVals, out var mergeMask,
-            out var useFastIdMerges, out var extraSymTexts, out var mergesFallback);
+            gguf.GetUtf8Strings("tokenizer.ggml.merges") ?? Utf8Strings.Empty, table, vocabSize,
+            out var mergeKeys, out var mergeVals, out var mergeMask, out var extraSymTexts);
 
         return new LlmTokenizer(
             modelType, preType, preKind, isGemma4, byteEncode, ignoreMerges, normalizeNfc, addSpacePrefix, addBosDefault,
-            bosId, eosId, unkId, padId, tokens, types, decodedNormal, decodedSpecial, samplerFirstByte, samplerPieceLen,
+            bosId, eosId, unkId, padId, texts, table, types, vocabulary.NormalPieces, vocabulary.AllPieces, samplerFirstByte, samplerPieceLen,
             samplerBucketOffsets, samplerBucketTokens,
-            tokenToId, mergeKeys, mergeVals, mergeMask, useFastIdMerges, extraSymTexts, mergesFallback,
-            isEog, byteTokenIds, gpt2ByteToTokenId, asciiCharToTokenId, gemmaSpaceTokenId, specialTrie);
+            mergeKeys, mergeVals, mergeMask, extraSymTexts,
+            isEog, vocabulary.ByteTokenIds, vocabulary.Gpt2ByteToTokenId, vocabulary.AsciiCharToTokenId, vocabulary.GemmaSpaceTokenId, vocabulary.SpecialTrie);
+    }
+
+    // The loops over the vocabulary run once at the start of a program. With AggressiveOptimization, the compiler makes their final code at once
+    // instead of slow code first, and the methods are small, because the time to compile a method grows faster than its size.
+
+    /// <summary>The bytes of all tokens, and the tokens for single bytes, single characters and special texts.</summary>
+    private sealed class Vocabulary
+    {
+        public readonly TokenPieces NormalPieces, AllPieces;
+        public readonly int[] ByteTokenIds = new int[256], Gpt2ByteToTokenId = new int[256], AsciiCharToTokenId = new int[128];
+        public readonly int GemmaSpaceTokenId = -1;
+        public readonly SpecialTokenTrie SpecialTrie = new();
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public Vocabulary(Utf8Strings texts, LlmTokenType[] types, bool isGemma4, bool byteEncode)
+        {
+            Array.Fill(ByteTokenIds, -1);
+            Array.Fill(Gpt2ByteToTokenId, -1);
+            Array.Fill(AsciiCharToTokenId, -1);
+            // The bytes of a token are never more than those of its text, thus they have the same start.
+            var pieces = GC.AllocateUninitializedArray<byte>(texts.Bytes.Length);
+            var normalLengths = new int[types.Length];
+            var allLengths = new int[types.Length];
+            for (var i = 0; i < types.Length; i++)
+            {
+                var text = texts[i];
+                var piece = pieces.AsSpan(texts.Starts[i], text.Length);
+                if (text.Length is > 0 and <= 3 && Rune.DecodeFromUtf8(text, out var rune, out var used) == OperationStatus.Done && used == text.Length)
+                {
+                    var c = rune.Value;
+                    if (c < 128 && AsciiCharToTokenId[c] < 0) AsciiCharToTokenId[c] = i;
+                    if (c == '\u2581' && GemmaSpaceTokenId < 0) GemmaSpaceTokenId = i;
+                    if (byteEncode && c < UnicodeToByteLut.Length && UnicodeToByteLut[c] is >= 0 and var mapped)
+                    {
+                        if (Gpt2ByteToTokenId[mapped] < 0) Gpt2ByteToTokenId[mapped] = i;
+                        if (ByteTokenIds[mapped] < 0) ByteTokenIds[mapped] = i;
+                    }
+                }
+
+                var type = types[i];
+                if (type == LlmTokenType.Byte && text.Length == 6 && text.StartsWith("<0x"u8) && text[5] == '>'
+                    && TryParseHexByte((char)text[3], (char)text[4], out var rawByte))
+                {
+                    ByteTokenIds[rawByte] = i;
+                    piece[0] = rawByte;
+                    normalLengths[i] = allLengths[i] = 1;
+                    continue;
+                }
+
+                if (type is LlmTokenType.Control or LlmTokenType.UserDefined) SpecialTrie.Insert(texts.GetText(i), i);
+                if (type is LlmTokenType.Control or LlmTokenType.Unused or LlmTokenType.Unknown) allLengths[i] = CopyPiece(text, piece);
+                else normalLengths[i] = allLengths[i] = isGemma4 ? DecodeGemma4Piece(text, piece) : byteEncode ? DecodeGpt2Piece(text, piece) : CopyPiece(text, piece);
+            }
+            NormalPieces = new(pieces, texts.Starts, normalLengths);
+            AllPieces = new(pieces, texts.Starts, allLengths);
+            SpecialTrie.FinalizeSearchValues();
+        }
+    }
+
+    /// <summary>Precompute compact 2-byte/token metadata + CSR first-byte buckets for O(candidates) GreedyGrammarSampler.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void BuildSamplerTables(
+        bool[] isEog, LlmTokenType[] types, TokenPieces normalPieces,
+        out byte[] firstByte, out byte[] pieceLen, out int[] bucketOffsets, out int[] bucketTokens)
+    {
+        firstByte = new byte[types.Length];
+        pieceLen = new byte[types.Length];
+        var counts = new int[131];
+        for (var i = 0; i < types.Length; i++)
+        {
+            var piece = normalPieces[i];
+            var hasBytes = !isEog[i] && piece.Length != 0 && types[i] is not (LlmTokenType.Control or LlmTokenType.Unused or LlmTokenType.Unknown);
+            firstByte[i] = isEog[i] ? (byte)254 : !hasBytes ? (byte)255 : Math.Min(piece[0], (byte)128);
+            pieceLen[i] = (byte)(!hasBytes ? 0 : piece.Length == 1 ? 1 : 2);
+            counts[GetBucket(firstByte[i])]++;
+        }
+
+        bucketOffsets = new int[131];
+        for (var b = 0; b < 130; b++) bucketOffsets[b + 1] = bucketOffsets[b] + counts[b];
+        bucketTokens = new int[bucketOffsets[130]];
+        var next = (int[])bucketOffsets.Clone();
+        for (var i = 0; i < types.Length; i++)
+        {
+            var bucket = GetBucket(firstByte[i]);
+            if (bucket < 130) bucketTokens[next[bucket]++] = i;
+        }
+
+        static int GetBucket(byte first) => first <= 128 ? first : first == 254 ? 129 : 130;
     }
 
     private static void BuildMergeTable(
-        string[] mergeStrings,
-        Dictionary<string, int> tokenToId,
+        Utf8Strings merges,
+        TokenTable table,
         int vocabSize,
         out ulong[] mergeKeys,
         out ulong[] mergeVals,
         out int mergeMask,
-        out bool useFastIdMerges,
-        out string[] extraSymTexts,
-        out Dictionary<string, int> mergesFallback)
+        out string[] extraSymTexts)
     {
-        var count = mergeStrings.Length;
+        var count = merges.Count;
         if (count == 0)
         {
             mergeKeys = [];
             mergeVals = [];
             mergeMask = 0;
-            useFastIdMerges = true;
             extraSymTexts = [];
-            mergesFallback = null;
             return;
         }
+
+        // The search of the ids needs most of the time, and its parts are independent.
+        const int blockSize = 8192;
+        var ids = GC.AllocateUninitializedArray<(int Left, int Right, int Merged)>(count);
+        Parallel.For(0, (count + blockSize - 1) / blockSize, block => FindMerges(merges, table, ids, block * blockSize, Math.Min(count, (block + 1) * blockSize)));
 
         var cap = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, count * 2));
-        var keys = new ulong[cap];
-        var vals = new ulong[cap];
-        var mask = cap - 1;
-        Dictionary<string, int> extraSymToId = null;
-        List<string> extraList = null;
-        var nextExtraId = vocabSize;
-        var ambiguous = false;
+        mergeKeys = new ulong[cap];
+        mergeVals = new ulong[cap];
+        mergeMask = cap - 1;
+        extraSymTexts = InsertMerges(merges, ids, vocabSize, mergeKeys, mergeVals);
+    }
 
-        // Parallelize read-only tokenToId lookups across cores for real vocabularies (48k-151k merges),
-        // then insert sequentially into the open-addressed table preserving exact rank priority.
-        var nWorkers = count >= 8192 ? Math.Min(8, Environment.ProcessorCount) : 1;
-        if (nWorkers > 1)
+    private const int NoMerge = int.MinValue;
+
+    /// <summary>Find the ids of the two parts and of the result for the merges from start to end.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void FindMerges(Utf8Strings merges, TokenTable table, (int Left, int Right, int Merged)[] ids, int start, int end)
+    {
+        for (var i = start; i < end; i++)
         {
-            var leftIds = ArrayPool<int>.Shared.Rent(count);
-            var rightIds = ArrayPool<int>.Shared.Rent(count);
-            var mergedIds = ArrayPool<int>.Shared.Rent(count);
-            var anyAmbiguous = 0;
-            try
-            {
-                Parallel.For(0, nWorkers, w =>
-                {
-                    var start = (int)((long)w * count / nWorkers);
-                    var end = (int)((long)(w + 1) * count / nWorkers);
-#if NET9_0_OR_GREATER
-                    var lookup = tokenToId.GetAlternateLookup<ReadOnlySpan<char>>();
-                    Span<char> cbuf = stackalloc char[256];
-#endif
-                    for (var i = start; i < end; i++)
-                    {
-                        var m = mergeStrings[i];
-                        var sp = m.IndexOf(' ');
-                        if (sp <= 0 || sp >= m.Length - 1 || m.IndexOf(' ', sp + 1) >= 0)
-                        {
-                            Volatile.Write(ref anyAmbiguous, 1);
-                            leftIds[i] = -2;
-                            continue;
-                        }
-#if NET9_0_OR_GREATER
-                        var ls = m.AsSpan(0, sp);
-                        var rs = m.AsSpan(sp + 1);
-                        leftIds[i] = lookup.TryGetValue(ls, out var lid) ? lid : -1;
-                        rightIds[i] = lookup.TryGetValue(rs, out var rid) ? rid : -1;
-                        var mlen = ls.Length + rs.Length;
-                        if (mlen <= cbuf.Length)
-                        {
-                            ls.CopyTo(cbuf);
-                            rs.CopyTo(cbuf.Slice(ls.Length));
-                            mergedIds[i] = lookup.TryGetValue(cbuf[..mlen], out var mid) ? mid : -1;
-                        }
-                        else
-                        {
-                            mergedIds[i] = tokenToId.TryGetValue(string.Concat(ls, rs), out var mid) ? mid : -1;
-                        }
-#else
-                        var ls = m.Substring(0, sp);
-                        var rs = m.Substring(sp + 1);
-                        leftIds[i] = tokenToId.TryGetValue(ls, out var lid) ? lid : -1;
-                        rightIds[i] = tokenToId.TryGetValue(rs, out var rid) ? rid : -1;
-                        mergedIds[i] = tokenToId.TryGetValue(string.Concat(ls, rs), out var mid) ? mid : -1;
-#endif
-                    }
-                });
-
-                if (anyAmbiguous != 0)
-                {
-                    ambiguous = true;
-                }
-                else
-                {
-                    ref ulong keysRef = ref MemoryMarshal.GetArrayDataReference(keys);
-                    ref ulong valsRef = ref MemoryMarshal.GetArrayDataReference(vals);
-                    for (var i = 0; i < count; i++)
-                    {
-                        var lid = leftIds[i];
-                        var rid = rightIds[i];
-                        var mid = mergedIds[i];
-                        if ((lid | rid | mid) < 0)
-                        {
-                            var m = mergeStrings[i];
-                            var sp = m.IndexOf(' ');
-                            extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                            extraList ??= [];
-                            if (lid < 0)
-                            {
-                                var ls = m.Substring(0, sp);
-                                if (!extraSymToId.TryGetValue(ls, out lid)) { lid = nextExtraId++; extraSymToId[ls] = lid; extraList.Add(ls); }
-                            }
-                            if (rid < 0)
-                            {
-                                var rs = m.Substring(sp + 1);
-                                if (!extraSymToId.TryGetValue(rs, out rid)) { rid = nextExtraId++; extraSymToId[rs] = rid; extraList.Add(rs); }
-                            }
-                            if (mid < 0)
-                            {
-                                var ms = string.Concat(m.AsSpan(0, sp), m.AsSpan(sp + 1));
-                                if (!extraSymToId.TryGetValue(ms, out mid)) { mid = nextExtraId++; extraSymToId[ms] = mid; extraList.Add(ms); }
-                            }
-                        }
-
-                        var key = MakeMergeKey(lid, rid);
-                        var val = ((ulong)(uint)i << 32) | (uint)mid;
-                        var slot = HashMergeKey(key, mask);
-                        while (true)
-                        {
-                            var cur = Unsafe.Add(ref keysRef, (nuint)slot);
-                            if (cur == 0UL)
-                            {
-                                Unsafe.Add(ref keysRef, (nuint)slot) = key;
-                                Unsafe.Add(ref valsRef, (nuint)slot) = val;
-                                break;
-                            }
-                            if (cur == key) break;
-                            slot = (slot + 1) & mask;
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                ArrayPool<int>.Shared.Return(leftIds);
-                ArrayPool<int>.Shared.Return(rightIds);
-                ArrayPool<int>.Shared.Return(mergedIds);
-            }
+            // No symbol of a text contains a space, thus a merge with more than one of them has no effect.
+            var merge = merges[i];
+            var space = merge.LastIndexOf((byte)' ');
+            ids[i] = space > 0 ? table.FindMerge(merge[..space], merge[(space + 1)..]) : (0, 0, NoMerge);
         }
-        else
+    }
+
+    /// <summary>Fill the merge table, and return the texts that are not in the vocabulary. They get the ids behind it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static string[] InsertMerges(Utf8Strings merges, (int Left, int Right, int Merged)[] ids, int vocabSize, ulong[] keys, ulong[] vals)
+    {
+        List<string> extraTexts = [];
+        Dictionary<string, int> extraIds = null;
+        var mask = keys.Length - 1;
+        for (var i = 0; i < ids.Length; i++)
         {
-#if NET9_0_OR_GREATER
-            var tokenLookup = tokenToId.GetAlternateLookup<ReadOnlySpan<char>>();
-            Span<char> concatBuf = stackalloc char[256];
-#endif
+            if (ids[i].Merged == NoMerge) continue;
+            if ((ids[i].Left | ids[i].Right | ids[i].Merged) < 0) AddExtraTexts(ref ids[i], merges.GetText(i));
+            var key = MakeMergeKey(ids[i].Left, ids[i].Right);
+            var slot = HashMergeKey(key, mask);
+            while (keys[slot] != 0 && keys[slot] != key) slot = (slot + 1) & mask;
+            if (keys[slot] == key) continue; // keep lowest rank (first occurrence)
+            keys[slot] = key;
+            vals[slot] = ((ulong)(uint)i << 32) | (uint)ids[i].Merged;
+        }
+        return [.. extraTexts];
 
-            for (var i = 0; i < count; i++)
-            {
-                var m = mergeStrings[i];
-                var sp = m.IndexOf(' ');
-                if (sp <= 0 || sp >= m.Length - 1 || m.IndexOf(' ', sp + 1) >= 0)
-                {
-                    ambiguous = true;
-                    break;
-                }
-
-                int leftId, rightId, mergedId;
-#if NET9_0_OR_GREATER
-                var leftSpan = m.AsSpan(0, sp);
-                var rightSpan = m.AsSpan(sp + 1);
-                if (!tokenLookup.TryGetValue(leftSpan, out leftId))
-                {
-                    extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                    extraList ??= [];
-                    var ls = leftSpan.ToString();
-                    if (!extraSymToId.TryGetValue(ls, out leftId))
-                    {
-                        leftId = nextExtraId++;
-                        extraSymToId[ls] = leftId;
-                        extraList.Add(ls);
-                    }
-                }
-                if (!tokenLookup.TryGetValue(rightSpan, out rightId))
-                {
-                    extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                    extraList ??= [];
-                    var rs = rightSpan.ToString();
-                    if (!extraSymToId.TryGetValue(rs, out rightId))
-                    {
-                        rightId = nextExtraId++;
-                        extraSymToId[rs] = rightId;
-                        extraList.Add(rs);
-                    }
-                }
-
-                var mergedLen = leftSpan.Length + rightSpan.Length;
-                if (mergedLen <= concatBuf.Length)
-                {
-                    leftSpan.CopyTo(concatBuf);
-                    rightSpan.CopyTo(concatBuf.Slice(leftSpan.Length));
-                    var mergedSpan = concatBuf[..mergedLen];
-                    if (!tokenLookup.TryGetValue(mergedSpan, out mergedId))
-                    {
-                        extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                        extraList ??= [];
-                        var ms = mergedSpan.ToString();
-                        if (!extraSymToId.TryGetValue(ms, out mergedId))
-                        {
-                            mergedId = nextExtraId++;
-                            extraSymToId[ms] = mergedId;
-                            extraList.Add(ms);
-                        }
-                    }
-                }
-                else
-                {
-                    var ms = string.Concat(leftSpan, rightSpan);
-                    if (!tokenToId.TryGetValue(ms, out mergedId))
-                    {
-                        extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                        extraList ??= [];
-                        if (!extraSymToId.TryGetValue(ms, out mergedId))
-                        {
-                            mergedId = nextExtraId++;
-                            extraSymToId[ms] = mergedId;
-                            extraList.Add(ms);
-                        }
-                    }
-                }
-#else
-                var leftStr = m.Substring(0, sp);
-                var rightStr = m.Substring(sp + 1);
-                if (!tokenToId.TryGetValue(leftStr, out leftId))
-                {
-                    extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                    extraList ??= [];
-                    if (!extraSymToId.TryGetValue(leftStr, out leftId))
-                    {
-                        leftId = nextExtraId++;
-                        extraSymToId[leftStr] = leftId;
-                        extraList.Add(leftStr);
-                    }
-                }
-                if (!tokenToId.TryGetValue(rightStr, out rightId))
-                {
-                    extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                    extraList ??= [];
-                    if (!extraSymToId.TryGetValue(rightStr, out rightId))
-                    {
-                        rightId = nextExtraId++;
-                        extraSymToId[rightStr] = rightId;
-                        extraList.Add(rightStr);
-                    }
-                }
-                var ms = string.Concat(leftStr, rightStr);
-                if (!tokenToId.TryGetValue(ms, out mergedId))
-                {
-                    extraSymToId ??= new Dictionary<string, int>(StringComparer.Ordinal);
-                    extraList ??= [];
-                    if (!extraSymToId.TryGetValue(ms, out mergedId))
-                    {
-                        mergedId = nextExtraId++;
-                        extraSymToId[ms] = mergedId;
-                        extraList.Add(ms);
-                    }
-                }
-#endif
-
-                var key = MakeMergeKey(leftId, rightId);
-                var val = ((ulong)(uint)i << 32) | (uint)mergedId;
-                var slot = HashMergeKey(key, mask);
-                while (true)
-                {
-                    var cur = keys[slot];
-                    if (cur == 0UL)
-                    {
-                        keys[slot] = key;
-                        vals[slot] = val;
-                        break;
-                    }
-                    if (cur == key) break; // keep lowest rank (first occurrence)
-                    slot = (slot + 1) & mask;
-                }
-            }
+        void AddExtraTexts(ref (int Left, int Right, int Merged) merge, string text)
+        {
+            var space = text.LastIndexOf(' ');
+            if (merge.Left < 0) merge.Left = GetExtraId(text[..space]);
+            if (merge.Right < 0) merge.Right = GetExtraId(text[(space + 1)..]);
+            if (merge.Merged < 0) merge.Merged = GetExtraId(text.Remove(space, 1));
         }
 
-        if (!ambiguous)
+        int GetExtraId(string text)
         {
-            mergeKeys = keys;
-            mergeVals = vals;
-            mergeMask = mask;
-            useFastIdMerges = true;
-            extraSymTexts = extraList != null ? extraList.ToArray() : [];
-            mergesFallback = null;
-            return;
+            extraIds ??= new(StringComparer.Ordinal);
+            if (extraIds.TryGetValue(text, out var id)) return id;
+            extraIds.Add(text, id = vocabSize + extraTexts.Count);
+            extraTexts.Add(text);
+            return id;
         }
-
-        // Rare fallback if any merge token literally contains an unescaped ASCII space.
-        mergeKeys = [];
-        mergeVals = [];
-        mergeMask = 0;
-        useFastIdMerges = false;
-        extraSymTexts = [];
-        mergesFallback = new Dictionary<string, int>(count, StringComparer.Ordinal);
-        for (var i = 0; i < count; i++)
-            mergesFallback.TryAdd(mergeStrings[i], i);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -745,18 +459,16 @@ public sealed class LlmTokenizer
 
     public LlmTokenType GetTokenType(int tokenId) => (uint)tokenId < (uint)_types.Length ? _types[tokenId] : LlmTokenType.Undefined;
 
-    public string GetTokenText(int tokenId) => (uint)tokenId < (uint)_tokens.Length ? _tokens[tokenId] : string.Empty;
+    public string GetTokenText(int tokenId) => (uint)tokenId < (uint)VocabSize ? _texts.GetText(tokenId) : string.Empty;
 
     /// <summary>Return the pre-decoded UTF-8 byte sequence for <paramref name="tokenId"/> (zero allocations).</summary>
     public ReadOnlySpan<byte> GetTokenBytes(int tokenId, bool includeSpecial = false)
     {
-        if ((uint)tokenId >= (uint)_decodedNormalPieces.Length) return ReadOnlySpan<byte>.Empty;
-        return includeSpecial ? _decodedSpecialPieces[tokenId] : _decodedNormalPieces[tokenId];
+        if ((uint)tokenId >= (uint)VocabSize) return ReadOnlySpan<byte>.Empty;
+        return includeSpecial ? _allPieces[tokenId] : _normalPieces[tokenId];
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal ReadOnlySpan<byte> GetNormalTokenBytesUnsafe(int tokenId)
-        => Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_decodedNormalPieces), (nuint)tokenId);
+    internal ReadOnlySpan<byte> GetNormalTokenBytes(int tokenId) => _normalPieces[tokenId];
 
     /// <summary>Copy the decoded UTF-8 piece for <paramref name="tokenId"/> into <paramref name="destination"/>.</summary>
     public int TokenToSpan(int tokenId, Span<byte> destination, bool includeSpecial = false)
@@ -859,28 +571,28 @@ public sealed class LlmTokenizer
             case PreTokenizerKind.SmolLm:
             {
                 var last = 0;
-                foreach (var dm in RegexNum1.EnumerateMatches(fragment))
+                foreach (var dm in RegexNum1().EnumerateMatches(fragment))
                 {
                     if (dm.Index > last)
-                        EncodeRegexMatches(RegexGpt2, fragment.Slice(last, dm.Index - last), output);
+                        EncodeRegexMatches(RegexGpt2(), fragment.Slice(last, dm.Index - last), output);
                     EncodeBpeWord(fragment.Slice(dm.Index, dm.Length), output);
                     last = dm.Index + dm.Length;
                 }
                 if (last < fragment.Length)
-                    EncodeRegexMatches(RegexGpt2, fragment.Slice(last), output);
+                    EncodeRegexMatches(RegexGpt2(), fragment.Slice(last), output);
                 break;
             }
             case PreTokenizerKind.Qwen2:
-                EncodeRegexMatches(RegexQwen2, fragment, output);
+                EncodeRegexMatches(RegexQwen2(), fragment, output);
                 break;
             case PreTokenizerKind.Qwen35:
-                EncodeRegexMatches(RegexQwen35, fragment, output);
+                EncodeRegexMatches(RegexQwen35(), fragment, output);
                 break;
             case PreTokenizerKind.Llama3:
-                EncodeRegexMatches(RegexLlama3, fragment, output);
+                EncodeRegexMatches(RegexLlama3(), fragment, output);
                 break;
             default:
-                EncodeRegexMatches(RegexGpt2, fragment, output);
+                EncodeRegexMatches(RegexGpt2(), fragment, output);
                 break;
         }
     }
@@ -1225,7 +937,7 @@ public sealed class LlmTokenizer
         var n = rawWord.Length;
         if (n == 0) return;
 
-        if (!_useFastIdMerges || _ignoreMerges)
+        if (_ignoreMerges)
         {
             EncodeBpeWord(rawWord, output);
             return;
@@ -1309,17 +1021,34 @@ public sealed class LlmTokenizer
                 }
             }
 
-            if (_useFastIdMerges)
+            ref int byteToId = ref MemoryMarshal.GetArrayDataReference(_gpt2ByteToTokenId);
+            if (utf8Count == 1)
             {
-                ref int byteToId = ref MemoryMarshal.GetArrayDataReference(_gpt2ByteToTokenId);
-                if (utf8Count == 1)
+                var id0 = Unsafe.Add(ref byteToId, (nuint)utf8Slice[0]);
+                if (id0 >= 0) { output.Add(id0); return; }
+            }
+            else if (utf8Count <= 32)
+            {
+                Span<int> ids = stackalloc int[utf8Count];
+                var allMapped = true;
+                for (var i = 0; i < utf8Count; i++)
                 {
-                    var id0 = Unsafe.Add(ref byteToId, (nuint)utf8Slice[0]);
-                    if (id0 >= 0) { output.Add(id0); return; }
+                    var id = Unsafe.Add(ref byteToId, (nuint)utf8Slice[i]);
+                    if (id < 0) { allMapped = false; break; }
+                    ids[i] = id;
                 }
-                else if (utf8Count <= 32)
+                if (allMapped)
                 {
-                    Span<int> ids = stackalloc int[utf8Count];
+                    RunBpeMergesSmall(ids, output);
+                    return;
+                }
+            }
+            else
+            {
+                var rentedIds = ArrayPool<int>.Shared.Rent(utf8Count);
+                try
+                {
+                    var ids = rentedIds.AsSpan(0, utf8Count);
                     var allMapped = true;
                     for (var i = 0; i < utf8Count; i++)
                     {
@@ -1329,41 +1058,21 @@ public sealed class LlmTokenizer
                     }
                     if (allMapped)
                     {
-                        RunBpeMergesSmall(ids, output);
+                        RunBpeMergesLarge(ids, output);
                         return;
                     }
                 }
-                else
+                finally
                 {
-                    var rentedIds = ArrayPool<int>.Shared.Rent(utf8Count);
-                    try
-                    {
-                        var ids = rentedIds.AsSpan(0, utf8Count);
-                        var allMapped = true;
-                        for (var i = 0; i < utf8Count; i++)
-                        {
-                            var id = Unsafe.Add(ref byteToId, (nuint)utf8Slice[i]);
-                            if (id < 0) { allMapped = false; break; }
-                            ids[i] = id;
-                        }
-                        if (allMapped)
-                        {
-                            RunBpeMergesLarge(ids, output);
-                            return;
-                        }
-                    }
-                    finally
-                    {
-                        ArrayPool<int>.Shared.Return(rentedIds);
-                    }
+                    ArrayPool<int>.Shared.Return(rentedIds);
                 }
             }
 
-            // Rare fallback (missing byte token or ambiguous multi-space merge).
+            // Rare fallback (missing byte token).
             var encodedChars = new char[utf8Count];
             for (var i = 0; i < utf8Count; i++)
                 encodedChars[i] = ByteToUnicode[utf8Slice[i]];
-            RunBpeMergesFallback(new string(encodedChars), output, useByteFallbackOnUnknown: false);
+            RunBpeMergesFallback(new string(encodedChars), output);
         }
         finally
         {
@@ -1433,7 +1142,7 @@ public sealed class LlmTokenizer
             }
         }
 
-        var vocabSize = _tokens.Length;
+        var vocabSize = VocabSize;
         for (var i = 0; i < len; i++)
         {
             var id = Unsafe.Add(ref idsRef, (nuint)i);
@@ -1491,7 +1200,7 @@ public sealed class LlmTokenizer
                     HeapPush(ref heapArr, ref heapCount, new MergeHeapItem(r2, left, afterRight, verArr[left], verArr[afterRight], m2));
             }
 
-            var vocabSize = _tokens.Length;
+            var vocabSize = VocabSize;
             for (var i = 0; i >= 0; i = nextArr[i])
             {
                 if (verArr[i] >= 0)
@@ -1513,12 +1222,6 @@ public sealed class LlmTokenizer
 
     private void RunBpeMergesGemma4(ReadOnlySpan<char> word, List<int> output)
     {
-        if (!_useFastIdMerges)
-        {
-            RunBpeMergesFallback(word.ToString(), output, useByteFallbackOnUnknown: true);
-            return;
-        }
-
         // Map each Unicode scalar to its vocab ID (or -1 if unknown, keeping char offset+len for byte fallback).
         var maxSyms = word.Length;
         var idsArr = ArrayPool<int>.Shared.Rent(maxSyms);
@@ -1632,12 +1335,12 @@ public sealed class LlmTokenizer
 
     private void EmitGemma4Id(int id, ReadOnlySpan<char> rawScalar, List<int> output)
     {
-        if ((uint)id < (uint)_tokens.Length)
+        if ((uint)id < (uint)VocabSize)
         {
             output.Add(id);
             return;
         }
-        if (id >= _tokens.Length)
+        if (id >= VocabSize)
         {
             EmitExtraSymbol(id, output, useByteFallbackOnUnknown: true);
             return;
@@ -1654,7 +1357,7 @@ public sealed class LlmTokenizer
 
     private void EmitExtraSymbol(int id, List<int> output, bool useByteFallbackOnUnknown)
     {
-        var extraIdx = id - _tokens.Length;
+        var extraIdx = id - VocabSize;
         if ((uint)extraIdx < (uint)_extraSymTexts.Length)
             EmitSymbol(_extraSymTexts[extraIdx], output, useByteFallbackOnUnknown);
         else if (UnknownTokenId >= 0)
@@ -1707,17 +1410,10 @@ public sealed class LlmTokenizer
         return top;
     }
 
-    private bool TryLookupToken(ReadOnlySpan<char> span, out int id)
-    {
-#if NET9_0_OR_GREATER
-        return _tokenToId.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(span, out id);
-#else
-        return _tokenToId.TryGetValue(span.ToString(), out id);
-#endif
-    }
+    private bool TryLookupToken(ReadOnlySpan<char> span, out int id) => (id = _table.Find(span)) >= 0;
 
-    // Legacy string-based fallback used only if a vocab contains ambiguous multi-space merges or missing single-byte tokens.
-    private void RunBpeMergesFallback(string word, List<int> output, bool useByteFallbackOnUnknown)
+    // Legacy string-based fallback used only if a vocab has no token for one of the bytes.
+    private void RunBpeMergesFallback(string word, List<int> output)
     {
         var syms = new List<string>(word.Length);
         for (var i = 0; i < word.Length; i++)
@@ -1735,7 +1431,7 @@ public sealed class LlmTokenizer
 
         if (syms.Count == 1)
         {
-            EmitSymbol(syms[0], output, useByteFallbackOnUnknown);
+            EmitSymbol(syms[0], output, useByteFallbackOnUnknown: false);
             return;
         }
 
@@ -1773,18 +1469,12 @@ public sealed class LlmTokenizer
         }
 
         for (var i = 0; i >= 0; i = next[i])
-            if (alive[i]) EmitSymbol(texts[i], output, useByteFallbackOnUnknown);
+            if (alive[i]) EmitSymbol(texts[i], output, useByteFallbackOnUnknown: false);
     }
 
     private void TryEnqueueMergeFallback(int left, int right, string[] texts, PriorityQueue<(int Left, int Right, int LeftLen, int RightLen), (int Rank, int Left)> pq)
     {
-        if (_mergesFallback != null)
-        {
-            var pair = string.Concat(texts[left], " ", texts[right]);
-            if (_mergesFallback.TryGetValue(pair, out var rank))
-                pq.Enqueue((left, right, texts[left].Length, texts[right].Length), (rank, left));
-        }
-        else if (_tokenToId.TryGetValue(texts[left], out var lid) && _tokenToId.TryGetValue(texts[right], out var rid)
+        if (TryLookupToken(texts[left], out var lid) && TryLookupToken(texts[right], out var rid)
             && TryGetMerge(lid, rid, out var rank, out _))
         {
             pq.Enqueue((left, right, texts[left].Length, texts[right].Length), (rank, left));
@@ -1793,7 +1483,7 @@ public sealed class LlmTokenizer
 
     private void EmitSymbol(string sym, List<int> output, bool useByteFallbackOnUnknown)
     {
-        if (_tokenToId.TryGetValue(sym, out var id))
+        if (TryLookupToken(sym, out var id))
         {
             output.Add(id);
             return;
@@ -1813,8 +1503,7 @@ public sealed class LlmTokenizer
 
         for (var i = 0; i < sym.Length; i++)
         {
-            var ch = sym[i].ToString();
-            if (_tokenToId.TryGetValue(ch, out var cid)) output.Add(cid);
+            if (TryLookupToken(sym.AsSpan(i, 1), out var cid)) output.Add(cid);
             else if (UnknownTokenId >= 0) output.Add(UnknownTokenId);
         }
     }
@@ -1889,47 +1578,41 @@ public sealed class LlmTokenizer
         _ => -1
     };
 
-    private static byte[] DecodeGpt2BytesFast(string token, short[] lut, Encoding utf8, Span<byte> scratch)
+    private static int CopyPiece(ReadOnlySpan<byte> text, Span<byte> piece)
     {
-        var tLen = token.Length;
-        if (tLen == 0) return [];
-        var maxBytes = tLen * 4;
-        Span<byte> buf = maxBytes <= scratch.Length ? scratch : new byte[maxBytes];
-        var len = 0;
-        var lutLen = (uint)lut.Length;
-        for (var i = 0; i < tLen; i++)
-        {
-            var ch = token[i];
-            if (ch < lutLen)
-            {
-                var mapped = lut[ch];
-                if (mapped >= 0)
-                {
-                    buf[len++] = (byte)mapped;
-                    continue;
-                }
-            }
-            len += utf8.GetBytes(token.AsSpan(i, 1), buf.Slice(len));
-        }
-        var exact = GC.AllocateUninitializedArray<byte>(len);
-        buf[..len].CopyTo(exact);
-        return exact;
+        text.CopyTo(piece);
+        return text.Length;
     }
 
-    private static byte[] DecodeGemma4Bytes(string text, Encoding utf8, Span<byte> scratch)
+    /// <summary>Replace the characters that stand for a byte with this byte, and return the length. Other characters stay.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int DecodeGpt2Piece(ReadOnlySpan<byte> text, Span<byte> piece)
     {
-        if (text.Length == 0) return [];
-        if (text.IndexOf('\u2581') < 0)
-            return utf8.GetBytes(text);
-        Span<char> replaced = text.Length <= 256 ? stackalloc char[text.Length] : new char[text.Length];
-        for (var i = 0; i < text.Length; i++)
-            replaced[i] = text[i] == '\u2581' ? ' ' : text[i];
-        var maxBytes = utf8.GetMaxByteCount(replaced.Length);
-        Span<byte> buf = maxBytes <= scratch.Length ? scratch : new byte[maxBytes];
-        var len = utf8.GetBytes(replaced, buf);
-        var exact = GC.AllocateUninitializedArray<byte>(len);
-        buf[..len].CopyTo(exact);
-        return exact;
+        var lut = UnicodeToByteLut;
+        var length = 0;
+        for (int i = 0, size; i < text.Length; i += size)
+        {
+            int c = text[i];
+            size = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            if (size == 2) c = (c & 0x1F) << 6 | text[i + 1] & 0x3F;
+            if (size <= 2 && (uint)c < (uint)lut.Length && lut[c] >= 0) piece[length++] = (byte)lut[c];
+            else length += CopyPiece(text.Slice(i, size), piece[length..]);
+        }
+        return length;
+    }
+
+    /// <summary>Replace each U+2581 with a space, and return the length.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int DecodeGemma4Piece(ReadOnlySpan<byte> text, Span<byte> piece)
+    {
+        var length = 0;
+        for (int next; (next = text.IndexOf("\u2581"u8)) >= 0; text = text[(next + 3)..])
+        {
+            text[..next].CopyTo(piece[length..]);
+            piece[length + next] = (byte)' ';
+            length += next + 1;
+        }
+        return length + CopyPiece(text, piece[length..]);
     }
 
     /// <summary>Compact prefix trie with SIMD SearchValues first-char skipping for O(L) special-token splitting.</summary>

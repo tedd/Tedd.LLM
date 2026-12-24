@@ -3,18 +3,19 @@
 // Design intent: tokens with a common prefix are one range, so a byte that the grammar rejects removes all of them in one step. Structural JSON states then cost microseconds.
 using System.Buffers.Binary;
 using System.Numerics;
+using Tedd.LLM.Tokenizer;
 
 namespace Tedd.LLM.Grammar;
 
 /// <summary>The normal tokens of a vocabulary in byte order, grouped by their first byte. Immutable after construction.</summary>
 internal sealed class GrammarTokenIndex
 {
-    internal readonly byte[][] Pieces;
+    internal readonly TokenPieces Pieces;
     internal readonly int[] BucketOffsets; // [0..127] ASCII first byte, [128] non-ASCII first byte, [129] end of generation, [130] total
     internal readonly int[] Ids;           // Sorted by bytes, then by id, in each bucket.
     internal readonly ulong[] Prefixes;    // The first 8 bytes of each token in big-endian order, filled with zeros.
 
-    public GrammarTokenIndex(byte[][] pieces, int[] bucketOffsets, int[] bucketTokens)
+    public GrammarTokenIndex(TokenPieces pieces, int[] bucketOffsets, int[] bucketTokens)
     {
         Pieces = pieces;
         BucketOffsets = bucketOffsets;
@@ -25,7 +26,7 @@ internal sealed class GrammarTokenIndex
         {
             var piece = pieces[Ids[i]];
             prefix.Clear();
-            piece.AsSpan(0, Math.Min(8, piece.Length)).CopyTo(prefix);
+            piece[..Math.Min(8, piece.Length)].CopyTo(prefix);
             Prefixes[i] = BinaryPrimitives.ReadUInt64BigEndian(prefix);
         }
         for (var b = 0; b <= 128; b++)
@@ -39,7 +40,7 @@ internal sealed class GrammarTokenIndex
                 if (j - i > 1)
                     Ids.AsSpan(i, j - i).Sort((x, y) =>
                     {
-                        var order = pieces[x].AsSpan().SequenceCompareTo(pieces[y]);
+                        var order = pieces[x].SequenceCompareTo(pieces[y]);
                         return order != 0 ? order : x.CompareTo(y);
                     });
             }

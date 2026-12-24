@@ -120,6 +120,44 @@ public sealed class GgufFileTests
         Assert.Throws<ObjectDisposedException>(() => Open("a", Strings(expected), file => file).Metadata["a"]); // The file is not mapped any more.
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(4096)]
+    [InlineData(4097)]
+    [InlineData(20_000)]
+    public void AnArrayOfStringsIsAvailableAsUtf8(int count)
+    {
+        var rng = new Random(count);
+        var values = Enumerable.Range(0, count).Select(_ => string.Concat(Enumerable.Repeat("a中", rng.Next(4)))).ToArray();
+        foreach (var isDamaged in new[] { false, true })
+        {
+            // A byte that is no UTF-8 gives the replacement character, as in the decoded strings.
+            Action<BinaryWriter> write = !isDamaged || count == 0 ? Strings(values) : w =>
+            {
+                w.Write(Arr);
+                w.Write(Str);
+                w.Write((ulong)count);
+                foreach (var value in values.SkipLast(1).Select(Encoding.UTF8.GetBytes).Append([(byte)'b', 0xFF]))
+                {
+                    w.Write((ulong)value.Length);
+                    w.Write(value);
+                }
+            };
+            Open("a", write, file =>
+            {
+                var utf8 = file.GetUtf8Strings("a");
+                Assert.Equal(count, utf8.Count);
+                Assert.Equal(file.GetStringArray("a"), Enumerable.Range(0, count).Select(utf8.GetText));
+                Assert.Equal(file.GetStringArray("a").Select(Encoding.UTF8.GetBytes), Enumerable.Range(0, count).Select(i => utf8[i].ToArray()));
+                Assert.Null(file.GetUtf8Strings("b"));
+                Assert.Null(file.GetUtf8Strings("general.architecture"));
+                return 0;
+            });
+        }
+        Assert.Throws<ObjectDisposedException>(() => Open("a", Strings(["a"]), file => file).GetUtf8Strings("a"));
+    }
+
     [Fact]
     public void ALengthOutsideOfTheFileIsFoundBeforeTheFirstUse()
     {

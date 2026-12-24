@@ -214,7 +214,7 @@ public sealed class GreedyGrammarSampler
                 if ((uint)id >= (uint)vocabSize) break;
                 var v = Unsafe.Add(ref logitsRef, (nuint)id);
                 if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
-                if (Unsafe.Add(ref lenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)))
+                if (Unsafe.Add(ref lenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(id)))
                 {
                     bestLogit = v;
                     bestId = id;
@@ -237,7 +237,7 @@ public sealed class GreedyGrammarSampler
                 if ((uint)id >= (uint)vocabSize) break;
                 var v = Unsafe.Add(ref logitsRef, (nuint)id);
                 if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
-                if (Unsafe.Add(ref lenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)))
+                if (Unsafe.Add(ref lenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(id)))
                 {
                     bestLogit = v;
                     bestId = id;
@@ -256,7 +256,7 @@ public sealed class GreedyGrammarSampler
                 if ((uint)id >= (uint)vocabSize) break;
                 var v = Unsafe.Add(ref logitsRef, (nuint)id);
                 if (found && !(v > bestLogit || (v == bestLogit && id < bestId))) continue;
-                if (_state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id)))
+                if (_state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(id)))
                 {
                     bestLogit = v;
                     bestId = id;
@@ -364,9 +364,9 @@ public sealed class GreedyGrammarSampler
         {
             var mask = fb < 64 ? asciiLo : asciiHi;
             if (((mask >> (fb & 63)) & 1UL) == 0UL) return false;
-            return Unsafe.Add(ref pieceLenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id));
+            return Unsafe.Add(ref pieceLenRef, (nuint)id) == 1 || _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(id));
         }
-        if (fb == 128) return acceptsNonAscii && _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(id));
+        if (fb == 128) return acceptsNonAscii && _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(id));
         return fb == 254 && canTerminate;
     }
 
@@ -393,7 +393,7 @@ public sealed class GreedyGrammarSampler
             }
         }
 
-        return _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytesUnsafe(tokenId));
+        return _state.CanAcceptUtf8(_tokenizer.GetNormalTokenBytes(tokenId));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

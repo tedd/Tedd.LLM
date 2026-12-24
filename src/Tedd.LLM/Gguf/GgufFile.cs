@@ -9,6 +9,7 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Unicode;
 using Microsoft.Win32.SafeHandles;
 
 namespace Tedd.LLM.Gguf;
@@ -95,6 +96,7 @@ public sealed unsafe class GgufFile : IDisposable
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _accessor;
     private readonly long _fileLength;
+    private readonly MetadataValues _metadata;
     private byte* _basePtr;
     private bool _disposed;
 
@@ -103,7 +105,7 @@ public sealed unsafe class GgufFile : IDisposable
     public long DataOffset { get; }
 
     /// <summary>The metadata values. An array is a .NET array of its element type. The first use of an array of strings decodes it, thus this use must come before <see cref="Dispose"/>.</summary>
-    public IReadOnlyDictionary<string, object> Metadata { get; }
+    public IReadOnlyDictionary<string, object> Metadata => _metadata;
     public IReadOnlyDictionary<string, string> StringMetadata { get; }
     public IReadOnlyDictionary<string, GgufTensorInfo> Tensors { get; }
 
@@ -116,7 +118,7 @@ public sealed unsafe class GgufFile : IDisposable
         long fileLength,
         uint version,
         long dataOffset,
-        IReadOnlyDictionary<string, object> metadata,
+        MetadataValues metadata,
         Dictionary<string, string> stringMetadata,
         Dictionary<string, GgufTensorInfo> tensors)
     {
@@ -128,7 +130,7 @@ public sealed unsafe class GgufFile : IDisposable
         _fileLength = fileLength;
         Version = version;
         DataOffset = dataOffset;
-        Metadata = metadata;
+        _metadata = metadata;
         StringMetadata = stringMetadata;
         Tensors = tensors;
     }
@@ -283,6 +285,9 @@ public sealed unsafe class GgufFile : IDisposable
     public string[] GetStringArray(string key)
         => Metadata.TryGetValue(key, out var val) && val is string[] arr ? arr : null;
 
+    /// <summary>As <see cref="GetStringArray"/>, but without an object for each string.</summary>
+    internal Utf8Strings GetUtf8Strings(string key) => _metadata.GetUtf8Strings(key);
+
     private static bool TryFormatScalarMetadata(object val, out string formatted)
     {
         switch (val)
@@ -412,10 +417,12 @@ public sealed unsafe class GgufFile : IDisposable
     {
         private const int BlockSize = 4096; // Strings that one thread decodes at a time
         private readonly long[] _blocks; // The position of the first string of each block
+        private readonly long _end;
         private readonly int _count;
         private readonly object _gate = new();
         private string[] _values;
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)] // The start of a program needs its final code at once.
         public StringArray(byte* ptr, long len, ref long pos, int count)
         {
             _count = count;
@@ -427,37 +434,72 @@ public sealed unsafe class GgufFile : IDisposable
                 Ensure(pos, bytes, len);
                 pos += bytes;
             }
+            _end = pos;
         }
 
         public string[] GetValues(SafeMemoryMappedViewHandle view, long offset)
         {
-            lock (_gate)
-            {
-                if (_values != null) return _values;
-                byte* start = null;
-                view.AcquirePointer(ref start); // The file stays mapped until the release. This throws an exception if the file is closed.
-                try { return _values = Decode(start + offset); }
-                finally { view.ReleasePointer(); }
-            }
+            lock (_gate) return _values ??= Read(view, offset, Decode);
+        }
+
+        public Utf8Strings GetUtf8(SafeMemoryMappedViewHandle view, long offset) => Read(view, offset, Copy) ?? Utf8Strings.From(GetValues(view, offset));
+
+        private delegate T Reader<T>(byte* ptr);
+
+        private static T Read<T>(SafeMemoryMappedViewHandle view, long offset, Reader<T> read)
+        {
+            byte* start = null;
+            view.AcquirePointer(ref start); // The file stays mapped until the release. This throws an exception if the file is closed.
+            try { return read(start + offset); }
+            finally { view.ReleasePointer(); }
         }
 
         public string[] Decode(byte* ptr)
         {
             var values = new string[_count];
-            if (_blocks.Length == 1) DecodeBlock(ptr, 0, values);
-            else Parallel.For(0, _blocks.Length, block => DecodeBlock(ptr, block, values));
+            Parallel.For(0, _blocks.Length, block =>
+            {
+                var next = ptr + _blocks[block];
+                foreach (ref var value in values.AsSpan(block * BlockSize, Math.Min(BlockSize, _count - block * BlockSize))) value = Encoding.UTF8.GetString(NextString(ref next));
+            });
             return values;
         }
 
-        private void DecodeBlock(byte* ptr, int block, string[] values)
+        /// <summary>Null if a string is not valid UTF-8.</summary>
+        private Utf8Strings Copy(byte* ptr)
         {
-            var next = ptr + _blocks[block];
-            foreach (ref var value in values.AsSpan(block * BlockSize, Math.Min(BlockSize, _count - block * BlockSize)))
+            var bytes = GC.AllocateUninitializedArray<byte>(checked((int)(_end - StartOf(_blocks.Length))));
+            var starts = GC.AllocateUninitializedArray<int>(_count + 1);
+            starts[_count] = bytes.Length;
+            var isValid = true;
+            Parallel.For(0, _blocks.Length, block =>
             {
-                var bytes = (int)BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(next, 8));
-                value = Encoding.UTF8.GetString(next + 8, bytes);
-                next += 8 + bytes;
+                var blockStarts = starts.AsSpan(block * BlockSize, Math.Min(BlockSize, _count - block * BlockSize));
+                if (!CopyBlock(ptr + _blocks[block], blockStarts, bytes, (int)(_blocks[block] - StartOf(block)))) Volatile.Write(ref isValid, false);
+            });
+            return isValid ? new(bytes, starts) : null;
+
+            long StartOf(int block) => _blocks[0] + 8L * Math.Min(_count, (long)block * BlockSize); // The bytes before a block, without its texts
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static bool CopyBlock(byte* next, Span<int> starts, byte[] bytes, int at)
+        {
+            foreach (ref var start in starts)
+            {
+                var text = NextString(ref next);
+                if (!Utf8.IsValid(text)) return false;
+                text.CopyTo(bytes.AsSpan(start = at));
+                at += text.Length;
             }
+            return true;
+        }
+
+        private static ReadOnlySpan<byte> NextString(ref byte* next)
+        {
+            var text = new ReadOnlySpan<byte>(next + 8, (int)BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(next, 8)));
+            next += 8 + text.Length;
+            return text;
         }
     }
 
@@ -476,6 +518,13 @@ public sealed unsafe class GgufFile : IDisposable
             value = Get(value);
             return found;
         }
+
+        public Utf8Strings GetUtf8Strings(string key) => values.GetValueOrDefault(key) switch
+        {
+            StringArray strings => strings.GetUtf8(view, offset),
+            string[] strings => Utf8Strings.From(strings), // An empty array
+            _ => null
+        };
 
         public IEnumerator<KeyValuePair<string, object>> GetEnumerator() => values.Select(v => KeyValuePair.Create(v.Key, Get(v.Value))).GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
