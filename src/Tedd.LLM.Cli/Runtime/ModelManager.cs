@@ -90,7 +90,7 @@ public sealed class ModelManager : IDisposable
     private sealed class Request
     {
         public long Arrival { get; init; }
-        public TimeSpan? KeepAlive { get; init; }
+        public TimeSpan? KeepAlive;
         public Demand Demand;
         public TaskCompletionSource<Turn> Wait;
         public bool HasWaited; // It did not get its turn immediately.
@@ -100,10 +100,11 @@ public sealed class ModelManager : IDisposable
     private readonly record struct Turn(LoadedModel.ModelUse Use, Place Place);
 
     /// <summary>The place of one model in memory. It is occupied from the decision to load the model until its memory is free again.</summary>
-    private sealed class Place(string key)
+    private sealed class Place(string key, Request loader)
     {
         public string Key { get; } = key;
-        public LoadedModel Model; // Null while a request loads it.
+        public Request Loader { get; } = loader;
+        public LoadedModel Model; // Null while the loader loads it.
         public long LoadedAt;
         public bool IsReleasing;
         public bool IsReady => Model != null && !IsReleasing;
@@ -175,13 +176,14 @@ public sealed class ModelManager : IDisposable
     {
         var demand = request.Demand;
         Loading?.Invoke(demand.Entry);
-        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, request.KeepAlive, _kvCache, _repackWeights, _parallel, Time);
+        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, keepAlive: null, _kvCache, _repackWeights, _parallel, Time);
         var use = model.Use(freshlyLoaded: true);
         lock (_gate)
         {
             if (!_disposed)
             {
                 model.Unused = GiveTurns;
+                model.SetKeepAlive(request.KeepAlive); // Not before the end of the load, because an unload request can change it during the load.
                 place.Model = model;
                 place.LoadedAt = Time.GetTimestamp();
                 RenewDemands(place.Key, except: model); // Their model can be this one: it can have been created again from another file after their arrival.
@@ -314,7 +316,7 @@ public sealed class ModelManager : IDisposable
                 else if (own == null && free > 0)
                 {
                     free--;
-                    var place = new Place(key);
+                    var place = new Place(key, request);
                     _places.Add(place);
                     GiveTurn(request, new(null, place));
                 }
@@ -352,30 +354,32 @@ public sealed class ModelManager : IDisposable
         return true;
     }
 
-    /// <summary>Files in different directories can have the same name.</summary>
-    private List<LoadedModel> FindByName(string modelName)
-    {
-        string display = null;
-        try { (_, _, _, _, display) = ModelStore.ParseModelName(modelName); } // The name in the store, with its tag.
-        catch { }
-        return GetRunningModels().Where(m => m.Entry.Name.Equals(modelName, StringComparison.OrdinalIgnoreCase) || m.Entry.Name.Equals(display, StringComparison.OrdinalIgnoreCase)).ToList();
-    }
-
     /// <summary>
     /// End the keep-alive time of the models with this name, or of one model file if this is its path. They are unloaded as soon as nothing uses them. This does not wait for the requests that use
-    /// them, and new requests can use them until then.
+    /// them, and new requests can use them until then. It includes the models that a request loads now or waits for. Only a later request with its own keep-alive time changes the time again.
     /// </summary>
     public void Expire(string modelName)
     {
         if (string.IsNullOrWhiteSpace(modelName)) return;
-        string path = null;
+        string path = null, display = null;
         try { path = Path.GetFullPath(modelName); }
         catch { } // This name cannot be a path.
+        try { (_, _, _, _, display) = ModelStore.ParseModelName(modelName); } // The name in the store, with its tag.
+        catch { }
         lock (_gate)
         {
-            var file = _places.Find(p => p.IsReady && IsSameKey(p.Key, path));
-            foreach (var model in file != null ? [file.Model] : FindByName(modelName)) model.SetKeepAlive(TimeSpan.Zero);
+            var requests = _places.Where(p => p.Model == null).Select(p => p.Loader).Concat(_waiting.Where(r => !r.Demand.IsDeletion)).ToList();
+            var isPath = _places.Any(p => p.IsReady && IsSameKey(p.Key, path)) || requests.Any(r => IsSameKey(r.Demand.Key, path));
+            foreach (var place in _places)
+                if (place.IsReady && IsMeant(place.Key, place.Model.Entry)) place.Model.SetKeepAlive(TimeSpan.Zero);
+            foreach (var request in requests)
+                if (IsMeant(request.Demand.Key, request.Demand.Entry)) request.KeepAlive = TimeSpan.Zero;
             GiveTurns();
+
+            // Files in different directories can have the same name.
+            bool IsMeant(string key, LocalModelEntry entry) => isPath
+                ? IsSameKey(key, path)
+                : entry.Name.Equals(modelName, StringComparison.OrdinalIgnoreCase) || entry.Name.Equals(display, StringComparison.OrdinalIgnoreCase);
         }
     }
 

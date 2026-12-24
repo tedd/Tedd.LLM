@@ -1,8 +1,9 @@
-// Purpose: prove that a request cannot lose its model, get the model of another request, delay the requests that can use a loaded model, or stop the process, also when other requests or the
-// shutdown release the model at the same time.
-// Responsibilities: uses during deletion, eviction, expiry and shutdown, requests that wait for the end of other uses, simultaneous loads, the number of models in memory, files with equal names,
-// models that are created again or deleted, the default model of the server, clients that do not read or are gone, token ids from clients, and the memory of idle KV caches.
-// Design intent: gates and the Loading hook put the threads in the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
+// Purpose: prove that a request cannot lose its model, get the model of another request, delay other requests without end, or stop the process, also when other requests or the shutdown release
+// the model at the same time.
+// Responsibilities: uses during deletion, eviction, expiry and shutdown, the queue of the waiting requests, the keep-alive time and unload requests, simultaneous loads, the number of models in
+// memory, files with equal names, models that are created again or deleted, the default model of the server, clients that do not read or are gone, token ids from clients, and the memory of idle
+// KV caches.
+// Design intent: gates, the Loading hook and a clock that the test moves give the order that causes the error. Two tests repeat a race instead, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
@@ -523,6 +524,36 @@ public sealed class ModelLifetimeTests
         // The timer unloads the model after 15 s at the latest, thus the test must wait for less. It counts steps and not the time, because the computer can stall.
         for (var i = 0; i < 500 && manager.GetRunningModels().Count > 0; i++) await Task.Delay(10);
         Assert.Empty(manager.GetRunningModels());
+    });
+
+    [Theory]
+    [InlineData(false, false, false)] // The command "stop" sends a name and not a path.
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public Task AnUnloadRequestCountsAlsoBeforeTheEndOfTheLoad(bool duringLoad, bool sendPath, bool laterRequest) => WithManagerAsync(async (manager, dir) =>
+    {
+        var path = Path.Combine(dir, "a.gguf");
+        using var gate = new ManualResetEventSlim();
+        using var started = new ManualResetEventSlim();
+        Task<Lease> SendAsync() => GetAsync(manager, path, keepAlive: TimeSpan.FromHours(1));
+        var other = Get(manager, Path.Combine(dir, "b.gguf"));
+        manager.Loading = _ => { started.Set(); gate.Wait(Limit); };
+
+        // The first request waits for the place of the other model, or loads its model. The second one waits for the first one.
+        List<Task<Lease>> requests = [SendAsync(), SendAsync()];
+        if (duringLoad)
+        {
+            other.Use.Dispose();
+            Assert.True(started.Wait(Limit));
+        }
+        manager.Expire(sendPath ? path : "a.gguf");
+        if (laterRequest) requests.Add(SendAsync());
+        other.Use.Dispose();
+        gate.Set();
+        foreach (var lease in await Task.WhenAll(requests).WaitAsync(Limit)) lease.Use.Dispose();
+        Assert.Equal(laterRequest ? 1 : 0, manager.GetRunningModels().Count);
     });
 
     [Fact]
