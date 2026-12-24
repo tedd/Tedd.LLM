@@ -364,6 +364,19 @@ public sealed class SpeculativeDecoderTests
 
     private static void AssertSameSequence(LlmSequenceState expected, LlmSequenceState actual) => SmallBatchDecodeTests.AssertSameState(expected, actual, "sequence");
 
+    /// <summary>The first text of an engine can have a grammar that permits few tokens at each position, so that no pass with all logits measures the cost of a draft.</summary>
+    [Fact]
+    public void ATextWithAGrammarHasDraftsInANewEngine() => WithModel("llama", GgmlType.F32, engine =>
+    {
+        int[] permitted = [5, 6, 7];
+        var logits = new float[engine.Weights.Params.VocabSize];
+        using var seq = engine.CreateSequence();
+        engine.ForwardTokens(seq, [20], logits);
+        var decoder = new SpeculativeDecoder(engine, seq, [20], logits);
+        for (var i = 0; i < 30 && decoder.DraftedTokens == 0; i++) decoder.Advance(5 + i % 3, 40 - i, LogitSelection.Only(permitted));
+        Assert.True(decoder.DraftedTokens > 0);
+    });
+
     public static TheoryData<string, GgmlType> Models() => new()
     {
         { "llama", GgmlType.F32 }, { "llama", GgmlType.Q4_K }, { "qwen2", GgmlType.Q8_0 }, { "qwen3", GgmlType.Q4_K }, { "qwen3", GgmlType.Q6_K }, { "gemma4", GgmlType.Q4_K },

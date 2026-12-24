@@ -67,8 +67,13 @@ internal sealed class DraftCost(int threads)
         SingleTime = _time / (1 + TokenCost * more);
     }
 
-    /// <summary>Call this for a pass whose time is not a measure, so that an estimate that is too high for any draft does not stay.</summary>
-    public void AddPassWithoutTime() => AddPass(1, SingleTime);
+    /// <summary>
+    /// Call this for a pass whose time is not a measure, so that an estimate that is too high for any draft does not stay. Without a measured pass, the initial cost stays.
+    /// </summary>
+    public void AddPassWithoutTime()
+    {
+        if (_time > 0) AddPass(1, SingleTime);
+    }
 
     /// <summary>Call this for each pass, also if the draft model did not run before it.</summary>
     public void AddSteps(int steps, double time)

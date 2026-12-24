@@ -594,6 +594,19 @@ public sealed class DraftModelTests
     });
 
     [Fact]
+    public void PassesWithoutTimeKeepTheInitialCost()
+    {
+        // A grammar gives each pass of the first text a short list of tokens. Then nothing has measured a pass.
+        var drafts = new DraftCost(16);
+        var initial = drafts.TokenCost;
+        for (var i = 0; i < 1000; i++) drafts.AddPassWithoutTime();
+        Assert.Equal(initial, drafts.TokenCost);
+        Assert.Equal(0, drafts.SingleTime);
+        drafts.AddPass(1, 100);
+        Assert.InRange(drafts.SingleTime, 99, 101);
+    }
+
+    [Fact]
     public void TheCostOfATokenHasLimits()
     {
         var drafts = new DraftCost(16);
