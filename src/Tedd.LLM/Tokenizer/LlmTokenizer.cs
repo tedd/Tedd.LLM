@@ -185,6 +185,8 @@ public sealed partial class LlmTokenizer
         MemoryMarshal.Cast<int, LlmTokenType>(rawTypes.AsSpan(0, Math.Min(vocabSize, rawTypes?.Length ?? 0))).CopyTo(types);
 
         var isGemma4 = modelType == "gemma4" || arch == "gemma4";
+        // Some Llama 3 files do not name their pre-tokenizer. Ollama corrects them in the same way.
+        if (arch == "llama" && preType is (null or "" or "default") && vocabSize > 128009 && texts[128009].SequenceEqual("<|eot_id|>"u8)) preType = "llama-bpe";
         var preKind = ResolvePreKind(modelType, preType, isGemma4);
         var byteEncode = !isGemma4 && modelType == "gpt2";
         // llama.cpp uses a word of the vocabulary directly for these types, and starts each text with BOS if the file does not say otherwise.
@@ -194,6 +196,7 @@ public sealed partial class LlmTokenizer
         var addBosDefault = gguf.GetBool("tokenizer.ggml.add_bos_token", isGemma4 || preKind == PreTokenizerKind.Llama3);
 
         var bosId = gguf.GetInt("tokenizer.ggml.bos_token_id", -1);
+        if (bosId < 0 && addBosDefault && byteEncode && vocabSize > 11) bosId = 11; // The default of llama.cpp. The files of Falcon 3 need it.
         var eosId = gguf.GetInt("tokenizer.ggml.eos_token_id", -1);
         var unkId = gguf.GetInt("tokenizer.ggml.unknown_token_id", -1);
         var padId = gguf.GetInt("tokenizer.ggml.padding_token_id", -1);
@@ -208,7 +211,7 @@ public sealed partial class LlmTokenizer
         MarkEog(isEog, eosId);
         MarkEog(isEog, eotId);
         MarkEog(isEog, eomId);
-        string[] knownEog = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<turn|>", "<end_of_turn>", "<|end|>", "<eos>"];
+        string[] knownEog = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<turn|>", "<end_of_turn>", "<|end|>", "<eos>"];
         for (var k = 0; k < knownEog.Length; k++)
         {
             var tid = table.Find(knownEog[k]);

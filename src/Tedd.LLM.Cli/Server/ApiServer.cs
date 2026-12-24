@@ -1112,7 +1112,7 @@ public sealed class ApiServer : IAsyncDisposable
 
         using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
         var loaded = use.Model;
-        var tokens = loaded.Weights.Tokenizer.Tokenize(content, addBos: addSpecial, parseSpecial: parseSpecial);
+        var tokens = loaded.Weights.Tokenizer.Tokenize(content, addBos: addSpecial && loaded.Weights.Tokenizer.AddBosDefault, parseSpecial: parseSpecial);
         await resp.SendJsonAsync(200, new { tokens }, JsonOpts, ct);
     }
 

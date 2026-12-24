@@ -173,6 +173,33 @@ public sealed class TokenizerAndGrammarTests
     }
 
     [Theory]
+    [InlineData("", "<|eot_id|>", true)]
+    [InlineData("default", "<|eot_id|>", true)]
+    [InlineData("", "word", false)]
+    [InlineData("qwen2", "<|eot_id|>", false)]
+    public void ALlama3FileWithoutAPreTokenizerIsRecognized(string preType, string token128009, bool expected)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-llama3-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            string[] tokens = [.. Enumerable.Range(0, 128010).Select(i => $"<{i}>")];
+            var types = Enumerable.Repeat(1, tokens.Length).ToArray();
+            (tokens[1], tokens[2], tokens[3], tokens[128001], tokens[128009]) = ("a", "b", "ab", "<|end_of_text|>", token128009);
+            (types[128001], types[128009]) = (3, 3);
+            WriteTokenizerOnlyGguf(path, "gpt2", preType, tokens, types, [], null, "llama");
+            using var gguf = GgufFile.Open(path);
+            var tokenizer = LlmTokenizer.FromGguf(gguf);
+            Assert.Equal(expected, tokenizer.AddBosDefault);
+            Assert.Equal(expected ? [3] : [1, 2], tokenizer.Tokenize("ab", addBos: false));
+            Assert.True(tokenizer.IsEndOfGeneration(128001));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Theory]
     [InlineData("qwen2")]
     [InlineData("qwen35")]
     [InlineData("llama3")]
@@ -291,7 +318,7 @@ public sealed class TokenizerAndGrammarTests
         return map;
     }
 
-    internal static void WriteTokenizerOnlyGguf(string path, string model, string pre, string[] tokens, int[] types, string[] merges, bool? addBos = true)
+    internal static void WriteTokenizerOnlyGguf(string path, string model, string pre, string[] tokens, int[] types, string[] merges, bool? addBos = true, string architecture = null)
     {
         static void WriteStr(BinaryWriter bw, string s) { var b = Encoding.UTF8.GetBytes(s); bw.Write((ulong)b.Length); bw.Write(b); }
         using var ms = new MemoryStream();
@@ -299,12 +326,13 @@ public sealed class TokenizerAndGrammarTests
         bw.Write(0x46554747u);
         bw.Write(3u);
         bw.Write(0UL); // 0 tensors
-        bw.Write(addBos == null ? 8UL : 9UL); // metadata entries
+        bw.Write(8UL + (addBos == null ? 0UL : 1UL) + (architecture == null ? 0UL : 1UL)); // metadata entries
 
         void KvStr(string k, string v) { WriteStr(bw, k); bw.Write(8u); WriteStr(bw, v); }
         void KvU32(string k, uint v) { WriteStr(bw, k); bw.Write(4u); bw.Write(v); }
         void KvBool(string k, bool v) { WriteStr(bw, k); bw.Write(7u); bw.Write((byte)(v ? 1 : 0)); }
 
+        if (architecture != null) KvStr("general.architecture", architecture);
         KvStr("tokenizer.ggml.model", model);
         KvStr("tokenizer.ggml.pre", pre);
         KvU32("tokenizer.ggml.bos_token_id", 1);
