@@ -1,6 +1,6 @@
 // Purpose: prove that a change of one model in the store does not damage other models or files.
-// Responsibilities: names that are paths, and changes of a model while requests or other programs read its files.
-// Design intent: small stores in a new directory, without a server. An open file has the effect of a reader, and one test repeats a race.
+// Responsibilities: names that are paths, changes of a model while requests or other programs read its files, and deletions of models that share files.
+// Design intent: small stores in a new directory, without a server. An open file has the effect of a reader. Two tests repeat a race, because there is no place for a gate between its steps.
 using System.Diagnostics;
 using System.Text;
 using Tedd.LLM.Cli.Models;
@@ -11,10 +11,10 @@ namespace Tedd.LLM.Cli.Tests;
 public sealed class ModelStoreTests
 {
     /// <summary>Run a test with an empty store, which is some levels below the directory of the test.</summary>
-    private static void WithStore(Action<ModelStore, string> test)
+    private static void WithStore(Action<ModelStore, string> test, int inUseTimeoutMs = 60_000)
     {
         var dir = TeddLlmCliTests.CreateTempDir();
-        try { test(new ModelStore(Path.Combine(dir, "a", "b", "store"), discoverOllamaStore: false), dir); }
+        try { test(new ModelStore(Path.Combine(dir, "a", "b", "store"), discoverOllamaStore: false) { InUseTimeout = TimeSpan.FromMilliseconds(inUseTimeoutMs) }, dir); }
         finally { TeddLlmCliTests.CleanupTempDir(dir); }
     }
 
@@ -121,5 +121,90 @@ public sealed class ModelStoreTests
         File.WriteAllText(ManifestOf(store, "a"), File.ReadAllText(ManifestOf(store, "a"))); // As a manifest of Ollama, which refuses a byte order mark.
         Assert.True(store.CopyModel("a", "b"));
         Assert.Equal(File.ReadAllBytes(ManifestOf(store, "a")), File.ReadAllBytes(ManifestOf(store, "b")));
+    });
+
+    // ---- Models that share files ----
+
+    [Theory]
+    [InlineData("copy")]
+    [InlineData("model")]
+    [InlineData("file")]
+    public void AFileStaysUntilTheDeletionOfItsLastModel(string source) => WithStore((store, dir) =>
+    {
+        var weights = Pull(store, dir, "a");
+        if (source == "copy") Assert.True(store.CopyModel("a", "b"));
+        else store.CreateFromModelfile("b", new ParsedModelfile { From = source == "model" ? "a" : weights }); // A client that uploads its file creates the model from the path of the blob.
+        Assert.True(store.DeleteModel("a"));
+        Assert.True(File.Exists(weights));
+        Assert.True(store.DeleteModel("b"));
+        Assert.Empty(Directory.GetFiles(store.BlobsDir));
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADeletionThatCannotReadAnotherManifestDeletesNothing(bool isDamaged) => WithStore((store, dir) =>
+    {
+        var weights = Pull(store, dir, "a");
+        Assert.True(store.CopyModel("a", "b"));
+        var manifest = ManifestOf(store, "b");
+        if (isDamaged) File.WriteAllText(manifest, File.ReadAllText(manifest)[..100]);
+        using (isDamaged ? null : new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.None)) // As another program.
+        {
+            Assert.Contains(manifest, Assert.Throws<IOException>(() => store.DeleteModel("a")).Message);
+            Assert.Equal("old", store.Resolve("a").SystemPrompt);
+            Assert.True(File.Exists(weights));
+        }
+        if (isDamaged) Assert.True(store.DeleteModel("b")); // The way out.
+        Assert.True(store.DeleteModel("a"));
+        Assert.Equal(!isDamaged, File.Exists(weights));
+        Assert.Equal(!isDamaged, store.Resolve("b") != null);
+    }, inUseTimeoutMs: 100);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // The owner of the file has put it next to the blobs.
+    public void ADeletionKeepsTheModelFileOfAUser(bool isNextToTheBlobs) => WithStore((store, dir) =>
+    {
+        store.EnsureDirectories();
+        var gguf = Path.Combine(isNextToTheBlobs ? store.BlobsDir : dir, "own.gguf");
+        TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(gguf);
+        store.CreateFromModelfile("a", new ParsedModelfile { From = gguf });
+        Assert.True(store.DeleteModel("a"));
+        Assert.True(File.Exists(gguf));
+    });
+
+    [Fact]
+    public void FilesThatAreNoManifestsDoNotPreventADeletion() => WithStore((store, dir) =>
+    {
+        Pull(store, dir, "a");
+        Pull(store, dir, "b");
+        File.WriteAllText(Path.Combine(store.ManifestsDir, "1.part"), "{");
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(ManifestOf(store, "b")), ".DS_Store"), "Bud1"); // From the Finder of macOS.
+        Assert.True(store.DeleteModel("a"));
+    });
+
+    [Fact]
+    public void ACopyDuringTheDeletionOfItsSourceIsCompleteOrFails() => WithStore((store, dir) =>
+    {
+        for (var i = 0; i < 100; i++)
+        {
+            Pull(store, dir, "a");
+            var isCopied = false;
+            Parallel.Invoke(() => isCopied = store.CopyModel("a", "b"), () => Assert.True(store.DeleteModel("a")));
+            Assert.Equal(isCopied ? "old" : null, store.Resolve("b")?.SystemPrompt);
+            Assert.Equal(isCopied, store.DeleteModel("b"));
+            Assert.Empty(Directory.GetFiles(store.BlobsDir));
+        }
+    });
+
+    [Fact]
+    public void APullFailsIfADeletionHasRemovedAFileThatItFound() => WithStore((store, dir) =>
+    {
+        Pull(store, dir, "a");
+        var manifest = File.ReadAllText(ManifestOf(store, "a")); // A pull of a model with the same files now finds them in the store.
+        Assert.True(store.DeleteModel("a"));
+        Assert.Throws<IOException>(() => store.SavePulledManifest("b", manifest));
+        Assert.False(store.Contains("b"));
     });
 }

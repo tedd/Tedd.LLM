@@ -1,6 +1,7 @@
 // Purpose: local GGUF & Ollama-compatible model registry managing manifests, blobs, Modelfile definitions, and read-only Ollama store discovery.
 // Responsibilities: resolve model names or direct .gguf paths, add verified blobs, list/create/copy/delete/inspect models, and format Ollama-compatible model metadata.
-// Design intent: a file gets its name only when it is complete, so that requests can read the store without a lock while other requests or programs change it.
+// Design intent: a file gets its name only when it is complete, so that requests can read the store without a lock while other requests or programs change it. The changes of the manifests exclude each
+// other, because a deletion must know all models that need a blob.
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -51,6 +52,8 @@ public sealed class ModelStore
 
     public string PrimaryRoot { get; }
     public string OllamaReadOnlyRoot { get; }
+
+    private static readonly object _gate = new(); // For the changes of the manifests. Static, because two instances can use the same directory.
 
     /// <summary>Time in which a change tries again while another request or program has the file open.</summary>
     internal TimeSpan InUseTimeout { get; init; } = TimeSpan.FromSeconds(2);
@@ -354,6 +357,11 @@ public sealed class ModelStore
     /// <summary>Create or overwrite a local model manifest from a parsed Modelfile (supporting FROM local.gguf or FROM existing-model).</summary>
     public LocalModelEntry CreateFromModelfile(string modelName, ParsedModelfile mf, string baseDirectory = null)
     {
+        lock (_gate) return Create(modelName, mf, baseDirectory);
+    }
+
+    private LocalModelEntry Create(string modelName, ParsedModelfile mf, string baseDirectory)
+    {
         if (string.IsNullOrWhiteSpace(mf.From))
             throw new InvalidOperationException("Modelfile is missing required FROM directive.");
 
@@ -457,11 +465,21 @@ public sealed class ModelStore
         EnsureDirectories();
         var (reg, ns, model, tag, display) = ParseModelName(modelName);
         var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
-        WriteManifest(manifestPath, part => File.WriteAllText(part, manifestJson, Encoding.UTF8));
-        return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
+        lock (_gate)
+        {
+            if (FindBlobs(manifestJson).FirstOrDefault(b => !File.Exists(b)) is { } missing)
+                throw new IOException($"The deletion of another model has removed the file '{Path.GetFileName(missing)}' during the pull of '{display}'. Pull it again.");
+            WriteManifest(manifestPath, part => File.WriteAllText(part, manifestJson, Encoding.UTF8));
+            return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
+        }
     }
 
     public bool CopyModel(string sourceName, string destinationName)
+    {
+        lock (_gate) return Copy(sourceName, destinationName);
+    }
+
+    private bool Copy(string sourceName, string destinationName)
     {
         var src = Resolve(sourceName);
         if (src == null) return false;
@@ -501,39 +519,73 @@ public sealed class ModelStore
     /// <summary>True for a model that <see cref="DeleteModel"/> can delete: not a model file, and not a model of the read-only Ollama store.</summary>
     public bool Contains(string modelName) => File.Exists(GetManifestPath(modelName));
 
+    /// <summary>Delete a model, and the blobs that no other model needs. If the manifest of another model is not readable, this is not known, and the deletion fails without an effect.</summary>
     public bool DeleteModel(string modelName)
     {
-        var manifestPath = GetManifestPath(modelName);
-        if (!File.Exists(manifestPath))
-            return false;
-
-        var oldDigests = ExtractReferencedDigests(manifestPath);
-        RetryWhileInUse(() => File.Delete(manifestPath));
-        CleanupEmptyParents(Path.GetDirectoryName(manifestPath), ManifestsDir);
-
-        // Garbage-collect unreferenced blobs inside PrimaryRoot/blobs (never touches external files or ~/.ollama).
-        if (oldDigests.Count > 0 && Directory.Exists(BlobsDir))
+        lock (_gate)
         {
-            var stillUsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (Directory.Exists(ManifestsDir))
-            {
-                foreach (var mf in Directory.EnumerateFiles(ManifestsDir, "*", SearchOption.AllDirectories))
-                    foreach (var d in ExtractReferencedDigests(mf))
-                        stillUsed.Add(d);
-            }
+            var manifestPath = GetManifestPath(modelName);
+            if (ReadText(manifestPath) is not { } manifest) return false;
 
-            foreach (var digest in oldDigests)
+            List<string> blobs;
+            try { blobs = FindBlobs(manifest); }
+            catch (JsonException) { blobs = []; } // Its blobs are not known. But the deletion must remove a damaged manifest, because it prevents all other deletions.
+            Dictionary<string, int> uses = null;
+            if (blobs.Count > 0) RetryWhileInUse(() => uses = CountUses());
+
+            RetryWhileInUse(() => File.Delete(manifestPath));
+            CleanupEmptyParents(Path.GetDirectoryName(manifestPath), ManifestsDir);
+            foreach (var blob in blobs)
             {
-                if (stillUsed.Contains(digest)) continue;
-                var blob = GetBlobPath(PrimaryRoot, digest);
-                if (File.Exists(blob))
-                {
-                    try { File.Delete(blob); } catch { }
-                }
+                if (uses.GetValueOrDefault(blob) > 1) continue;
+                try { File.Delete(blob); } catch { }
+            }
+            return true;
+        }
+    }
+
+    /// <summary>For each blob, count the models that need it.</summary>
+    private Dictionary<string, int> CountUses()
+    {
+        var uses = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in Directory.EnumerateFiles(ManifestsDir, "*", SearchOption.AllDirectories))
+        {
+            if (Path.GetRelativePath(ManifestsDir, file).Split(Path.DirectorySeparatorChar).Length < 4) continue; // Not a manifest, as in ListModels.
+            try
+            {
+                if (ReadText(file) is { } manifest)
+                    foreach (var blob in FindBlobs(manifest)) uses[blob] = uses.GetValueOrDefault(blob) + 1;
+            }
+            catch (JsonException) when (Path.GetFileName(file).StartsWith('.')) { } // Not a manifest, but for example a .DS_Store of macOS.
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                throw new IOException($"Nothing is deleted, because the manifest '{file}' is not readable, and its model can need the same files. {ex.Message}", ex);
             }
         }
+        return uses;
+    }
 
-        return true;
+    /// <summary>The paths of the blobs that the model of a manifest needs, each of them once.</summary>
+    private List<string> FindBlobs(string manifest)
+    {
+        using var doc = JsonDocument.Parse(manifest);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("The manifest is not a JSON object.");
+        List<string> names = [];
+        if (root.TryGetProperty("externalModelPath", out var external) && external.ValueKind == JsonValueKind.String)
+            names.Add(Path.GetFileName(external.GetString())); // The name of an uploaded file is its digest. All other files do not belong to the store.
+        else
+        {
+            List<JsonElement> layers = [];
+            if (root.TryGetProperty("config", out var config)) layers.Add(config);
+            if (root.TryGetProperty("layers", out var list) && list.ValueKind == JsonValueKind.Array) layers.AddRange(list.EnumerateArray());
+            foreach (var layer in layers)
+                if (layer.ValueKind == JsonValueKind.Object && layer.TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String) names.Add(digest.GetString());
+        }
+        return names
+            .Where(n => n.Length >= 64 && n[^64..].All(char.IsAsciiHexDigit)) // The digest has no "sha256:" if the model was created from another model of the store.
+            .Select(n => GetBlobPath(PrimaryRoot, "sha256:" + n[^64..].ToLowerInvariant()))
+            .Distinct().ToList();
     }
 
     public static (string Family, string ParameterSize, string QuantizationLevel) ProbeGgufDetails(string ggufPath)
@@ -774,27 +826,6 @@ public sealed class ModelStore
             foreach (var v in vals)
                 sb.AppendLine($"PARAMETER {k} {v}");
         return sb.ToString();
-    }
-
-    private static List<string> ExtractReferencedDigests(string manifestPath)
-    {
-        var list = new List<string>();
-        try
-        {
-            using var doc = JsonDocument.Parse(ReadText(manifestPath));
-            if (doc.RootElement.TryGetProperty("externalModelPath", out var ext) && ext.ValueKind == JsonValueKind.String)
-                return list; // External files are never stored as managed blobs.
-            if (doc.RootElement.TryGetProperty("config", out var cfg) && cfg.TryGetProperty("digest", out var cd) && cd.ValueKind == JsonValueKind.String)
-                list.Add(cd.GetString());
-            if (doc.RootElement.TryGetProperty("layers", out var layers) && layers.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var l in layers.EnumerateArray())
-                    if (l.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String)
-                        list.Add(d.GetString());
-            }
-        }
-        catch { }
-        return list;
     }
 
     private static void CleanupEmptyParents(string dir, string stopAt)
