@@ -510,25 +510,47 @@ public sealed class DraftModelTests
     }
 
     [Theory]
+    [InlineData(0.05, 1.25)]
+    [InlineData(0.05, 1.5)]
     [InlineData(0.05, 2)]
     [InlineData(0.05, 10)]
+    [InlineData(0.2, 1.25)]
+    [InlineData(0.2, 1.5)]
     [InlineData(0.2, 2)]
     [InlineData(0.2, 10)]
-    public void ASlowFirstPassDoesNotStopTheDrafts(double cost, double slowdown)
+    public void ASlowFirstPassHasNoLongEffect(double cost, double slowdown)
     {
-        foreach (var length in new[] { 1, 4, 7 })
+        foreach (var length in new[] { 1, 2, 4, 7 })
         {
             var drafts = new DraftCost();
-            var stopped = 0;
+            int stopped = 0, wrong = 0;
             for (var i = 0; i < 100; i++)
             {
                 var tokens = i == 0 ? length : 1.6 * drafts.DraftTime < 1 ? 1 + i % 7 : 1;
                 drafts.AddPass(tokens, 300 * (1 + cost * (tokens - 1)) * (i == 0 ? slowdown : 1));
                 if (1.6 * drafts.DraftTime >= 1) stopped++;
+                if (drafts.TokenCost < 0.5 * cost || drafts.TokenCost > 2.5 * cost) wrong++;
             }
             Assert.InRange(stopped, 0, 2);
-            Assert.InRange(drafts.TokenCost, cost * 0.7, cost * 1.5);
+            Assert.InRange(wrong, 0, 8);
+            Assert.InRange(drafts.TokenCost, cost * 0.9, cost * 1.2);
         }
+    }
+
+    [Fact]
+    public void AChangeOfTheLoadStartsTheMeasurementAgain()
+    {
+        // Another program uses the computer and ends during a pass. Then a token costs less.
+        var drafts = new DraftCost();
+        for (var i = 0; i < 200; i++) drafts.AddPass(1 + i % 7, 900 * (1 + 0.3 * (i % 7)));
+        Assert.InRange(drafts.TokenCost, 0.27f, 0.33f);
+        var wrong = 0;
+        for (var i = 0; i < 100; i++)
+        {
+            drafts.AddPass(1 + i % 7, 300 * (1 + 0.05 * (i % 7)) * (i == 0 ? 1.25 : 1));
+            if (drafts.TokenCost < 0.025f || drafts.TokenCost > 0.125f) wrong++;
+        }
+        Assert.InRange(wrong, 0, 8);
     }
 
     [Fact]
@@ -543,6 +565,30 @@ public sealed class DraftModelTests
         for (var i = 0; i < 3; i++) drafts.AddPass(1, 160);
         Assert.True(1.6 * drafts.DraftTime < 1);
     }
+
+    [Fact]
+    public void ACostThatIsTooHighDoesNotStayWithAGrammar() => WithModels(GgmlType.F32, (weights, draft) =>
+    {
+        using var engine = CreateEngine(weights, draft);
+        for (var i = 0; i < 100; i++) draft.Cost.AddPass(1 + i % 7, 1e9 * (1 + i % 7));
+        var cost = draft.Cost.TokenCost;
+        Assert.InRange(cost, 0.8f, 1f);
+
+        // The grammar permits only a few tokens at each position.
+        int[] list = [5, 6, 7];
+        var logits = new float[weights.Params.VocabSize];
+        var passes = 0;
+        bool IsTooHigh() => passes < 1000 && 1.6f * draft.Cost.DraftTime >= 1;
+        while (IsTooHigh())
+        {
+            using var seq = engine.CreateSequence();
+            engine.ForwardTokens(seq, list, logits);
+            var decoder = new SpeculativeDecoder(engine, seq, list, logits);
+            for (var i = 0; i < 100 && IsTooHigh(); i++, passes++) decoder.Advance(5 + i % 3, 100 - i, LogitSelection.Only(list));
+            Assert.Equal(0, decoder.DraftedTokens);
+        }
+        Assert.InRange(passes, 100, 400);
+    });
 
     [Fact]
     public void TheCostOfATokenHasLimits()

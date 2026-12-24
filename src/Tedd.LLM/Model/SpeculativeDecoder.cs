@@ -95,7 +95,11 @@ public sealed class SpeculativeDecoder
         if (drafted == 0)
         {
             _engine.ForwardTokensSelectedLogits(_seq, _batch.AsSpan(0, 1), _logits, selection);
-            if (!accepted.IsEmpty) return; // Shorter than a complete pass, thus not a measure for the cost of a draft.
+            if (!accepted.IsEmpty)
+            {
+                _draftCost?.AddPassWithoutTime(); // It is shorter than a pass with all logits.
+                return;
+            }
         }
         else
         {
