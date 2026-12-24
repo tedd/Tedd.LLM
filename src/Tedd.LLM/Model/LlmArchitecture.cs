@@ -58,6 +58,9 @@ public sealed class LlmHyperParams
     public int HeadDim(int layer) => IsSwaLayer[layer] && KeyLengthSwa > 0 ? KeyLengthSwa : KeyLength;
     public int HeadCountKv(int layer) => HeadCountKvPerLayer[layer];
     public int FeedForwardLength(int layer) => FeedForwardLengthPerLayer[layer];
+    /// <summary>The last layer that writes a KV cache or a recurrent state. Only the output of the model depends on the layers after it.</summary>
+    public int LastStateLayer { get; init; }
+
     public bool HasOwnKv(int layer) => !IsRecurrentLayer[layer] && KvSourceLayer[layer] < 0 && HeadCountKvPerLayer[layer] > 0;
     public int EffectiveKvLayer(int layer) => KvSourceLayer[layer] >= 0 ? KvSourceLayer[layer] : layer;
 
@@ -151,6 +154,9 @@ public sealed class LlmHyperParams
         for (var i = 0; i < blockCount; i++)
             if (isRecr[i]) { hasRecr = true; break; }
 
+        var lastState = blockCount - 1;
+        while (lastState > 0 && kvSource[lastState] >= 0) lastState--;
+
         return new LlmHyperParams
         {
             Architecture = arch,
@@ -181,6 +187,7 @@ public sealed class LlmHyperParams
             EmbeddingLengthPerLayer = embdPerLayer,
             IsRecurrentLayer = isRecr,
             HasAnyRecurrentLayer = hasRecr,
+            LastStateLayer = lastState,
             SsmConvKernel = gguf.GetInt(Key("ssm.conv_kernel"), 0),
             SsmStateSize = gguf.GetInt(Key("ssm.state_size"), 0),
             SsmGroupCount = gguf.GetInt(Key("ssm.group_count"), 0),

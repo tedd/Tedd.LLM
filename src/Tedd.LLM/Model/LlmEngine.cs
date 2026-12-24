@@ -351,6 +351,7 @@ public sealed unsafe class LlmEngine : IDisposable
         var embd = _hp.EmbeddingLength;
         var isGemma4 = _hp.Architecture == LlmArchitectureKind.Gemma4;
         var embdScale = isGemma4 ? MathF.Sqrt(embd) : 1f;
+        var first = 0; // The layers calculate the tokens from here.
 
         var xPtr = _x.Pointer;
         var normPtr = _norm.Pointer;
@@ -382,13 +383,12 @@ public sealed unsafe class LlmEngine : IDisposable
         float* residual = null;
         for (var il = 0; il < _hp.BlockCount; il++)
         {
+            // Only the logits from firstLogit leave this function. The tokens before it have no further use after the last layer that updates a KV or recurrent state.
+            // Gemma 4 has layers after that one: they read the KV cache of an earlier layer.
+            var firstOut = il == _hp.LastStateLayer ? firstLogit : 0;
             var layer = _weights.Layers[il];
             var attnPrologue = Prologue(xPtr, residual, layer.AttnNorm);
             residual = null;
-
-            // Only the logits from firstLogit leave this function. After the last layer has updated its KV or recurrent state,
-            // the tokens before firstLogit have no further use.
-            var firstOut = il == _hp.BlockCount - 1 && !isGemma4 ? firstLogit : 0;
 
             if (_hp.IsRecurrentLayer[il])
             {
@@ -404,16 +404,12 @@ public sealed unsafe class LlmEngine : IDisposable
 
             if (firstOut > 0)
             {
-                if (firstOut < nTok)
-                {
-                    var off = (long)firstOut * embd;
-                    residual = RunFfnCpu(layer, xPtr + off, residual, projPtr + off, normPtr, ffnActPtr, nTok - firstOut, threads);
-                    if (residual != null)
-                        CpuTensorOps.AddInPlace(xPtr + off, residual, (nTok - firstOut) * embd);
-                    if (layer.LayerOutputScale != null)
-                        CpuTensorOps.ScaleInPlace(xPtr + off, (nTok - firstOut) * embd, *(float*)layer.LayerOutputScale.DataPointer);
-                }
-                break;
+                first = firstOut;
+                nTok -= firstOut;
+                startPos += firstOut;
+                xPtr += (long)firstOut * embd;
+                projPtr += (long)firstOut * embd;
+                if (nTok == 0) break;
             }
 
             // Post-attention norm (Gemma 4 only; Qwen3.5's post_attention_norm is pre-FFN!)
@@ -434,7 +430,7 @@ public sealed unsafe class LlmEngine : IDisposable
 
             // Gemma 4 Per-Layer Embedding residual + layer output scale
             if (isGemma4 && layer.PleInpGate != null)
-                ApplyGemma4PleLayer(layer, il, xPtr, nTok, threads);
+                ApplyGemma4PleLayer(layer, il, xPtr, first, nTok, threads);
 
             if (layer.LayerOutputScale != null)
             {
@@ -446,12 +442,11 @@ public sealed unsafe class LlmEngine : IDisposable
         seq.TokenCount = startPos + nTok;
 
         // 4. Final norm + LM head for the requested tokens only.
-        var nLogits = nTok - firstLogit;
-        if (nLogits > 0)
+        if (nTok > 0)
         {
-            CpuTensorOps.RmsNormBatch(xPtr + (long)firstLogit * embd, (float*)_weights.OutputNorm.DataPointer, normPtr, nLogits, embd, _hp.RmsNormEps, threads);
+            CpuTensorOps.RmsNormBatch(xPtr, (float*)_weights.OutputNorm.DataPointer, normPtr, nTok, embd, _hp.RmsNormEps, threads);
             fixed (float* logitsPtr = outLogits)
-                ComputeLogits(tokens[firstLogit..], normPtr, logitsPtr, threads, selections);
+                ComputeLogits(tokens[first..], normPtr, logitsPtr, threads, selections);
         }
         GC.KeepAlive(this); // Its work buffers must stay allocated until the pass is complete.
     }
@@ -611,7 +606,7 @@ public sealed unsafe class LlmEngine : IDisposable
             }
 
             if (isGemma4 && layer.PleInpGate != null)
-                ApplyGemma4PleLayer(layer, il, xPtr, bCount, threads);
+                ApplyGemma4PleLayer(layer, il, xPtr, 0, bCount, threads);
 
             if (layer.LayerOutputScale != null)
             {
@@ -1141,14 +1136,15 @@ public sealed unsafe class LlmEngine : IDisposable
         }
     }
 
-    private void ApplyGemma4PleLayer(LlmLayerWeights layer, int il, float* xPtr, int nTok, int threads)
+    /// <param name="first">Index in the batch of the first token in <paramref name="xPtr"/>.</param>
+    private void ApplyGemma4PleLayer(LlmLayerWeights layer, int il, float* xPtr, int first, int nTok, int threads)
     {
         var embd = _hp.EmbeddingLength;
         var pleDim = _hp.EmbeddingLengthPerLayer;
         var totalPlePerTok = _hp.BlockCount * pleDim;
         var postNormW = (float*)layer.PlePostNorm.DataPointer;
 
-        var pleAllPtr = _pleAll.Pointer;
+        var pleAllPtr = _pleAll.Pointer + (long)first * totalPlePerTok;
         var pleGatePtr = _pleGate.Pointer;
         var pleProjOutPtr = _pleProjOut.Pointer;
 

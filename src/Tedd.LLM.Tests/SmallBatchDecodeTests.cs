@@ -380,6 +380,47 @@ public sealed unsafe class SmallBatchDecodeTests
 
     [Theory]
     [MemberData(nameof(Models))]
+    public void TokensWithoutLogitsChangeNeitherTheLogitsNorTheState(string arch, GgmlType type)
+    {
+        // The layers behind the last KV cache or recurrent state calculate only the tokens whose logits the caller requests.
+        var path = Path.Combine(AppContext.BaseDirectory, $"no-logits-{arch}-{type}-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
+            using var weights = LlmWeights.Load(path);
+            Assert.Equal(arch == "gemma4" ? 1 : weights.Params.BlockCount - 1, weights.Params.LastStateLayer);
+            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 4);
+            var vocab = weights.Params.VocabSize;
+            var rng = new Random(11);
+            var last = new float[vocab];
+            var all = new float[MaxBatch * vocab];
+            using var expected = engine.CreateSequence();
+            using var withLast = engine.CreateSequence();
+            using var without = engine.CreateSequence();
+            foreach (var n in new[] { 3, 1, 2, 7, 4, 6, 5 })
+            {
+                var tokens = Enumerable.Range(0, n).Select(_ => rng.Next(3, vocab)).ToArray();
+                engine.ForwardTokensAllLogits(expected, tokens, all);
+                engine.ForwardTokens(withLast, tokens, last);
+                engine.ForwardTokens(without, tokens, [], computeLogits: false);
+                Assert.True(SameBits(all.AsSpan((n - 1) * vocab, vocab), last), $"{arch} {type}: last logits of {n} tokens");
+                AssertSameState(expected, withLast, $"{arch} {type} after {n} tokens with the last logits");
+                AssertSameState(expected, without, $"{arch} {type} after {n} tokens without logits");
+            }
+            // The packed GEMM of longer batches has other bits, but the logits must not have an effect on the state.
+            var prompt = Enumerable.Range(0, 20).Select(_ => rng.Next(3, vocab)).ToArray();
+            engine.ForwardTokens(withLast, prompt, last);
+            engine.ForwardTokens(without, prompt, [], computeLogits: false);
+            AssertSameState(withLast, without, $"{arch} {type} after a prompt");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Models))]
     public void LockstepDecodeHasTheBitsOfSingleTokenDecode(string arch, GgmlType type)
     {
         const int Sequences = 7;
