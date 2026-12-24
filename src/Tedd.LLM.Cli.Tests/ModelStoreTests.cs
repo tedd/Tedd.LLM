@@ -25,19 +25,35 @@ public sealed class ModelStoreTests
         store.EnsureDirectories();
         var gguf = Path.Combine(dir, "pulled.gguf");
         TeddLlmCliTests.WriteSyntheticTinyLlamaGguf(gguf);
-        string AddBlob(byte[] data) => store.AddBlobAsync(new MemoryStream(data).ReadAsync, null, null, CancellationToken.None).GetAwaiter().GetResult().Digest;
-        var weights = AddBlob(File.ReadAllBytes(gguf));
+        var weights = AddBlob(store, File.ReadAllBytes(gguf));
         store.SavePulledManifest(name, $$"""
             {"schemaVersion":2,"layers":[
-            {"mediaType":"application/vnd.ollama.image.system","digest":"{{AddBlob(Encoding.UTF8.GetBytes(system))}}"},
+            {"mediaType":"application/vnd.ollama.image.system","digest":"{{AddBlob(store, Encoding.UTF8.GetBytes(system))}}"},
             {"mediaType":"application/vnd.ollama.image.model","digest":"{{weights}}"}]}
             """);
         return store.GetBlobPath(store.PrimaryRoot, weights);
     }
 
+    private static string AddBlob(ModelStore store, byte[] data) => store.AddBlobAsync(new MemoryStream(data).ReadAsync, null, null, CancellationToken.None).GetAwaiter().GetResult().Digest;
+
     private static string ManifestOf(ModelStore store, string model) => store.GetManifestPath(store.PrimaryRoot, "registry.ollama.ai", "library", model, "latest");
 
-    // ---- Names that are paths ----
+    // ---- Names ----
+
+    [Theory]
+    [InlineData("a:")]
+    [InlineData("a::")]
+    [InlineData("::")]
+    [InlineData(":")]
+    [InlineData(":b")]
+    [InlineData("/")]
+    public void ANameWithoutAModelOrATagIsRefused(string name) => WithStore((store, dir) =>
+    {
+        Pull(store, dir, "a");
+        Assert.Throws<ArgumentException>(() => store.CopyModel("a", name));
+        Assert.Throws<ArgumentException>(() => store.DeleteModel(name));
+        Assert.Equal("a:latest", Assert.Single(store.ListModels()).Name);
+    });
 
     [Theory]
     [InlineData("../../..:file")]
@@ -119,7 +135,7 @@ public sealed class ModelStoreTests
     public void ACopyHasTheBytesOfItsSource() => WithStore((store, dir) =>
     {
         Pull(store, dir, "a");
-        File.WriteAllText(ManifestOf(store, "a"), File.ReadAllText(ManifestOf(store, "a"))); // As a manifest of Ollama, which refuses a byte order mark.
+        Assert.Equal((byte)'{', File.ReadAllBytes(ManifestOf(store, "a"))[0]); // Ollama refuses a byte order mark.
         Assert.True(store.CopyModel("a", "b"));
         Assert.Equal(File.ReadAllBytes(ManifestOf(store, "a")), File.ReadAllBytes(ManifestOf(store, "b")));
     });
@@ -153,6 +169,40 @@ public sealed class ModelStoreTests
         Assert.True(File.Exists(weights));
         Assert.True(store.DeleteModel("b"));
         Assert.Empty(Directory.GetFiles(store.BlobsDir));
+    });
+
+    [Theory]
+    [InlineData("manifest")]
+    [InlineData("list with manifests")]
+    [InlineData("list with digests")]
+    public void AFileStaysWhileAModelOfOllamaNeedsIt(string form) => WithStore((store, dir) =>
+    {
+        var weights = Pull(store, dir, "a");
+        var manifest = $$"""{"schemaVersion":2,"config":{},"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"{{Path.GetFileName(weights).Replace('-', ':')}}"}]}""";
+        if (form == "list with manifests") manifest = $$"""{"schemaVersion":2,"manifests":[{"runner":"mlx"},{{manifest}}]}""";
+        if (form == "list with digests") manifest = $$"""{"schemaVersion":2,"manifests":[{"digest":"{{AddBlob(store, Encoding.UTF8.GetBytes(manifest))}}"}]}""";
+        var file = Path.Combine(store.PrimaryRoot, "manifests-v2", "ollama.com", "library", "x", "latest");
+        Directory.CreateDirectory(Path.GetDirectoryName(file));
+        File.WriteAllText(file, manifest);
+        Assert.True(store.DeleteModel("a"));
+        Assert.True(File.Exists(weights));
+        Assert.Equal(form == "list with digests" ? 2 : 1, Directory.GetFiles(store.BlobsDir).Length); // The system prompt is gone.
+
+        Pull(store, dir, "a");
+        File.WriteAllText(file, manifest[..50]);
+        Assert.Contains(file, Assert.Throws<IOException>(() => store.DeleteModel("a")).Message);
+        File.Delete(file);
+        Assert.True(store.DeleteModel("a"));
+        Assert.False(File.Exists(weights));
+    }, inUseTimeoutMs: 100);
+
+    [Fact]
+    public void AFileStaysWhileTheManifestOfAnEmptyTagNeedsIt() => WithStore((store, dir) =>
+    {
+        var weights = Pull(store, dir, "a");
+        File.Copy(ManifestOf(store, "a"), Path.Combine(store.ManifestsDir, "registry.ollama.ai", "library", "b")); // An earlier version wrote it for the name "b:".
+        Assert.True(store.DeleteModel("a"));
+        Assert.True(File.Exists(weights));
     });
 
     [Theory]
@@ -195,6 +245,7 @@ public sealed class ModelStoreTests
         Pull(store, dir, "a");
         Pull(store, dir, "b");
         File.WriteAllText(Path.Combine(store.ManifestsDir, "1.part"), "{");
+        File.WriteAllText(Path.Combine(store.ManifestsDir, "registry.ollama.ai", "notes.txt"), "my models");
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(ManifestOf(store, "b")), ".DS_Store"), "Bud1"); // From the Finder of macOS.
         Assert.True(store.DeleteModel("a"));
     });

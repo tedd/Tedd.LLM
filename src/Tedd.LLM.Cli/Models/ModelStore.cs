@@ -113,6 +113,8 @@ public sealed class ModelStore
         }
 
         var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || tag.Length == 0)
+            throw new ArgumentException($"Invalid model name '{raw}'.", nameof(raw));
         string registry, ns, model;
         if (parts.Length == 1)
         {
@@ -454,6 +456,7 @@ public sealed class ModelStore
             manifest.ExternalModelPath = ggufPath;
 
         var manifestPath = GetManifestPath(PrimaryRoot, reg, ns, model, tag);
+        // Ollama does not know the fields of this manifest. The byte order mark makes it refuse the manifest, and it deletes no blobs of a directory with such a manifest.
         WriteManifest(manifestPath, part => File.WriteAllText(part, JsonSerializer.Serialize(manifest, JsonOpts), Encoding.UTF8));
 
         return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
@@ -469,7 +472,7 @@ public sealed class ModelStore
         {
             if (FindBlobs(manifestJson).FirstOrDefault(b => !File.Exists(b)) is { } missing)
                 throw new IOException($"The deletion of another model has removed the file '{Path.GetFileName(missing)}' during the pull of '{display}'. Pull it again.");
-            WriteManifest(manifestPath, part => File.WriteAllText(part, manifestJson, Encoding.UTF8));
+            WriteManifest(manifestPath, part => File.WriteAllText(part, manifestJson)); // Without a byte order mark. Ollama refuses it.
             return LoadManifestEntry(PrimaryRoot, manifestPath, display, isOllamaStore: false);
         }
     }
@@ -530,14 +533,13 @@ public sealed class ModelStore
             var manifestPath = GetManifestPath(modelName);
             if (ReadText(manifestPath) is not { } manifest) return false;
 
-            List<string> blobs;
+            HashSet<string> blobs = [], needed = [];
             try { blobs = FindBlobs(manifest); }
-            catch (JsonException) { blobs = []; } // Its blobs are not known. But the deletion must remove a damaged manifest, because it prevents all other deletions.
-            Dictionary<string, int> uses = null;
-            if (blobs.Count > 0) RetryWhileInUse(() => uses = CountUses());
+            catch (JsonException) { } // Its blobs are not known. But the deletion must remove a damaged manifest, because it prevents all other deletions.
+            if (blobs.Count > 0) RetryWhileInUse(() => needed = FindNeededBlobs(except: manifestPath));
 
             // The largest file first: only the file with the weights can be in use for a longer time, and if it stays, the model is still complete.
-            foreach (var blob in blobs.Where(b => uses.GetValueOrDefault(b) < 2 && File.Exists(b)).OrderByDescending(b => new FileInfo(b).Length))
+            foreach (var blob in blobs.Where(b => !needed.Contains(b) && File.Exists(b)).OrderByDescending(b => new FileInfo(b).Length))
             {
                 try { RetryWhileInUse(() => File.Delete(blob)); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -551,45 +553,71 @@ public sealed class ModelStore
         }
     }
 
-    /// <summary>For each blob, count the models that need it.</summary>
-    private Dictionary<string, int> CountUses()
+    /// <summary>
+    /// The blobs that the models of this directory need. Ollama can use the same directory: it writes its manifests to "manifests-v2" since version 0.40, and this store does not read these models.
+    /// </summary>
+    /// <param name="except">The manifest of the model that the caller deletes.</param>
+    private HashSet<string> FindNeededBlobs(string except)
     {
-        var uses = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(ManifestsDir, "*", SearchOption.AllDirectories))
+        var needed = new HashSet<string>();
+        foreach (var root in new[] { ManifestsDir, Path.Combine(PrimaryRoot, "manifests-v2") })
         {
-            if (Path.GetRelativePath(ManifestsDir, file).Split(Path.DirectorySeparatorChar).Length < 4) continue; // Not a manifest, as in ListModels.
-            try
+            if (!Directory.Exists(root)) continue;
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
             {
-                if (ReadText(file) is { } manifest)
-                    foreach (var blob in FindBlobs(manifest)) uses[blob] = uses.GetValueOrDefault(blob) + 1;
-            }
-            catch (JsonException) when (Path.GetFileName(file).StartsWith('.')) { } // Not a manifest, but for example a .DS_Store of macOS.
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-            {
-                throw new IOException($"Nothing is deleted, because the manifest '{file}' is not readable, and its model can need the same files. {ex.Message}", ex);
+                var depth = Path.GetRelativePath(root, file).Split(Path.DirectorySeparatorChar).Length;
+                if (depth == 1 || string.Equals(file, except, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) continue;
+                try
+                {
+                    if (ReadText(file) is { } manifest) needed.UnionWith(FindBlobs(manifest));
+                }
+                catch (JsonException) when (depth != 4 || Path.GetFileName(file).StartsWith('.')) { } // Not a manifest, but for example a .DS_Store of macOS.
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    throw new IOException($"Nothing is deleted, because the manifest '{file}' is not readable, and its model can need the same files. {ex.Message}", ex);
+                }
             }
         }
-        return uses;
+        return needed;
     }
 
-    /// <summary>The paths of the blobs that the model of a manifest needs, each of them once.</summary>
-    private List<string> FindBlobs(string manifest)
+    /// <summary>The paths of the blobs that the model of a manifest needs.</summary>
+    private HashSet<string> FindBlobs(string manifest)
     {
-        using var doc = JsonDocument.Parse(manifest);
-        var root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("The manifest is not a JSON object.");
-        List<string> names = [];
-        if (root.TryGetProperty("externalModelPath", out var external) && external.ValueKind == JsonValueKind.String)
-            names.Add(Path.GetFileName(external.GetString())); // The name of an uploaded file is its digest. All other files do not belong to the store.
-        else
+        var blobs = new HashSet<string>();
+        AddText(manifest);
+        return blobs;
+
+        void AddText(string text)
         {
-            List<JsonElement> layers = [];
-            if (root.TryGetProperty("config", out var config)) layers.Add(config);
-            if (root.TryGetProperty("layers", out var list) && list.ValueKind == JsonValueKind.Array) layers.AddRange(list.EnumerateArray());
-            foreach (var layer in layers)
-                if (layer.ValueKind == JsonValueKind.Object && layer.TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String) names.Add(digest.GetString());
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException("The manifest is not a JSON object.");
+            AddManifest(doc.RootElement);
         }
-        return names.Select(FindDigest).Where(d => d != null).Select(d => GetBlobPath(PrimaryRoot, d)).Distinct().ToList();
+
+        void AddManifest(JsonElement manifest)
+        {
+            // The name of an uploaded file is its digest. All other external files do not belong to the store.
+            if (manifest.TryGetProperty("externalModelPath", out var external) && external.ValueKind == JsonValueKind.String) AddBlob(Path.GetFileName(external.GetString()));
+            if (manifest.TryGetProperty("config", out var config)) AddLayer(config);
+            foreach (var layer in GetObjects("layers")) AddLayer(layer);
+
+            // Ollama can have more than one manifest for a model. Its list contains them or names their blobs.
+            foreach (var child in GetObjects("manifests"))
+            {
+                AddManifest(child);
+                if (AddLayer(child) is { } blob && ReadText(blob) is { } text) AddText(text);
+            }
+
+            IEnumerable<JsonElement> GetObjects(string name) =>
+                manifest.TryGetProperty(name, out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object) : [];
+        }
+
+        string AddLayer(JsonElement layer) =>
+            layer.ValueKind == JsonValueKind.Object && layer.TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String ? AddBlob(digest.GetString()) : null;
+
+        // The result is null for a text that is not a digest, and for a blob that the caller has found before.
+        string AddBlob(string name) => FindDigest(name) is { } digest && GetBlobPath(PrimaryRoot, digest) is { } path && blobs.Add(path) ? path : null;
     }
 
     /// <summary>The digest in the name of a blob or in a manifest, where earlier versions wrote it without "sha256:". Null if the text has none.</summary>
