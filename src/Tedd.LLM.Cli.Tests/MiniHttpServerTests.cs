@@ -1,5 +1,5 @@
 // Purpose: prove that a client gets its response in all cases in which it can still read it, and that the server notices the clients that are gone.
-// Responsibilities: clients that close only their send direction, and clients that disappear without a packet.
+// Responsibilities: clients that close only their send direction, clients that disappear without a packet, and errors after the start of a stream.
 // Design intent: raw sockets, because HttpClient hides how a connection ends and sends a request again when it gets no response.
 using System.Net;
 using System.Net.Sockets;
@@ -117,5 +117,82 @@ public sealed class MiniHttpServerTests
         // The default of Windows and Linux is 2 hours.
         Assert.InRange((int)accepted.Client.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime), 1, 60);
         Assert.InRange((int)accepted.Client.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval), 1, 60);
+    }
+
+    // ---- Errors after the start of a stream ----
+
+    private static string Chunk(string text) => $"{Encoding.UTF8.GetByteCount(text):x}\r\n{text}\r\n";
+
+    [Theory]
+    [InlineData("application/x-ndjson", "{\"error\":\"reason\"}\n")]
+    [InlineData("text/event-stream", "data: {\"error\":{\"code\":500,\"message\":\"reason\",\"type\":\"server_error\"}}\n\n")]
+    public async Task AnErrorAfterTheStartOfAStreamIsTheLastObjectOfTheStream(string type, string error)
+    {
+        await using var server = new MiniHttpServer("127.0.0.1", 0, async (_, response, ct) =>
+        {
+            await response.BeginStreamAsync(200, type, ct);
+            await response.WriteChunkAsync("first\n", ct);
+            throw new FormatException("reason");
+        });
+        server.Start();
+        var response = await SendAsync(server.BoundEndPoint, "GET / HTTP/1.1\r\n\r\n");
+        Assert.EndsWith($"\r\n\r\n{Chunk("first\n")}{Chunk(error)}0\r\n\r\n", response);
+        Assert.Equal(0, response.LastIndexOf("HTTP/1.1", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task APullThatFailsTellsTheReason(bool stream) => WithServerAsync(async (server, _, _) =>
+    {
+        await using var registry = new MiniHttpServer("127.0.0.1", 0, (_, response, ct) => response.SendTextAsync(404, "no such model", ct: ct));
+        registry.Start();
+        var body = $"{{\"model\":\"{registry.BoundEndPoint}/library/test\",\"insecure\":true,\"stream\":{(stream ? "true" : "false")}}}";
+        var response = await SendAsync(server, $"POST /api/pull HTTP/1.1\r\nContent-Length: {body.Length}\r\n\r\n{body}");
+        Assert.StartsWith(stream ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 400 Bad Request\r\n", response);
+        Assert.Contains("{\"error\":\"Failed to pull manifest", response);
+        Assert.Contains("(HTTP 404): no such model\"}", response);
+        if (stream) Assert.EndsWith("\"}\n\r\n0\r\n\r\n", response);
+    });
+
+    /// <summary>A connection that calls the test before each write.</summary>
+    private sealed class Connection(Func<string, Task> beforeWrite) : MemoryStream
+    {
+        public string Text => Encoding.UTF8.GetString(ToArray());
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        {
+            await beforeWrite(Encoding.UTF8.GetString(buffer.Span));
+            await base.WriteAsync(buffer, ct);
+        }
+    }
+
+    [Fact]
+    public async Task AnErrorWaitsForTheChunkThatAClientStillReads()
+    {
+        // A generation does not wait for its last chunk when it fails.
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new Connection(text => text == "slow\n" ? read.Task : Task.CompletedTask);
+        var response = new MiniHttpResponse(connection, isHead: false, corsOrigin: null, writeTimeout: Limit);
+        await response.BeginStreamAsync(200, "application/x-ndjson", CancellationToken.None);
+        var chunk = response.WriteChunkAsync("slow\n", CancellationToken.None);
+        var error = response.SendErrorAsync(500, "reason", CancellationToken.None);
+        Assert.False(error.IsCompleted);
+        read.SetResult();
+        await chunk.WaitAsync(Limit);
+        await error.WaitAsync(Limit);
+        Assert.EndsWith($"\r\n\r\n{Chunk("slow\n")}{Chunk("{\"error\":\"reason\"}\n")}", connection.Text);
+    }
+
+    [Fact]
+    public async Task NothingFollowsAChunkThatIsNotComplete()
+    {
+        var connection = new Connection(text => text == "lost\n" ? throw new IOException("The connection is gone.") : Task.CompletedTask);
+        var response = new MiniHttpResponse(connection, isHead: false, corsOrigin: null, writeTimeout: Limit);
+        await response.BeginStreamAsync(200, "application/x-ndjson", CancellationToken.None);
+        await Assert.ThrowsAsync<IOException>(() => response.WriteChunkAsync("lost\n", CancellationToken.None));
+        await response.SendErrorAsync(500, "reason", CancellationToken.None);
+        await response.EndStreamAsync(CancellationToken.None);
+        Assert.EndsWith("\r\n\r\n5\r\n", connection.Text);
     }
 }

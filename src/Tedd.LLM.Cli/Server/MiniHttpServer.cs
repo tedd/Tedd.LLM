@@ -1,6 +1,6 @@
 // Purpose: zero-dependency async HTTP/1.1 server supporting Content-Length, Transfer-Encoding: chunked (request & response), NDJSON, SSE, CORS, and Expect: 100-continue.
-// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, dispatch HTTP requests cleanly to ApiServer, end the requests of clients that do not read their
-// response, and end the running requests before the owner releases the models.
+// Responsibilities: listen on any IPv4/IPv6 endpoint without Windows URLACL/admin privileges, dispatch HTTP requests cleanly to ApiServer, tell errors also in a stream that has started, end the
+// requests of clients that do not read their response, and end the running requests before the owner releases the models.
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -37,7 +37,10 @@ public sealed class MiniHttpResponse
     private readonly CancellationToken _stop;
     private bool _headersSent;
     private bool _chunked;
+    private bool _isEventStream;
     private bool _ended;
+    private bool _failed;
+    private readonly SemaphoreSlim _write = new(1, 1); // For one chunk at a time. When a generation fails, its last chunk can still wait for a slow client.
 
     /// <param name="stop">Ends the writes when the server stops.</param>
     internal MiniHttpResponse(Stream stream, bool isHead, string corsOrigin, TimeSpan writeTimeout, CancellationToken stop = default)
@@ -53,9 +56,24 @@ public sealed class MiniHttpResponse
 
     public async Task SendJsonAsync<T>(int statusCode, T payload, JsonSerializerOptions options, CancellationToken ct)
     {
+        if (_chunked)
+        {
+            // An error after the start of a stream cannot change the status. It is the last object of the stream, as in Ollama and llama.cpp.
+            var json = JsonSerializer.Serialize(payload, options);
+            await WriteChunkAsync(_isEventStream ? $"data: {json}\n\n" : json + "\n", ct);
+            return;
+        }
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, options);
         await SendBytesAsync(statusCode, bytes, "application/json; charset=utf-8", ct);
     }
+
+    /// <summary>
+    /// Send an error, also after the start of a stream. In a stream of events it is an object, as in llama.cpp, because the clients of such streams look for its message. Everywhere else it is a text, as
+    /// in Ollama.
+    /// </summary>
+    public Task SendErrorAsync(int statusCode, string message, CancellationToken ct) => _isEventStream
+        ? SendJsonAsync(statusCode, new { error = new { code = statusCode, message, type = ErrorType(statusCode) } }, JsonSerializerOptions.Default, ct)
+        : SendJsonAsync(statusCode, new { error = message }, JsonSerializerOptions.Default, ct);
 
     public async Task SendRawJsonAsync(int statusCode, string json, CancellationToken ct)
     {
@@ -100,6 +118,7 @@ public sealed class MiniHttpResponse
         if (_headersSent) return;
         _headersSent = true;
         _chunked = true;
+        _isEventStream = contentType == "text/event-stream";
 
         var sb = new StringBuilder(256);
         sb.Append("HTTP/1.1 ").Append(statusCode).Append(' ').Append(ReasonPhrase(statusCode)).Append("\r\n");
@@ -122,10 +141,15 @@ public sealed class MiniHttpResponse
     {
         if (!_chunked || _ended || _isHead || data.IsEmpty) return;
         var prefix = Encoding.ASCII.GetBytes(data.Length.ToString("x", CultureInfo.InvariantCulture) + "\r\n");
-        await WriteAsync(prefix);
-        await WriteAsync(data);
-        await WriteAsync(CrLf);
-        await _stream.FlushAsync(_stop);
+        await _write.WaitAsync(_stop);
+        try
+        {
+            await WriteAsync(prefix);
+            await WriteAsync(data);
+            await WriteAsync(CrLf);
+            await _stream.FlushAsync(_stop);
+        }
+        finally { _write.Release(); }
     }
 
     public async Task EndStreamAsync(CancellationToken ct)
@@ -134,22 +158,26 @@ public sealed class MiniHttpResponse
         _ended = true;
         if (!_isHead)
         {
+            await _write.WaitAsync(_stop); // Without a release, because nothing follows.
             await WriteAsync(FinalChunk);
             await _stream.FlushAsync(_stop);
         }
     }
 
-    /// <summary>Write all bytes, or cancel the request if the client does not read for the time limit.</summary>
+    /// <summary>Write all bytes, or cancel the request if the client does not read for the time limit. After an error, a part of the data can be missing, thus nothing can follow.</summary>
     private async Task WriteAsync(ReadOnlyMemory<byte> data)
     {
+        if (_failed) return;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop);
         for (var start = 0; start < data.Length; start += MaxWriteBytes)
         {
             limit.CancelAfter(_writeTimeout);
             try { await _stream.WriteAsync(data.Slice(start, Math.Min(MaxWriteBytes, data.Length - start)), limit.Token); }
-            catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+            catch (Exception ex)
             {
-                Console.Error.WriteLine($"A client did not read its response for {_writeTimeout.TotalSeconds:0} s. The response is not complete.");
+                _failed = true;
+                if (ex is OperationCanceledException && !_stop.IsCancellationRequested)
+                    Console.Error.WriteLine($"A client did not read its response for {_writeTimeout.TotalSeconds:0} s. The response is not complete.");
                 throw;
             }
         }
@@ -170,6 +198,14 @@ public sealed class MiniHttpResponse
 
     private static readonly byte[] CrLf = "\r\n"u8.ToArray();
     private static readonly byte[] FinalChunk = "0\r\n\r\n"u8.ToArray();
+
+    /// <summary>The names in llama.cpp and in the OpenAI API.</summary>
+    private static string ErrorType(int code) => code switch
+    {
+        400 => "invalid_request_error",
+        404 => "not_found_error",
+        _ => "server_error"
+    };
 
     private static string ReasonPhrase(int code) => code switch
     {
@@ -285,6 +321,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
             await using var stream = client.GetStream();
             using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
             var ct = reqCts.Token;
+            var resp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*", WriteTimeout, serverCt); // For a request that the server cannot read.
 
             try
             {
@@ -293,7 +330,7 @@ public sealed class MiniHttpServer : IAsyncDisposable
                 _ = CancelWhenClosedAsync(stream, reqCts);
 
                 var corsOrigin = ResolveCorsOrigin(req.Headers.TryGetValue("Origin", out var orig) ? orig : null);
-                var resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin, WriteTimeout, serverCt);
+                resp = new MiniHttpResponse(stream, string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase), corsOrigin, WriteTimeout, serverCt);
 
                 if (string.Equals(req.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                 {
@@ -314,8 +351,8 @@ public sealed class MiniHttpServer : IAsyncDisposable
             {
                 try
                 {
-                    var errResp = new MiniHttpResponse(stream, isHead: false, corsOrigin: "*", WriteTimeout, serverCt);
-                    await errResp.SendJsonAsync(500, new { error = ex.Message }, DefaultJsonOptions, CancellationToken.None);
+                    await resp.SendErrorAsync(500, ex.Message, ct);
+                    await resp.EndStreamAsync(ct);
                 }
                 catch { }
             }
@@ -350,8 +387,6 @@ public sealed class MiniHttpServer : IAsyncDisposable
         try { request.Cancel(); }
         catch (ObjectDisposedException) { }
     }
-
-    private static readonly JsonSerializerOptions DefaultJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     private static async Task<MiniHttpRequest> ReadRequestAsync(NetworkStream stream, CancellationToken ct)
     {

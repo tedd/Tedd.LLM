@@ -185,19 +185,19 @@ public sealed class ApiServer : IAsyncDisposable
         }
         catch (FileNotFoundException fnf)
         {
-            await resp.SendJsonAsync(404, new { error = fnf.Message }, JsonOpts, ct);
+            await resp.SendErrorAsync(404, fnf.Message, ct);
         }
         catch (JsonException jex)
         {
-            await resp.SendJsonAsync(400, new { error = $"invalid JSON: {jex.Message}" }, JsonOpts, ct);
+            await resp.SendErrorAsync(400, $"invalid JSON: {jex.Message}", ct);
         }
         catch (ArgumentException aex)
         {
-            await resp.SendJsonAsync(400, new { error = aex.Message }, JsonOpts, ct);
+            await resp.SendErrorAsync(400, aex.Message, ct);
         }
         catch (InvalidOperationException iex)
         {
-            await resp.SendJsonAsync(400, new { error = iex.Message }, JsonOpts, ct);
+            await resp.SendErrorAsync(400, iex.Message, ct);
         }
     }
 
