@@ -235,7 +235,15 @@ public sealed class SamplingPresetTests
             Assert.Equal("abc", await PostAsync(servers[1], endpoint, "limited", null));
             Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", [("limit", "", 4)]));
             if (endpoint.StartsWith("/v1/", StringComparison.Ordinal))
-                foreach (var field in new[] { "max_completion_tokens", "n_predict" }) Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", null, (field, 4)));
+            {
+                // As in llama-server, these two fields have priority over max_tokens, and null is the same as no field.
+                foreach (var field in new[] { "max_completion_tokens", "n_predict" })
+                {
+                    Assert.Equal("abcd", await PostAsync(servers[1], endpoint, "limited", null, (field, 4), ("max_tokens", 5)));
+                    Assert.Equal("abcde", await PostAsync(servers[1], endpoint, "limited", null, (field, null), ("max_tokens", 5)));
+                }
+                Assert.Equal("abc", await PostAsync(servers[1], endpoint, "limited", null, ("max_tokens", null)));
+            }
 
             // A stop sequence in the request does not replace those of the other sources.
             Assert.Equal("a", await PostAsync(servers[0], endpoint, "ends", null, ("stop", new[] { "h", "b" })));
