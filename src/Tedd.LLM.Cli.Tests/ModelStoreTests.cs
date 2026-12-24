@@ -126,6 +126,20 @@ public sealed class ModelStoreTests
 
     // ---- Models that share files ----
 
+    [Fact]
+    public void AModelCanBeCreatedFromAPulledModel() => WithStore((store, dir) =>
+    {
+        var weights = Pull(store, dir, "a");
+        foreach (var (name, source) in new[] { ("b", "a"), ("c", "b") })
+        {
+            var created = store.CreateFromModelfile(name, new ParsedModelfile { From = source, System = name });
+            Assert.Equal((weights, name, source + ":latest"), (created.ModelPath, created.SystemPrompt, created.ParentModel));
+        }
+        var manifest = ManifestOf(store, "b");
+        File.WriteAllText(manifest, File.ReadAllText(manifest).Replace("sha256:", "")); // As earlier versions wrote it.
+        Assert.Equal(weights, store.Resolve("b").ModelPath);
+    });
+
     [Theory]
     [InlineData("copy")]
     [InlineData("model")]

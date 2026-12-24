@@ -443,7 +443,7 @@ public sealed class ModelStore
                 new StoredLayer
                 {
                     MediaType = MediaTypeModel,
-                    Digest = isExternal ? digest : (parent?.Digest ?? digest),
+                    Digest = (isExternal ? null : FindDigest(Path.GetFileName(ggufPath))) ?? digest,
                     Size = fi.Length
                 }
             ]
@@ -589,11 +589,12 @@ public sealed class ModelStore
             foreach (var layer in layers)
                 if (layer.ValueKind == JsonValueKind.Object && layer.TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String) names.Add(digest.GetString());
         }
-        return names
-            .Where(n => n.Length >= 64 && n[^64..].All(char.IsAsciiHexDigit)) // The digest has no "sha256:" if the model was created from another model of the store.
-            .Select(n => GetBlobPath(PrimaryRoot, "sha256:" + n[^64..].ToLowerInvariant()))
-            .Distinct().ToList();
+        return names.Select(FindDigest).Where(d => d != null).Select(d => GetBlobPath(PrimaryRoot, d)).Distinct().ToList();
     }
+
+    /// <summary>The digest in the name of a blob or in a manifest, where earlier versions wrote it without "sha256:". Null if the text has none.</summary>
+    private static string FindDigest(string name) =>
+        name.Length >= 64 && name[^64..].All(char.IsAsciiHexDigit) ? "sha256:" + name[^64..].ToLowerInvariant() : null;
 
     public static (string Family, string ParameterSize, string QuantizationLevel) ProbeGgufDetails(string ggufPath)
     {
@@ -693,6 +694,7 @@ public sealed class ModelStore
             {
                 var mediaType = layer.TryGetProperty("mediaType", out var mt) ? mt.GetString() ?? "" : "";
                 var layerDigest = layer.TryGetProperty("digest", out var dg) ? dg.GetString() ?? "" : "";
+                layerDigest = FindDigest(layerDigest) ?? layerDigest;
                 var layerSize = layer.TryGetProperty("size", out var szEl) && szEl.TryGetInt64(out var lsz) ? lsz : 0;
 
                 if (mediaType == MediaTypeModel && string.IsNullOrEmpty(modelPath) && !string.IsNullOrEmpty(layerDigest))
