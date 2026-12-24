@@ -26,6 +26,8 @@ internal sealed class GbnfSharedStacks(GbnfGrammar grammar)
     /// <summary>True when a tail had no space. After that, only a copy can be used.</summary>
     public bool IsFull { get; private set; }
 
+    public int TailCount => _tails.StackCount;
+
     public bool IsHalfFull => IsFull || _tails.StackCount > StackArena.MaxStacks / 2 || _tails.FrameCount > StackArena.MaxFrames / 2;
 
     /// <summary>A new object that has only the tails of <paramref name="stacks"/>. The numbers in this set change to those of the new object.</summary>
@@ -58,20 +60,23 @@ internal sealed class GbnfSharedStacks(GbnfGrammar grammar)
         return copy;
     }
 
-    /// <summary>Write the set at the start of a text to <paramref name="result"/>. Returns false when this needs too much memory.</summary>
-    public bool TryStart(StackArena result)
+    // Each of the next methods returns false when it needs too much memory, or more work than is left. The work is the number of the positions that it examines.
+
+    /// <summary>Write the set at the start of a text to <paramref name="result"/>.</summary>
+    public bool TryStart(StackArena result, ref long workLeft)
     {
         _seen.Clear();
         _pairs.Add(EndOfText);
         if (!TryAddTail(out var tail)) return false;
         foreach (var alternative in grammar.RuleAlts[grammar.RootRuleId]) _seen.TryPush([tail, alternative]);
-        return TryExpand(result);
+        return TryExpand(result, ref workLeft);
     }
 
-    /// <summary>Write the set of <paramref name="stacks"/>, which do not have shared parts, to <paramref name="result"/>. Returns false when this needs too much memory.</summary>
-    public bool TryShare(StackArena stacks, StackArena result)
+    /// <summary>Write the set of <paramref name="stacks"/>, which do not have shared parts, to <paramref name="result"/>.</summary>
+    public bool TryShare(StackArena stacks, StackArena result, ref long workLeft)
     {
         result.Clear();
+        workLeft -= stacks.FrameCount;
         // A tree of the stacks from their tops to their bottoms. Each branch is a pair of the branch above it, which has a lower number, and a frame.
         var tree = _seen;
         tree.Clear();
@@ -103,9 +108,10 @@ internal sealed class GbnfSharedStacks(GbnfGrammar grammar)
         return true;
     }
 
-    /// <summary>Write the set that follows from <paramref name="stacks"/> with one more character to <paramref name="result"/>. Returns false when this needs too much memory.</summary>
-    public bool TryStep(StackArena stacks, StackArena result, uint character)
+    /// <summary>Write the set that follows from <paramref name="stacks"/> with one more character to <paramref name="result"/>.</summary>
+    public bool TryStep(StackArena stacks, StackArena result, uint character, ref long workLeft)
     {
+        workLeft -= stacks.StackCount;
         _seen.Clear();
         for (var i = 0; i < stacks.StackCount; i++)
         {
@@ -114,11 +120,11 @@ internal sealed class GbnfSharedStacks(GbnfGrammar grammar)
             ref readonly var info = ref grammar.CharClasses[position];
             if (MatchesCharClassFast(grammar.Elements, position, in info, character)) _seen.TryPush([tail, info.NextOffset]);
         }
-        return TryExpand(result);
+        return TryExpand(result, ref workLeft);
     }
 
     /// <summary>Write the set that follows from the pairs of _seen without a character to <paramref name="result"/>. Each of its positions is a terminal.</summary>
-    private bool TryExpand(StackArena result)
+    private bool TryExpand(StackArena result, ref long workLeft)
     {
         var elements = grammar.Elements;
         result.Clear();
@@ -131,16 +137,19 @@ internal sealed class GbnfSharedStacks(GbnfGrammar grammar)
                 // The rules follow in an order in which a rule only refers to later rules before it reads a character. So all references to the next rule are known now.
                 if (!_calls.TryPeek(out _, out var call)) return true;
                 while (_calls.TryPeek(out _, out var other) && other == call) _pairs.Add(_calls.Dequeue());
+                workLeft -= _pairs.Count;
                 if (!TryAddTail(out var newTail)) return false;
                 foreach (var alternative in grammar.RuleAlts[(int)call]) _seen.TryPush([newTail, alternative]);
             }
-            if (!_seen.HasRoom(1, 2)) return false;
+            if (!_seen.HasRoom(1, 2) || --workLeft < 0) return false;
 
             var (tail, position) = (_seen.Frames[2 * i], _seen.Frames[2 * i + 1]);
             var (type, value) = elements[position];
             if (type is ElementType.End or ElementType.Alt)
             {
-                foreach (var pair in Pairs(tail))
+                var pairs = Pairs(tail);
+                workLeft -= pairs.Length;
+                foreach (var pair in pairs)
                 {
                     if (pair == EndOfText) result.TryPush([]);
                     else _seen.TryPush([(int)pair, (int)(pair >> 32)]);

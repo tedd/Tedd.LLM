@@ -173,7 +173,7 @@ public sealed partial class GbnfState
     /// <summary>Add the accepted tokens of [start, end). All of them start with the <paramref name="depth"/> bytes that lead to <paramref name="node"/>.</summary>
     private bool Walk(GrammarTokenIndex index, int start, int end, int depth, Node node, Span<int> ids, ref int count)
     {
-        if (node == TooLarge || _spareFrames > MaxNodeFrames) return false;
+        if (node == TooLarge || _spareFrames > MaxNodeFrames || _workLeft < _workLimit / 2) return false; // The other half of the work is for the tests of single tokens.
         // As in CanAcceptUtf8, the first-character map alone decides for a token of one byte.
         if (start == end || (node.Stacks.StackCount == 0 && depth > 1)) return true;
         for (; start < end && index.ByteAt(start, depth) < 0; start++)
@@ -276,13 +276,18 @@ public sealed partial class GbnfState
     {
         if (_sharedStacks.IsFull) ClearNodes();
         var copy = Clone();
+        copy._workLeft = _workLeft - _sharedStacks.TailCount;
         try
         {
-            copy.AcceptUtf8(utf8);
+            copy.AcceptBytes(utf8);
         }
-        catch (FormatException)
+        catch (FormatException) when (copy._workLeft >= 0)
         {
             return true;
+        }
+        finally
+        {
+            _workLeft = copy._workLeft;
         }
         return copy._pendingUtf8Needed > 0 ? copy._acceptsNonAscii : copy._cur.StackCount > 0;
     }
@@ -302,6 +307,7 @@ public sealed partial class GbnfState
         _spareFrames = 0;
         _node = null;
         _spareNodes.Clear();
+        _workLeft -= _sharedStacks?.TailCount ?? 0;
         _sharedStacks = _isShared ? _sharedStacks.Copy(_cur) : null;
     }
 
@@ -313,7 +319,7 @@ public sealed partial class GbnfState
         if (entry >= 0 && node.Next?[entry] is { } known) return known;
 
         Node next;
-        if (node.IsShared) next = _sharedStacks.TryStep(node.Stacks, _probeA, character) ? Intern(_probeA, isShared: true) : TooLarge;
+        if (node.IsShared) next = _sharedStacks.TryStep(node.Stacks, _probeA, character, ref _workLeft) ? Intern(_probeA, isShared: true) : TooLarge;
         else if (node.Shared == null && StepCodepointArena(node.Stacks, _probeA, character)) next = Intern(_probeA, isShared: false);
         else next = Step(node.Shared ??= Share(node), character);
 
@@ -332,7 +338,7 @@ public sealed partial class GbnfState
     private Node Share(Node node)
     {
         _sharedStacks ??= new GbnfSharedStacks(_grammar);
-        return _sharedStacks.TryShare(node.Stacks, _probeA) ? Intern(_probeA, isShared: true) : TooLarge;
+        return _sharedStacks.TryShare(node.Stacks, _probeA, ref _workLeft) ? Intern(_probeA, isShared: true) : TooLarge;
     }
 
     private Node Intern(StackArena stacks, bool isShared)

@@ -390,6 +390,51 @@ public sealed class GrammarRecursionTests
     }
 
     [Fact]
+    public void TheTimeForOneChoiceOfATokenIsLimited()
+    {
+        var copies = string.Join(" | ", "ABCDEFGH".Select(c => $"([a-z]?){{0,2000}} \"{c}\""));
+        var state = GbnfGrammar.Parse("root ::= [a-z] root \"1\" | copies \"1\"\ncopies ::= " + copies).CreateState();
+        string[] texts = [.. from a in "abcdefghij" from b in "abcdefghij" select $"{a}{b}"];
+        var index = CreateIndex([.. texts.Select(Encoding.UTF8.GetBytes)]);
+        Assert.Equal(texts.Length, state.EnumerateTokens(index, new int[texts.Length]));
+
+        // With less time, the enumeration gives up, and then the tests of single tokens.
+        state = state.Clone();
+        state.WorkLimit = 1 << 21;
+        Assert.Equal(-1, state.EnumerateTokens(index, new int[texts.Length]));
+        var tests = 0;
+        bool Test() => state.CanAcceptUtf8(Encoding.UTF8.GetBytes(texts[tests++]));
+        Assert.True(Test());
+        Assert.Contains("too much time", Assert.Throws<FormatException>(() => { while (tests < texts.Length) Assert.True(Test()); }).Message);
+        Assert.InRange(tests, 2, texts.Length - 1);
+        Assert.True(state.CanAcceptUtf8("a"u8)); // This needs no step.
+
+        // The next choice has its own limit, and so has the acceptance of one token.
+        state.AcceptUtf8("a"u8);
+        Assert.True(state.CanAcceptUtf8("ab"u8));
+        Assert.False(state.CanAcceptUtf8("a1"u8));
+        Assert.Contains("too much time", Assert.Throws<FormatException>(() => state.AcceptUtf8(Encoding.UTF8.GetBytes(Repeat("a", 100)))).Message);
+        state.Reset();
+        Assert.True(state.CanAcceptUtf8("ab"u8));
+        Assert.Equal(1 << 21, state.Clone().WorkLimit);
+    }
+
+    [Fact]
+    public void TheLimitOfTheTimeIsNotForUsualGrammars()
+    {
+        var state = GbnfGrammar.Parse(Json).CreateState();
+        state.WorkLimit = GbnfState.MaxWork / 1000;
+        var text = Encoding.UTF8.GetBytes("{\"a\": [" + string.Join(", ", Enumerable.Repeat("{\"b\": 1.5e3, \"c\": null}", 200)) + "]}");
+        for (var i = 0; i < text.Length; i += 3)
+        {
+            var next = text.AsSpan(i, Math.Min(3, text.Length - i));
+            for (var length = 1; length <= next.Length; length++) Assert.True(state.CanAcceptUtf8(next[..length]));
+            state.AcceptUtf8(next);
+        }
+        Assert.True(state.CanTerminate);
+    }
+
+    [Fact]
     public void AnUnknownRuleIsNamed() =>
         Assert.Contains("'missing'", Assert.Throws<FormatException>(() => GbnfGrammar.Parse("root ::= \"a\" missing")).Message);
 }

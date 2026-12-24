@@ -131,7 +131,8 @@ public sealed class GbnfGrammar
         if (!RuleAlts[rootRuleId].All(alt => GbnfState.ExpandStackStatic(elements, RuleAlts, [alt], rootStacks, work, visited)))
         {
             RootSharedStacks = new GbnfSharedStacks(this);
-            if (!RootSharedStacks.TryStart(rootStacks)) throw GbnfState.StackArena.TooAmbiguous();
+            var workLeft = GbnfState.MaxWork;
+            if (!RootSharedStacks.TryStart(rootStacks, ref workLeft)) throw GbnfState.StackArena.TooAmbiguous(workLeft < 0 ? "time" : "memory");
         }
         GbnfState.ComputeFirstCharMaskStatic(CharClasses, rootStacks, out RootAsciiLo, out RootAsciiHi, out RootAcceptsNonAscii, out RootAcceptsEnd);
         RootStacks = rootStacks;
@@ -598,7 +599,7 @@ public sealed class GbnfGrammar
 
 /// <summary>
 /// Mutable incremental grammar acceptance state supporting zero-allocation token probing, cloning, and reset. <see cref="AcceptUtf8"/> gives a <see cref="FormatException"/>
-/// for a text that needs too much memory. A test of a token never does.
+/// for a text that needs too much memory or time. A test of a token does this only when all tests since the last accepted text need too much time.
 /// </summary>
 public sealed partial class GbnfState
 {
@@ -691,8 +692,8 @@ public sealed partial class GbnfState
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool HasRoom(int stacks, int length, int maxStacks = MaxStacks) => StackCount + stacks <= maxStacks && FrameCount + (long)stacks * length <= MaxFrames;
 
-        public static FormatException TooAmbiguous() =>
-            new("The GBNF grammar needs too much memory, because too many alternatives are possible at one position of the text.");
+        public static FormatException TooAmbiguous(string resource = "memory") =>
+            new($"The GBNF grammar needs too much {resource}, because too many alternatives are possible at one position of the text.");
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushRaw(ReadOnlySpan<int> frames)
@@ -847,6 +848,12 @@ public sealed partial class GbnfState
     /// </summary>
     private const int FewStacks = 512;
 
+    /// <summary>
+    /// The number of positions that the tests for one choice of a token can examine, and again the acceptance of this token. Each needs 10 to 100 ns, so a request cannot use a thread for
+    /// minutes. The sample grammars of llama.cpp need less than a hundredth of this, also when all tokens are tested.
+    /// </summary>
+    internal const long MaxWork = 1L << 26;
+
     private readonly GbnfGrammar _grammar;
     private StackArena _cur;
     private bool _isShared; // _cur has the form of GbnfSharedStacks. This stays until the next reset
@@ -860,6 +867,14 @@ public sealed partial class GbnfState
     private bool _acceptsEnd;
     private int _pendingUtf8Needed;
     private uint _pendingUtf8Codepoint;
+    private long _workLimit = MaxWork;
+    private long _workLeft = MaxWork; // Negative when the limit is exceeded
+
+    internal long WorkLimit
+    {
+        get => _workLimit;
+        set => _workLeft = _workLimit = value;
+    }
 
     internal GbnfState(GbnfGrammar grammar)
     {
@@ -896,7 +911,8 @@ public sealed partial class GbnfState
     internal bool AcceptsNonAscii => _acceptsNonAscii;
 
     /// <summary>Clone this grammar state for an independent concurrent batch slot without reparsing GBNF.</summary>
-    public GbnfState Clone() => new(_grammar, _cur, _isShared ? _sharedStacks : null, _asciiLo, _asciiHi, _acceptsNonAscii, _acceptsEnd, _pendingUtf8Needed, _pendingUtf8Codepoint);
+    public GbnfState Clone() =>
+        new(_grammar, _cur, _isShared ? _sharedStacks : null, _asciiLo, _asciiHi, _acceptsNonAscii, _acceptsEnd, _pendingUtf8Needed, _pendingUtf8Codepoint) { WorkLimit = _workLimit };
 
     /// <summary>Reset grammar state back to the root rule in O(1) via pre-expanded grammar cache.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -909,6 +925,7 @@ public sealed partial class GbnfState
         _acceptsEnd = _grammar.RootAcceptsEnd;
         _pendingUtf8Needed = 0;
         _pendingUtf8Codepoint = 0;
+        _workLeft = _workLimit;
     }
 
     /// <summary>Copy the stacks of the grammar or of another state. When they have shared parts, these are in <paramref name="shared"/>. Otherwise it is null.</summary>
@@ -926,6 +943,7 @@ public sealed partial class GbnfState
     /// Test whether appending raw UTF-8 token bytes <paramref name="utf8"/> keeps at least one valid grammar path alive. The result is also true for a token that
     /// <see cref="AcceptUtf8"/> rejects because it needs too much memory, so that only the choice of this token ends the text.
     /// </summary>
+    /// <exception cref="FormatException">The tests since the last accepted text need too much time.</exception>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool CanAcceptUtf8(ReadOnlySpan<byte> utf8)
     {
@@ -945,6 +963,7 @@ public sealed partial class GbnfState
                 return true;
         }
 
+        if (_workLeft < 0) throw StackArena.TooAmbiguous("time");
         if (!_isShared && _node?.Shared == null && TestEachStack(utf8) is { } accepted) return accepted;
         return TestNodes(utf8) ?? TestByAcceptance(utf8);
     }
@@ -997,8 +1016,15 @@ public sealed partial class GbnfState
     }
 
     /// <summary>Advance this grammar state by consuming raw UTF-8 bytes <paramref name="utf8"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void AcceptUtf8(ReadOnlySpan<byte> utf8)
+    {
+        _workLeft = _workLimit;
+        AcceptBytes(utf8);
+        _workLeft = _workLimit;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void AcceptBytes(ReadOnlySpan<byte> utf8)
     {
         var len = utf8.Length;
         if (len == 0) return;
@@ -1033,7 +1059,7 @@ public sealed partial class GbnfState
         {
             // The earlier states need the space.
             ClearNodes();
-            if (!TryStepShared(cp)) throw StackArena.TooAmbiguous();
+            if (!TryStepShared(cp)) throw StackArena.TooAmbiguous(_workLeft < 0 ? "time" : "memory");
         }
         (_cur, _probeA) = (_probeA, _cur);
     }
@@ -1044,11 +1070,11 @@ public sealed partial class GbnfState
         if (!_isShared)
         {
             _sharedStacks ??= new GbnfSharedStacks(_grammar);
-            if (!_sharedStacks.TryShare(_cur, _probeA)) return false;
+            if (!_sharedStacks.TryShare(_cur, _probeA, ref _workLeft)) return false;
             (_cur, _probeA) = (_probeA, _cur);
             _isShared = true;
         }
-        return _sharedStacks.TryStep(_cur, _probeA, cp);
+        return _sharedStacks.TryStep(_cur, _probeA, cp, ref _workLeft);
     }
 
     /// <summary>Write the stacks of <paramref name="src"/> after one more character to <paramref name="dst"/>. Returns false when these are too many.</summary>
@@ -1096,6 +1122,7 @@ public sealed partial class GbnfState
                 if (!ExpandStackStatic(elements, ruleAlts, big, dst, work, visited)) return false;
             }
         }
+        _workLeft -= count + visited.StackCount + dst.StackCount;
         return true;
     }
 
