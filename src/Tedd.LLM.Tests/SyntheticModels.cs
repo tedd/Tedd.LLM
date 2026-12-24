@@ -70,6 +70,7 @@ public sealed partial class ArchitectureAndVulkanParityTests
         var embd = wide ? 256 : arch == "qwen35" ? 128 : 64;
         var ff = wide ? 512 : arch == "qwen35" ? 256 : 128;
         if (repeats != 1 && arch == "gemma4") throw new ArgumentException("The shared KV layers of gemma4 have a fixed pattern.", nameof(repeats));
+        var isDraft = arch == "gemma4-assistant"; // The draft model for "gemma4" with the same matrixType and vocab
         var nLayers = (arch is "qwen35" or "gemma4" ? 4 : 2) * repeats;
         var heads = arch == "qwen35" && !wide ? 2 : 4;
         var kvHeads = arch == "qwen35" && !wide ? 1 : 2;
@@ -101,6 +102,8 @@ public sealed partial class ArchitectureAndVulkanParityTests
             var data = new float[count];
             if (name.EndsWith("norm.weight", StringComparison.Ordinal))
                 for (var i = 0; i < count; i++) data[i] = (float)(0.8 + rng.NextDouble() * 0.4);
+            else if (name == "rope_freqs.weight")
+                for (var i = 0; i < count; i++) data[i] = 1f + i;
             else if (name.EndsWith("ssm_a", StringComparison.Ordinal))
                 for (var i = 0; i < count; i++) data[i] = (float)(-0.2 - rng.NextDouble() * 0.6);
             else if (name.EndsWith("layer_output_scale.weight", StringComparison.Ordinal))
@@ -112,6 +115,13 @@ public sealed partial class ArchitectureAndVulkanParityTests
 
         AddT("token_embd.weight", 0.3f, embd, vocab);
         AddT("output_norm.weight", 1.0f, embd);
+
+        if (isDraft)
+        {
+            AddT("nextn.pre_projection.weight", 0.2f, 2 * embd, embd);
+            AddT("nextn.post_projection.weight", 0.2f, embd, embd);
+            AddT("rope_freqs.weight", 1.0f, headDim / 2);
+        }
 
         if (arch == "gemma4")
         {
@@ -153,7 +163,7 @@ public sealed partial class ArchitectureAndVulkanParityTests
             {
                 var qOut = arch == "qwen35" ? 2 * heads * headDim : heads * headDim;
                 AddT(p + "attn_q.weight", 0.2f, embd, qOut);
-                var isGemmaShared = arch == "gemma4" && il >= 2;
+                var isGemmaShared = isDraft || (arch == "gemma4" && il >= 2);
                 if (!isGemmaShared)
                 {
                     AddT(p + "attn_k.weight", 0.2f, embd, kvHeads * headDim);
@@ -167,19 +177,22 @@ public sealed partial class ArchitectureAndVulkanParityTests
                     AddT(p + "attn_k.bias", 0.1f, kvHeads * headDim);
                     AddT(p + "attn_v.bias", 0.1f, kvHeads * headDim);
                 }
-                if (arch is "qwen3" or "qwen35" or "gemma4")
+                if (arch is "qwen3" or "qwen35" or "gemma4" || isDraft)
                 {
                     AddT(p + "attn_q_norm.weight", 1.0f, headDim);
                     if (!isGemmaShared) AddT(p + "attn_k_norm.weight", 1.0f, headDim);
                 }
-                if (arch == "gemma4")
+                if (arch == "gemma4" || isDraft)
                 {
                     AddT(p + "post_attention_norm.weight", 1.0f, embd);
                     AddT(p + "ffn_norm.weight", 1.0f, embd);
                     AddT(p + "post_ffw_norm.weight", 1.0f, embd);
-                    AddT(p + "inp_gate.weight", 0.2f, embd, 16);
-                    AddT(p + "proj.weight", 0.2f, 16, embd);
-                    AddT(p + "post_norm.weight", 1.0f, embd);
+                    if (!isDraft)
+                    {
+                        AddT(p + "inp_gate.weight", 0.2f, embd, 16);
+                        AddT(p + "proj.weight", 0.2f, 16, embd);
+                        AddT(p + "post_norm.weight", 1.0f, embd);
+                    }
                     AddT(p + "layer_output_scale.weight", 1.0f, 1);
                 }
                 else if (arch == "qwen35")
@@ -236,6 +249,11 @@ public sealed partial class ArchitectureAndVulkanParityTests
         else if (arch == "lfm2")
         {
             KvU32("lfm2.shortconv.l_cache", 3);
+        }
+        else if (isDraft)
+        {
+            KvU32($"{arch}.attention.sliding_window", 4);
+            KvBoolArr($"{arch}.attention.sliding_window_pattern", [true, false]);
         }
         else if (arch == "gemma4")
         {

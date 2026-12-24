@@ -2,7 +2,6 @@
 // Responsibilities: map named GGUF tensors into typed layer structures for all six architectures with zero weight copying on CPU.
 // Design intent: clean lifetime owner replacing LLamaWeights; supports both CPU-only and partial/full Vulkan GPU offload.
 using Tedd.LLM.Kernels;
-using System.Runtime.InteropServices;
 using Tedd.LLM.Gguf;
 using Tedd.LLM.Tokenizer;
 
@@ -104,6 +103,8 @@ public sealed class LlmWeights : IDisposable
         var gguf = GgufFile.Open(path);
         try
         {
+            if (LlmHyperParams.ReadArchitecture(gguf).Kind == LlmArchitectureKind.Gemma4Assistant)
+                throw new NotSupportedException("This file has the draft model of a Gemma 4 model. It cannot run alone: load it with Gemma4DraftModel.Load for the weights of that model.");
             var tokenizer = LlmTokenizer.FromGguf(gguf);
             var hparams = LlmHyperParams.FromGguf(gguf, tokenizer.VocabSize);
 
@@ -176,12 +177,12 @@ public sealed class LlmWeights : IDisposable
     }
 
     private readonly object _interleaveLock = new();
-    private readonly List<GgufTensorInfo> _interleaved = [];
-    private unsafe byte* _interleavedMemory;
+    private InterleavedWeights _interleaved;
     private bool _interleaveDone;
+    private WeightSequence _sequence;
 
     /// <summary>Bytes of private memory that the interleaved copies use.</summary>
-    internal long InterleavedBytes { get; private set; }
+    internal long InterleavedBytes => _interleaved?.Bytes ?? 0;
 
     /// <summary>The source of a small approximation of <see cref="OutputWeight"/>, or null if the matrix is not suitable or has no interleaved copy.</summary>
     internal OutputSketchSource OutputSketches { get; private set; }
@@ -190,7 +191,7 @@ public sealed class LlmWeights : IDisposable
     /// Copy the projection matrices into the layout of the single-token CPU kernels. The copies need private memory of about the size of the matrices.
     /// The GGUF rows stay mapped for the embedding lookup. If memory is insufficient, all matrices keep only their GGUF rows.
     /// </summary>
-    internal unsafe void InterleaveForDecode(int threads)
+    internal void InterleaveForDecode(int threads)
     {
         lock (_interleaveLock)
         {
@@ -198,62 +199,18 @@ public sealed class LlmWeights : IDisposable
             _interleaveDone = true;
 
             List<GgufTensorInfo> tensors = [];
-            void Add(params ReadOnlySpan<GgufTensorInfo> candidates)
-            {
-                foreach (var t in candidates)
-                    if (t != null && t.Ne2 == 1 && t.Ne3 == 1 && InterleavedMatVec.Supports(t.Type, t.Ne0, t.Ne1) && !tensors.Contains(t))
-                        tensors.Add(t);
-            }
             foreach (var l in Layers)
-                Add(l.AttnQ, l.AttnK, l.AttnV, l.AttnO, l.FfnGate, l.FfnUp, l.FfnDown,
+                tensors.AddRange([l.AttnQ, l.AttnK, l.AttnV, l.AttnO, l.FfnGate, l.FfnUp, l.FfnDown,
                     l.SsmQkv, l.SsmGate, l.SsmAlpha, l.SsmBeta, l.SsmOut,
-                    l.ShortConvInProj, l.ShortConvOutProj, l.PleInpGate, l.PleProj);
-            Add(OutputWeight, PerLayerModelProj);
-            if (tensors.Count == 0) return;
-
-            // One allocation and one dispatch for all tensors: the page faults of the copy then occur in parallel, in blocks of successive pages.
-            var tasks = new InterleaveTask[tensors.Count];
-            long bytes = 0;
-            var units = 0;
-            for (var i = 0; i < tasks.Length; i++)
-            {
-                var t = tensors[i];
-                var k = checked((int)t.Ne0);
-                var panelBytes = InterleavedMatVec.PanelBytes(t.Type, k);
-                var panels = checked((int)(t.Ne1 / InterleavedMatVec.Rows));
-                var unitPanels = (int)Math.Clamp(InterleaveUnitBytes / panelBytes, 1, panels);
-                tasks[i] = new InterleaveTask
-                {
-                    Type = t.Type, Source = t.DataPointer, TargetOffset = bytes, RowBytes = t.RowBytes, PanelBytes = panelBytes, K = k,
-                    Panels = panels, UnitPanels = unitPanels, FirstUnit = units
-                };
-                units += (panels + unitPanels - 1) / unitPanels;
-                bytes += (panels * panelBytes + 4095) & ~4095L;
-            }
-
-            byte* memory;
-            try { memory = (byte*)NativeMemory.AlignedAlloc(checked((nuint)bytes), 4096); }
-            catch (OutOfMemoryException) { return; } // All matrices use the GGUF rows.
-            fixed (InterleaveTask* first = tasks)
-            {
-                var job = new InterleaveJob { Tasks = first, TaskCount = tasks.Length, Units = units, Memory = memory };
-                CpuWorkerPool.Shared.Run(Math.Clamp(units, 1, Math.Max(1, threads)), &InterleaveWorker, &job, workSharing: true);
-            }
-            for (var i = 0; i < tasks.Length; i++)
-            {
-                tensors[i].InterleavedRowBytes = tasks[i].PanelBytes / InterleavedMatVec.Rows;
-                tensors[i].Interleaved = memory + tasks[i].TargetOffset;
-            }
-            _interleavedMemory = memory;
-            _interleaved.AddRange(tensors);
-            InterleavedBytes = bytes;
+                    l.ShortConvInProj, l.ShortConvOutProj, l.PleInpGate, l.PleProj]);
+            tensors.AddRange([OutputWeight, PerLayerModelProj]);
+            _interleaved = InterleavedWeights.TryCreate(tensors, threads);
+            if (_interleaved == null) return;
             if (OutputWeight.Ne1 == Params.VocabSize && OutputSketch.Supports(OutputWeight)) OutputSketches = new OutputSketchSource(OutputWeight);
             _sequence = DecodeSequence();
             _sequence.Link();
         }
     }
-
-    private WeightSequence _sequence;
 
     /// <summary>Number of dispatches of a decode step that read weights, without the output layer.</summary>
     internal int DecodeDispatches => _sequence?.Count ?? 0;
@@ -286,48 +243,7 @@ public sealed class LlmWeights : IDisposable
         return sequence;
     }
 
-    private const long InterleaveUnitBytes = 256 * 1024;
-
-    private unsafe struct InterleaveTask
-    {
-        public GgmlType Type;
-        public byte* Source;
-        public long TargetOffset;
-        public long RowBytes;
-        public long PanelBytes;
-        public int K;
-        public int Panels;
-        public int UnitPanels;
-        public int FirstUnit;
-    }
-
-    private unsafe struct InterleaveJob
-    {
-        public InterleaveTask* Tasks;
-        public int TaskCount;
-        public int Units;
-        public byte* Memory;
-        public int NextUnit;
-    }
-
-    private static unsafe void InterleaveWorker(int tid, int nThreads, void* state)
-    {
-        ref var job = ref *(InterleaveJob*)state;
-        var i = 0;
-        while (true)
-        {
-            var unit = Interlocked.Increment(ref job.NextUnit) - 1;
-            if (unit >= job.Units) return;
-            // The units of one worker only increase.
-            while (i + 1 < job.TaskCount && job.Tasks[i + 1].FirstUnit <= unit) i++;
-            ref var t = ref job.Tasks[i];
-            var p = (unit - t.FirstUnit) * t.UnitPanels;
-            for (var end = Math.Min(t.Panels, p + t.UnitPanels); p < end; p++)
-                InterleavedMatVec.Interleave(t.Type, t.Source + p * InterleavedMatVec.Rows * t.RowBytes, t.RowBytes, t.K, job.Memory + t.TargetOffset + p * t.PanelBytes);
-        }
-    }
-
-    public unsafe void Dispose()
+    public void Dispose()
     {
         lock (_interleaveLock)
         {
@@ -336,11 +252,8 @@ public sealed class LlmWeights : IDisposable
             _sequence?.Dispose(); // Workers can still load weights for a next step.
             OutputSketches?.Dispose(); // Its build reads the rows of the file.
             OutputSketches = null;
-            foreach (var tensor in _interleaved) tensor.Interleaved = null;
-            _interleaved.Clear();
-            CpuWorkerPool.Shared.WaitForLateWorkers();
-            NativeMemory.AlignedFree(_interleavedMemory);
-            _interleavedMemory = null;
+            CpuWorkerPool.Shared.WaitForLateWorkers(); // They read the copies or the rows of the file.
+            _interleaved?.Dispose();
         }
         File.Dispose();
     }

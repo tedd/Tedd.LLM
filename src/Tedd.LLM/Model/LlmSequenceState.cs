@@ -178,6 +178,10 @@ public sealed class LlmSequenceState : IDisposable
     internal Action<int> OnDisposeGpuSlot { get; set; }
     private bool _disposed;
 
+    // Normalized hidden states of successive tokens: those whose logits the last pass calculated. A draft model starts from them.
+    private float[] _hidden = [];
+    private int _hiddenStart, _hiddenCount;
+
     public LlmSequenceState(LlmHyperParams hparams, int maxContextTokens, int initialCapacity = 256)
         : this(hparams, maxContextTokens, KvCacheType.F32, initialCapacity)
     {
@@ -216,6 +220,25 @@ public sealed class LlmSequenceState : IDisposable
         KvLayers = kvLayers;
         ConvStates = convStates;
         SsmStates = ssmStates;
+    }
+
+    /// <summary>Copy the hidden states of the tokens from position <paramref name="start"/> on. An empty list removes the states of an earlier pass.</summary>
+    internal void KeepHidden(int start, ReadOnlySpan<float> states)
+    {
+        if (_hidden.Length < states.Length) _hidden = new float[states.Length];
+        states.CopyTo(_hidden);
+        _hiddenStart = start;
+        _hiddenCount = states.Length / Params.EmbeddingLength;
+    }
+
+    /// <summary>The normalized hidden state of the last token, or an empty list if the last pass did not calculate it.</summary>
+    internal ReadOnlySpan<float> LastHidden
+    {
+        get
+        {
+            var row = TokenCount - 1 - _hiddenStart;
+            return (uint)row < (uint)_hiddenCount ? _hidden.AsSpan(row * Params.EmbeddingLength, Params.EmbeddingLength) : default;
+        }
     }
 
     public void EnsureKvCapacity(int requiredTokens)

@@ -46,6 +46,12 @@ public sealed class LlmEngineOptions
     /// </summary>
     public bool RepackWeights { get; init; } = true;
 
+    /// <summary>
+    /// Optional draft model, which must be loaded for the weights of the engine. <see cref="SpeculativeDecoder"/> uses it. The caller keeps ownership, and must not use it
+    /// with a second engine at the same time. The GPU backend does not use it.
+    /// </summary>
+    public Gemma4DraftModel DraftModel { get; init; }
+
     /// <summary>Compatibility preset. It supplies defaults only; an explicit option such as <see cref="KvCacheType"/> has priority.</summary>
     public LlmCompatibility Compatibility { get; init; }
 

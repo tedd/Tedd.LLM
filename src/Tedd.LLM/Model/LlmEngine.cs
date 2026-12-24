@@ -54,6 +54,9 @@ public sealed unsafe class LlmEngine : IDisposable
     public int MaxContextTokens => _maxContextTokens;
     public bool IsGpuActive => _gpu != null && _gpu.SupportsSequenceOffload;
 
+    /// <summary>The draft model of <see cref="LlmEngineOptions.DraftModel"/>. Null if there is none, or if the GPU backend is active.</summary>
+    public Gemma4DraftModel DraftModel { get; }
+
     /// <summary>KV cache element type of new sequences. The Vulkan backend always uses <see cref="Model.KvCacheType.F32"/>.</summary>
     public KvCacheType KvCacheType => IsGpuActive ? Model.KvCacheType.F32 : _kvCacheType;
 
@@ -87,6 +90,9 @@ public sealed unsafe class LlmEngine : IDisposable
         : this(weights, (options ?? throw new ArgumentNullException(nameof(options))).MaxContextTokens, options.DecodeThreads, options.BatchThreads, options.GpuBackend, options.RepackWeights)
     {
         _kvCacheType = options.EffectiveKvCacheType;
+        if (options.DraftModel == null) return;
+        if (!ReferenceEquals(options.DraftModel.Target, weights)) throw new ArgumentException("The draft model was loaded for other weights.", nameof(options));
+        if (!IsGpuActive) DraftModel = options.DraftModel;
     }
 
     /// <summary>Create a new empty sequence state (attached to a GPU slot if Vulkan full offload is active).</summary>
@@ -270,6 +276,17 @@ public sealed unsafe class LlmEngine : IDisposable
         ForwardTokensSelectedLogits(seq, tokens, outLogits, LogitSelection.Only(selected.ToArray()));
     }
 
+    /// <summary>
+    /// Write drafts of the tokens after <paramref name="token"/>, which is not yet a part of <paramref name="seq"/>. See <see cref="Gemma4DraftModel.Draft"/>. The engine
+    /// must have a <see cref="DraftModel"/>.
+    /// </summary>
+    internal int Draft(LlmSequenceState seq, int token, ReadOnlySpan<int> accepted, Span<int> drafts, float limit, out int steps, out float expected)
+    {
+        CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
+        try { return DraftModel.Draft(seq, token, accepted, drafts, limit, _decodeThreads, out steps, out expected); }
+        finally { CpuWorkerPool.Shared.EndBurst(); }
+    }
+
     /// <summary>Longest batch of <see cref="ForwardTokensAllLogits(LlmSequenceState, ReadOnlySpan{int}, Span{float})"/>.</summary>
     public const int MaxAllLogitsTokens = PackedGemm.MinTokens - 1;
 
@@ -448,6 +465,7 @@ public sealed unsafe class LlmEngine : IDisposable
             fixed (float* logitsPtr = outLogits)
                 ComputeLogits(tokens[first..], normPtr, logitsPtr, threads, selections);
         }
+        seq.KeepHidden(startPos, DraftModel != null ? new ReadOnlySpan<float>(normPtr, nTok * embd) : default);
         GC.KeepAlive(this); // Its work buffers must stay allocated until the pass is complete.
     }
 
@@ -624,7 +642,10 @@ public sealed unsafe class LlmEngine : IDisposable
         fixed (float* flatPtr = _batchLogits)
             ComputeLogits(tokens[..bCount], normPtr, flatPtr, threads, selections);
         for (var b = 0; b < bCount; b++)
+        {
             Array.Copy(_batchLogits, b * _hp.VocabSize, outLogits[b], 0, _hp.VocabSize);
+            seqs[b].KeepHidden(positions[b], DraftModel != null ? new ReadOnlySpan<float>(normPtr + (long)b * embd, embd) : default);
+        }
         GC.KeepAlive(this); // As in ForwardCpuTokens
     }
 
@@ -1136,7 +1157,7 @@ public sealed unsafe class LlmEngine : IDisposable
         }
     }
 
-    /// <param name="first">Index in the batch of the first token in <paramref name="xPtr"/>.</param>
+    // first: index in the batch of the first token in xPtr.
     private void ApplyGemma4PleLayer(LlmLayerWeights layer, int il, float* xPtr, int first, int nTok, int threads)
     {
         var embd = _hp.EmbeddingLength;

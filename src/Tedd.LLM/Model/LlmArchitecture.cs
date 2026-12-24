@@ -15,6 +15,9 @@ public enum LlmArchitectureKind
     Qwen35,
     Lfm2,
     Gemma4,
+
+    /// <summary>The draft model of Gemma 4, see <see cref="Gemma4DraftModel"/>. It cannot run alone.</summary>
+    Gemma4Assistant,
 }
 
 /// <summary>Validated architectural hyperparameters derived from GGUF metadata.</summary>
@@ -64,11 +67,10 @@ public sealed class LlmHyperParams
     public bool HasOwnKv(int layer) => !IsRecurrentLayer[layer] && KvSourceLayer[layer] < 0 && HeadCountKvPerLayer[layer] > 0;
     public int EffectiveKvLayer(int layer) => KvSourceLayer[layer] >= 0 ? KvSourceLayer[layer] : layer;
 
-    /// <summary>Parse all hyperparameters for the GGUF model's architecture.</summary>
-    public static LlmHyperParams FromGguf(GgufFile gguf, int vocabSize)
+    internal static (string Name, LlmArchitectureKind Kind) ReadArchitecture(GgufFile gguf)
     {
-        var archName = (gguf.GetString("general.architecture") ?? throw new InvalidDataException("GGUF missing general.architecture.")).Trim().ToLowerInvariant();
-        var arch = archName switch
+        var name = (gguf.GetString("general.architecture") ?? throw new InvalidDataException("GGUF missing general.architecture.")).Trim().ToLowerInvariant();
+        return (name, name switch
         {
             "llama" => LlmArchitectureKind.Llama,
             "qwen2" => LlmArchitectureKind.Qwen2,
@@ -76,8 +78,15 @@ public sealed class LlmHyperParams
             "qwen35" => LlmArchitectureKind.Qwen35,
             "lfm2" => LlmArchitectureKind.Lfm2,
             "gemma4" => LlmArchitectureKind.Gemma4,
-            _ => throw new NotSupportedException($"Unsupported GGUF architecture '{archName}'.")
-        };
+            "gemma4-assistant" => LlmArchitectureKind.Gemma4Assistant,
+            _ => throw new NotSupportedException($"Unsupported GGUF architecture '{name}'.")
+        });
+    }
+
+    /// <summary>Parse all hyperparameters for the GGUF model's architecture.</summary>
+    public static LlmHyperParams FromGguf(GgufFile gguf, int vocabSize)
+    {
+        var (archName, arch) = ReadArchitecture(gguf);
 
         string Key(string suffix) => archName + "." + suffix;
 
@@ -104,7 +113,7 @@ public sealed class LlmHyperParams
         var ropeDimSwa = gguf.GetInt(Key("rope.dimension_count_swa"), keyLenSwa > 0 ? keyLenSwa : ropeDim);
 
         var ropeMode = arch == LlmArchitectureKind.Llama ? RopeMode.Normal : RopeMode.NeoX;
-        var attnScale = arch == LlmArchitectureKind.Gemma4 ? 1.0f : 0f;
+        var attnScale = arch is LlmArchitectureKind.Gemma4 or LlmArchitectureKind.Gemma4Assistant ? 1.0f : 0f;
         var softcap = gguf.GetFloat(Key("final_logit_softcapping"), 0f);
         var slidingWindow = gguf.GetInt(Key("attention.sliding_window"), 0);
 
