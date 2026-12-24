@@ -156,6 +156,22 @@ public static unsafe class GgmlQuant
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Bf16ToFp32(ushort b) => BitConverter.Int32BitsToSingle((int)b << 16);
 
+    /// <summary>
+    /// 8 FP16 values as FP32, exact for all values. .NET has no F16C intrinsic: the bits move to the FP32 position (exponent too small by 112), and a multiply
+    /// by 2^112 corrects the exponent. A subnormal value costs about 40 cycles, but weights have few of them (<see cref="InterleavedMatVec.Halves"/> is for scales).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector256<float> Fp16ToFp32(ushort* p)
+    {
+        var h = Avx2.ConvertToVector256Int32((short*)p); // The copies of the sign bit do not pass the mask.
+        var v = Avx.Multiply(Avx2.And(Avx2.ShiftLeftLogical(h, 13), Vector256.Create(0x8FFFE000u).AsInt32()).AsSingle(), Vector256.Create(0x77800000).AsSingle());
+        var maxExponent = Vector256.Create(0x7C00); // Inf and NaN
+        return Avx.Or(v, Avx2.And(Avx2.CompareEqual(Avx2.And(h, maxExponent), maxExponent), Vector256.Create(0x7F800000)).AsSingle());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector256<float> Bf16ToFp32(ushort* p) => Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(p), 16).AsSingle();
+
     /// <summary>Bit-exact AVX2 bulk FP32 -> FP16 conversion (fast-paths normal/zero floats at 8 lanes/iter, falls back to scalar Half for subnormal/overflow/Inf/NaN).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Fp32ToFp16Bulk(float* src, ushort* dst, int n)
@@ -974,49 +990,53 @@ public static unsafe class GgmlQuant
         return sum;
     }
 
-    /// <summary>AVX2+FMA BF16 × F32 dot product (shift-left 16 bits in vector registers).</summary>
+    /// <summary>4x-unrolled AVX2+FMA BF16 × F32 dot product.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static float VecDotBF16(ushort* a, float* b, int n)
     {
         var i = 0;
         var sum = 0f;
-        if (Avx2.IsSupported && Fma.IsSupported && n >= 16)
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 32)
         {
             var acc0 = Vector256<float>.Zero;
             var acc1 = Vector256<float>.Zero;
-            for (; i <= n - 16; i += 16)
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            for (; i <= n - 32; i += 32)
             {
-                var w0 = Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(Sse2.LoadVector128(a + i)), 16).AsSingle();
-                var w1 = Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(Sse2.LoadVector128(a + i + 8)), 16).AsSingle();
-                acc0 = Fma.MultiplyAdd(w0, Avx.LoadVector256(b + i), acc0);
-                acc1 = Fma.MultiplyAdd(w1, Avx.LoadVector256(b + i + 8), acc1);
+                acc0 = Fma.MultiplyAdd(Bf16ToFp32(a + i), Avx.LoadVector256(b + i), acc0);
+                acc1 = Fma.MultiplyAdd(Bf16ToFp32(a + i + 8), Avx.LoadVector256(b + i + 8), acc1);
+                acc2 = Fma.MultiplyAdd(Bf16ToFp32(a + i + 16), Avx.LoadVector256(b + i + 16), acc2);
+                acc3 = Fma.MultiplyAdd(Bf16ToFp32(a + i + 24), Avx.LoadVector256(b + i + 24), acc3);
             }
-            sum = HorizontalSum256(Avx.Add(acc0, acc1));
+            sum = HorizontalSum256(Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3)));
         }
         for (; i < n; i++) sum += Bf16ToFp32(a[i]) * b[i];
         return sum;
     }
 
+    /// <summary>4x-unrolled AVX2+FMA FP16 × F32 dot product.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static float VecDotF16(ushort* a, float* b, int n)
     {
-        var fp16 = Fp16Ptr;
         var i = 0;
         var sum = 0f;
-        if (Avx.IsSupported && Fma.IsSupported && n >= 16)
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 32)
         {
             var acc0 = Vector256<float>.Zero;
             var acc1 = Vector256<float>.Zero;
-            for (; i <= n - 16; i += 16)
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            for (; i <= n - 32; i += 32)
             {
-                var w0 = Vector256.Create(fp16[a[i]], fp16[a[i + 1]], fp16[a[i + 2]], fp16[a[i + 3]], fp16[a[i + 4]], fp16[a[i + 5]], fp16[a[i + 6]], fp16[a[i + 7]]);
-                var w1 = Vector256.Create(fp16[a[i + 8]], fp16[a[i + 9]], fp16[a[i + 10]], fp16[a[i + 11]], fp16[a[i + 12]], fp16[a[i + 13]], fp16[a[i + 14]], fp16[a[i + 15]]);
-                acc0 = Fma.MultiplyAdd(w0, Avx.LoadVector256(b + i), acc0);
-                acc1 = Fma.MultiplyAdd(w1, Avx.LoadVector256(b + i + 8), acc1);
+                acc0 = Fma.MultiplyAdd(Fp16ToFp32(a + i), Avx.LoadVector256(b + i), acc0);
+                acc1 = Fma.MultiplyAdd(Fp16ToFp32(a + i + 8), Avx.LoadVector256(b + i + 8), acc1);
+                acc2 = Fma.MultiplyAdd(Fp16ToFp32(a + i + 16), Avx.LoadVector256(b + i + 16), acc2);
+                acc3 = Fma.MultiplyAdd(Fp16ToFp32(a + i + 24), Avx.LoadVector256(b + i + 24), acc3);
             }
-            sum = HorizontalSum256(Avx.Add(acc0, acc1));
+            sum = HorizontalSum256(Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3)));
         }
-        for (; i < n; i++) sum += fp16[a[i]] * b[i];
+        for (; i < n; i++) sum += Fp16Ptr[a[i]] * b[i];
         return sum;
     }
 

@@ -1,7 +1,9 @@
-// Purpose: row-interleaved quantized GEMM for prefill and batched decode on AVX2+FMA CPUs.
+// Purpose: row-interleaved GEMM for prefill and batched decode on AVX2+FMA CPUs.
 // Responsibilities: quantize the activations, pack 16 weight rows at a time into u8 panels, and run 16-row x 1..4-token micro-kernels for the K-quants, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0.
+// The F32 panels and kernels of the types without quantization are in PackedGemm.Float.cs.
 // Design intent: every SIMD lane belongs to one weight row, so the inner loop has no horizontal reductions (SIMD-09) and stays in int16 for as long as the weight width permits (SIMD-10).
 // Weights are packed just in time into an L1-sized buffer, from the interleaved panels of decode when the tensor has them, else from the GGUF rows.
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -110,7 +112,9 @@ internal static unsafe partial class PackedGemm
 
     internal static bool Supports(GgmlType type, int k) =>
         Avx2.IsSupported && Fma.IsSupported && !CpuTensorOps.UseExactFloat32Dot &&
-        (GgmlTypeInfo.IsKQuant(type) ? k % 256 == 0 : GgmlTypeInfo.IsBlock32(type) && k % 32 == 0);
+        (GgmlTypeInfo.IsKQuant(type) ? k % 256 == 0 : GgmlTypeInfo.IsBlock32(type) ? k % 32 == 0 : GgmlTypeInfo.IsFloat(type));
+
+    private static int BlockColsOf(GgmlType type) => GgmlTypeInfo.IsFloat(type) ? FBlockCols : BlockCols;
 
     // =========================================================================
     // Job dispatch
@@ -133,8 +137,9 @@ internal static unsafe partial class PackedGemm
         public float* X;
         public sbyte* QK, QB;
         public byte* MetaK, MetaB;
+        public float* XF; // Copy of X for float weights: [block of 256 columns][token][column], so that a kernel reads one contiguous range
         public long QStride, MetaKStride, MetaBStride;
-        public long PreparedK, PreparedB, PreparedStride; // Offsets in the private memory of a token, and its size
+        public long PreparedK, PreparedB, PreparedF, PreparedStride; // Offsets in the private memory of a token, and its size
     }
 
     /// <summary>
@@ -148,11 +153,11 @@ internal static unsafe partial class PackedGemm
         ReadOnlySpan<Array> inputs = default)
     {
         if (tokens < MinTokens) return false;
-        bool needK = false, needB = false;
+        bool needK = false, needB = false, needF = false;
         foreach (ref readonly var p in projections)
         {
             if (!Supports(p.Type, k)) return false;
-            if (GgmlTypeInfo.IsKQuant(p.Type)) needK = true; else needB = true;
+            if (GgmlTypeInfo.IsKQuant(p.Type)) needK = true; else if (GgmlTypeInfo.IsFloat(p.Type)) needF = true; else needB = true;
         }
 
         Job job = default;
@@ -181,18 +186,25 @@ internal static unsafe partial class PackedGemm
         job.MetaBStride = (k / 32 * BMetaBytes + 63) & ~63;
         var bytesK = needK ? (job.QStride + job.MetaKStride) * tokens : 0;
         var bytesB = needB ? (job.QStride + job.MetaBStride) * tokens : 0;
+        var bytesF = needF ? (long)(k + FBlockCols - 1) / FBlockCols * FBlockCols * sizeof(float) * tokens : 0;
         job.PreparedK = prologue.State != null ? 2L * k * sizeof(float) : 0;
         job.PreparedB = job.PreparedK + (needK ? job.QStride + job.MetaKStride : 0);
         job.PreparedStride = job.PreparedB + (needB ? job.QStride + job.MetaBStride : 0);
+        if (needF && prologue.State == null) // The prologue has x at the start of its memory.
+        {
+            job.PreparedF = job.PreparedStride;
+            job.PreparedStride += ((long)k * sizeof(float) + 63) & ~63L;
+        }
         resultBytes = Math.Max(resultBytes, PrepareTokens * job.PreparedStride);
 
         var pool = CpuWorkerPool.Shared;
         var acquired = pool.TryAcquire();
         try
         {
-            var buf = acquired ? pool.GetAlignedScratchA((nuint)(bytesK + bytesB)) : ThreadScratch.Get(1, bytesK + bytesB);
+            var buf = acquired ? pool.GetAlignedScratchA((nuint)(bytesK + bytesB + bytesF)) : ThreadScratch.Get(1, bytesK + bytesB + bytesF);
             if (needK) { job.QK = (sbyte*)buf; job.MetaK = buf + job.QStride * tokens; }
             if (needB) { job.QB = (sbyte*)(buf + bytesK); job.MetaB = buf + bytesK + job.QStride * tokens; }
+            if (needF) job.XF = (float*)(buf + bytesK + bytesB);
             if (acquired)
             {
                 // Also a slow core with a busy second thread computes 10 products per nanosecond.
@@ -263,6 +275,7 @@ internal static unsafe partial class PackedGemm
             }
             if (j.QK != null) QuantizeK(x, (sbyte*)memory + j.PreparedK, memory + j.PreparedK + j.QStride, j.K);
             if (j.QB != null) QuantizeB(x, (sbyte*)memory + j.PreparedB, (float*)(memory + j.PreparedB + j.QStride), j.K);
+            if (j.XF != null && j.Prologue.State == null) Copy(x, memory + j.PreparedF, (long)j.K * sizeof(float));
         }
     }
 
@@ -287,10 +300,16 @@ internal static unsafe partial class PackedGemm
                 Copy(memory + j.PreparedB, j.QB + t * j.QStride, j.K);
                 Copy(memory + j.PreparedB + j.QStride, j.MetaB + t * j.MetaBStride, j.MetaBStride);
             }
+            if (j.XF != null)
+            {
+                var x = (float*)(memory + j.PreparedF);
+                for (var c = 0; c < j.K; c += FBlockCols)
+                    Copy(x + c, j.XF + (long)c * j.Tokens + t * FBlockCols, Math.Min(FBlockCols, j.K - c) * sizeof(float));
+            }
         }
-
-        static void Copy(byte* source, void* target, long bytes) => Buffer.MemoryCopy(source, target, bytes, bytes);
     }
+
+    private static void Copy(void* source, void* target, long bytes) => Buffer.MemoryCopy(source, target, bytes, bytes);
 
     /// <summary>Multiply 16 rows with a tile of tokens. Reads only the quantized activations and the weights, and writes only to <paramref name="memory"/>.</summary>
     private static void ComputeUnit(void* task, int unit, byte* memory)
@@ -402,7 +421,10 @@ internal static unsafe partial class PackedGemm
         // The 16 rows of a panel are 16 short streams, which the hardware prefetcher does not follow. Without software prefetch, packing waits for
         // DRAM for most of its time. Between kernel calls, fetch the weights of the next block into L2, a few lines at a time.
         var tokens = tile.Count;
-        var kernelCalls = (tokens + 3) / 4;
+        var isFloat = GgmlTypeInfo.IsFloat(p->Type);
+        var maxStep = isFloat ? FTokens : 4;
+        var kernelCalls = (tokens + maxStep - 1) / maxStep;
+        var blockCols = BlockColsOf(p->Type);
         new WeightPrefetch(p, r0, j.K, 0).Advance(int.MaxValue); // Cheap when an earlier unit has fetched these weights
         var rows = Math.Min(Rows, p->M - r0);
         var w = p->W + r0 * p->RowBytes;
@@ -410,43 +432,57 @@ internal static unsafe partial class PackedGemm
         var isK = GgmlTypeInfo.IsKQuant(p->Type);
         new Span<float>(acc, tokens * Rows).Clear();
 
-        for (var c = 0; c < j.K; c += BlockCols)
+        for (var c = 0; c < j.K; c += blockCols)
         {
-            var cols = Math.Min(BlockCols, j.K - c);
+            var cols = Math.Min(blockCols, j.K - c);
             if (panels != null) PackInterleaved(p->Type, panels, p->PanelBytes, j.K, c, cols, panel);
             else Pack(p->Type, w, p->RowBytes, rows, c, cols, panel);
+            var x = j.XF + (long)c * j.Tokens + (long)tile.Start * FBlockCols;
             var metaStride = isK ? j.MetaKStride : j.MetaBStride;
             var q = (isK ? j.QK : j.QB) + tile.Start * j.QStride + c;
             var meta = (isK ? j.MetaK + c / 256 * KMetaBytes : j.MetaB + c / 32 * BMetaBytes) + tile.Start * metaStride;
-            var next = c + BlockCols < j.K ? new WeightPrefetch(p, r0, j.K, c + BlockCols)
+            var next = c + blockCols < j.K ? new WeightPrefetch(p, r0, j.K, c + blockCols)
                 : nextP != null ? new WeightPrefetch(nextP, nextRow, j.K, 0) : default;
             var linesPerCall = next.Lines / kernelCalls + 1;
-            var t = 0;
-            for (; t <= tokens - 4; t += 4)
+            for (int t = 0, n; t < tokens; t += n)
             {
+                // Two medium steps are faster than a full step and a small step, because the small step waits for the latency of its sums.
+                n = Math.Min(maxStep, tokens - t);
+                if (isFloat && tokens - t is > FTokens and < 2 * FTokens) n = (tokens - t + 1) / 2;
                 next.Advance(linesPerCall);
-                if (output != null && c + BlockCols >= j.K)
+                if (output != null && c + blockCols >= j.K)
                 {
                     // The caller writes these lines after the last block. Each token has its own line, so the stores would miss one after the other.
-                    for (var i = 0; i < 4; i++)
+                    for (var i = 0; i < n; i++)
                     {
                         Sse.Prefetch0(output + (t + i) * outputStride);
                         Sse.Prefetch0(output + (t + i) * outputStride + Rows - 1);
                     }
                 }
-                Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows);
+                if (isFloat)
+                {
+                    Debug.Assert(n >= 4); // A tile has at least MinTokens tokens.
+                    switch (n)
+                    {
+                        case 6: KernelF<N6>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        case 5: KernelF<N5>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        default: KernelF<N4>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                    }
+                    continue;
+                }
+                switch (n)
+                {
+                    case 4: Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                    case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                    case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                    default: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                }
             }
             next.Advance(int.MaxValue);
-            switch (tokens - t)
-            {
-                case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
-                case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
-                case 1: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
-            }
         }
     }
 
-    /// <summary>Incremental L2 prefetch of one weight block: up to 1024 columns of up to 16 rows, as 16 row segments or as 2 panel segments.</summary>
+    /// <summary>Incremental L2 prefetch of one weight block: up to 1024 columns (float weights: 256) of up to 16 rows, as 16 row segments or as 2 panel segments.</summary>
     private struct WeightPrefetch
     {
         private byte* _row, _line;
@@ -456,7 +492,7 @@ internal static unsafe partial class PackedGemm
 
         public WeightPrefetch(GemmProjection* p, int row, int k, int col)
         {
-            var cols = Math.Min(BlockCols, k - col);
+            var cols = Math.Min(BlockColsOf(p->Type), k - col);
             var panels = p->PanelsOf(row);
             if (panels != null)
             {
@@ -671,6 +707,9 @@ internal static unsafe partial class PackedGemm
             case GgmlType.Q4_0: PackQ40(w, rowBytes, blocks, panel, fp16); break;
             case GgmlType.Q5_0: PackQ50(w, rowBytes, blocks, panel, fp16); break;
             case GgmlType.Q8_0: PackQ80(w, rowBytes, blocks, panel, fp16); break;
+            case GgmlType.F32: PackF<F32Weights>(w, rowBytes, blocks, (float*)panel); break;
+            case GgmlType.F16: PackF<F16Weights>(w, rowBytes, blocks, (float*)panel); break;
+            case GgmlType.BF16: PackF<BF16Weights>(w, rowBytes, blocks, (float*)panel); break;
             default: PackThroughInterleaved(type, w, rowBytes, blocks * GgmlTypeInfo.BlockSize(type), panel); break;
         }
     }
@@ -990,7 +1029,7 @@ internal static unsafe partial class PackedGemm
     }
 
     // =========================================================================
-    // Micro-kernels: 16 rows x 1..4 tokens
+    // Micro-kernels: 16 rows x 1..4 tokens (float weights: 4..6 tokens)
     // =========================================================================
 
     private interface ITokens { static abstract int N { get; } }
@@ -998,6 +1037,8 @@ internal static unsafe partial class PackedGemm
     private readonly struct N2 : ITokens { public static int N => 2; }
     private readonly struct N3 : ITokens { public static int N => 3; }
     private readonly struct N4 : ITokens { public static int N => 4; }
+    private readonly struct N5 : ITokens { public static int N => 5; }
+    private readonly struct N6 : ITokens { public static int N => 6; }
 
     /// <summary>
     /// Splits = number of int16 sums per 32 columns. OffsetShift: the unsigned weights are offset by 2^OffsetShift. TwoPlanes: u8 weights as two u4 planes.
@@ -1254,7 +1295,9 @@ internal static unsafe partial class PackedGemm
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<short> NegativeOffset<TF>(byte* meta) where TF : struct, IFormat =>
-        Avx2.ShiftLeftLogical(Avx2.BroadcastScalarToVector256((int*)meta + 1).AsInt16(), (byte)TF.OffsetShift);
+        TF.OffsetShift == 3
+            ? Avx2.ShiftLeftLogical(Avx2.BroadcastScalarToVector256((int*)meta + 1).AsInt16(), 3)
+            : Avx2.ShiftLeftLogical(Avx2.BroadcastScalarToVector256((int*)meta + 1).AsInt16(), 4);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void FinishB<TF>(byte* w, Vector256<short> a0, Vector256<short> a1, int* low, byte* meta, float* acc) where TF : struct, IFormat

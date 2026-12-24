@@ -49,6 +49,9 @@ public static class GgmlTypeInfo
     /// <summary>True for the types with blocks of 32 columns. The CPU kernels multiply them with activations in blocks of 32 columns with one scale.</summary>
     internal static bool IsBlock32(GgmlType type) => type is GgmlType.Q4_0 or GgmlType.Q4_1 or GgmlType.Q5_0 or GgmlType.Q5_1 or GgmlType.Q8_0;
 
+    /// <summary>True for the types without quantization that a weight matrix can have.</summary>
+    internal static bool IsFloat(GgmlType type) => type is GgmlType.F32 or GgmlType.F16 or GgmlType.BF16;
+
     /// <summary>Number of logical scalar elements packed in one quantization block.</summary>
     public static int BlockSize(GgmlType type) => type switch
     {

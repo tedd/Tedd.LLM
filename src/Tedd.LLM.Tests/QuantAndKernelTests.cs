@@ -464,6 +464,43 @@ public sealed unsafe class QuantAndKernelTests
     }
 
     [Fact]
+    public void Fp16VectorConversionIsExactForAllValues()
+    {
+        if (!Avx2.IsSupported) return;
+        var halves = stackalloc ushort[8];
+        for (var i = 0; i < 65536; i++)
+        {
+            for (var lane = 0; lane < 8; lane++) halves[lane] = (ushort)(i * (2 * lane + 1)); // An odd factor gives each lane all values.
+            var actual = GgmlQuant.Fp16ToFp32(halves);
+            for (var lane = 0; lane < 8; lane++)
+            {
+                var expected = (float)BitConverter.UInt16BitsToHalf(halves[lane]);
+                if (float.IsNaN(expected) ? !float.IsNaN(actual.GetElement(lane)) : BitConverter.SingleToInt32Bits(expected) != BitConverter.SingleToInt32Bits(actual.GetElement(lane)))
+                    Assert.Fail($"0x{halves[lane]:X4} in lane {lane}: expected {expected}, got {actual.GetElement(lane)}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(GgmlType.F16, 1003)]
+    [InlineData(GgmlType.BF16, 1003)]
+    [InlineData(GgmlType.F16, 31)]
+    [InlineData(GgmlType.BF16, 31)]
+    public void FloatDotProductsMatchDequantizedRows(GgmlType type, int k)
+    {
+        var raw = PackedGemmTests.RandomRows(type, 1, k, 3);
+        var x = PackedGemmTests.RandomActivations(2, k, 4)[..k];
+        var row = new float[k];
+        fixed (byte* w = raw)
+        fixed (float* px = x, p = row)
+        {
+            GgmlQuant.DequantizeRow(type, w, p, k);
+            var expected = row.Zip(x, (a, b) => (double)a * b).Sum();
+            Assert.Equal(expected, type == GgmlType.F16 ? GgmlQuant.VecDotF16((ushort*)w, px, k) : GgmlQuant.VecDotBF16((ushort*)w, px, k), 1e-4);
+        }
+    }
+
+    [Fact]
     public void Fp32ToFp16BulkAndFp16ToFp32BulkMatchScalarBitExact()
     {
         var rng = new Random(9991);
