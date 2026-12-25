@@ -152,7 +152,7 @@ Stop sequences are an exception: those of all sources apply together.
 
 By default, llama.cpp and Ollama store the attention keys and values (K and V) as `f16`, and Tedd.LLM stores them as `f32`, without rounding. Tedd.LLM also supports `f16`, but no quantized type such as `q8_0`.
 
-Keep `f32` if you have no reason to change it. Select `f16` to halve the memory of the KV cache, or to round K and V in the same way as the other tools. The presets above also select `f16`.
+Keep `f32` if you have no reason to change it. Select `f16` to halve the memory of the KV cache, to decode faster with a long context (see **Speed** below), or to round K and V in the same way as the other tools. The presets above also select `f16`.
 
 ```bash
 # CPU inference with f16. K and V share one type, so one of -ctk and -ctv is enough.
@@ -191,7 +191,9 @@ The process can reserve more than this for both types, because the cache grows i
 
 **Output:** the type has only a small effect. In a test with these four models (`Q4_K_M`), Tedd.LLM and llama.cpp got the same previous tokens at each of 1,280 decode steps. The most probable token agreed with llama.cpp in 1,254 steps with `f32` and in 1,256 steps with `f16`. For scale, llama.cpp agreed with itself in 1,256 steps after a change from its default (`f16`) to `-fa off -ctk f32 -ctv f32`. The test used the CPU library of LLamaSharp 0.30.0 with 150-token prompts.
 
-**Speed:** with `f16`, each token reads half as much KV data, but every value must be converted to `f32` before use. The result depends on the model, the context length, and the computer, so measure it with your model. The first two commands compare both types with 2,000 tokens in the context. The last command is the equivalent test of llama.cpp with `f16`: compare its rows `pp2000` and `tg64 @ d2000`, not `tg64`.
+**Speed:** with `f16`, each token reads half as much KV data, but every value must be converted to `f32` before use. In a test with Tedd.LLM 0.2.1 and these four models on a Ryzen 9 5950X, with 2,000 tokens in the context and 16 threads, `f16` increased the decode speed by 37 % (Qwen3-0.6B), 23 % (SmolLM2-360M), 7 % (Qwen2.5-0.5B), and 5 % (Qwen3.5-0.8B). With 4 threads, the increase was 21 % for Qwen3-0.6B, and the others changed by 3 % or less. With 150 tokens, the change was between -1 % and +5 %. The largest loss in the test was 2.5 % (SmolLM2-360M, 768 tokens, 4 threads). The prefill speed changed by less than 2 %.
+
+The result depends on the model, the context length, and the computer, so measure it with your model. The first two commands compare both types with 2,000 tokens in the context. The last command is the equivalent test of llama.cpp with `f16`: compare its rows `pp2000` and `tg64 @ d2000`, not `tg64`.
 
 ```bash
 # -t: number of physical cores. Set it in all commands, because the default values differ.
