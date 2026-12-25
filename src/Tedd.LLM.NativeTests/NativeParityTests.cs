@@ -57,19 +57,19 @@ public sealed class NativeParityTests
             const int genSteps = 8;
 
             // 1. Native llama.cpp oracle (CPU, F32 weights -> zero quant noise!)
-            var (refLogits0, refToks) = await RunNativeLlamaAsync(path, prompt, genSteps, useGpu: false);
+            var (refLogits, refToks) = await RunNativeLlamaAsync(path, prompt, genSteps, useGpu: false);
 
             // 2. Tedd.LLM CPU
-            var (cpuLogits0, cpuToks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: false);
-            AssertExactMatch($"{arch} Tedd-CPU vs native llama.cpp", refLogits0, refToks, cpuLogits0, cpuToks, minCos: 0.99999, maxMae: 1e-3);
+            var (cpuLogits, cpuToks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: false, refToks);
+            AssertEveryStepMatches($"{arch} Tedd-CPU vs native llama.cpp", refLogits, refToks, cpuLogits, cpuToks, minCos: 0.99999, maxMae: 1e-3);
 
             // 3. Tedd.LLM Vulkan (when GPU is available)
             var gpu = VulkanComputeBackend.TryCreate(weights, weights.Params.BlockCount, out _);
             if (gpu != null)
             {
                 gpu.Dispose();
-                var (vkLogits0, vkToks) = RunTedd(weights, prompt, genSteps, useGpu: true, exactF32: false);
-                AssertExactMatch($"{arch} Tedd-Vulkan vs native llama.cpp", refLogits0, refToks, vkLogits0, vkToks, minCos: 0.99999, maxMae: 1e-3);
+                var (vkLogits, vkToks) = RunTedd(weights, prompt, genSteps, useGpu: true, exactF32: false, refToks);
+                AssertEveryStepMatches($"{arch} Tedd-Vulkan vs native llama.cpp", refLogits, refToks, vkLogits, vkToks, minCos: 0.99999, maxMae: 1e-3);
             }
         }
         finally
@@ -102,14 +102,14 @@ public sealed class NativeParityTests
             const int genSteps = 8;
             var (refLogits, refToks) = await RunNativeLlamaAsync(path, prompt, genSteps, useGpu: false);
 
-            var (cpuLogits, cpuToks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: false);
-            AssertExactMatch($"{arch} {rope} CPU", refLogits, refToks, cpuLogits, cpuToks, minCos: 0.9999, maxMae: 0.01);
+            var (cpuLogits, cpuToks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: false, refToks);
+            AssertEveryStepMatches($"{arch} {rope} CPU", refLogits, refToks, cpuLogits, cpuToks, minCos: 0.9999, maxMae: 0.01);
 
             var gpu = VulkanComputeBackend.TryCreate(weights, weights.Params.BlockCount, out _);
             if (gpu == null) return;
             gpu.Dispose();
-            var (vkLogits, vkToks) = RunTedd(weights, prompt, genSteps, useGpu: true, exactF32: false);
-            AssertExactMatch($"{arch} {rope} Vulkan", refLogits, refToks, vkLogits, vkToks, minCos: 0.9999, maxMae: 0.01);
+            var (vkLogits, vkToks) = RunTedd(weights, prompt, genSteps, useGpu: true, exactF32: false, refToks);
+            AssertEveryStepMatches($"{arch} {rope} Vulkan", refLogits, refToks, vkLogits, vkToks, minCos: 0.9999, maxMae: 0.01);
         }
         finally
         {
@@ -137,20 +137,21 @@ public sealed class NativeParityTests
 
         // Tedd.LLM Vulkan must match native Vulkan to > 0.99995 cosine similarity and 32/32 exact tokens!
         var (vkLogits0, vkToks) = RunTedd(weights, prompt, genSteps, useGpu: true, exactF32: false);
-        AssertExactMatch($"{Path.GetFileName(modelPath)} Tedd-Vulkan vs LLamaSharp-Vulkan", refVkLogits0, refVkToks, vkLogits0, vkToks, minCos: 0.99995, maxMae: 0.03);
+        AssertExactMatch($"{Path.GetFileName(modelPath)} Tedd-Vulkan vs LLamaSharp-Vulkan", refVkLogits0[0], refVkToks, vkLogits0[0], vkToks, minCos: 0.99995, maxMae: 0.03);
 
         // Tedd.LLM CPU (exact F32 mode) must also match native Vulkan 32/32 exact tokens!
         var (cpuF32Logits0, cpuF32Toks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: true);
-        AssertExactMatch($"{Path.GetFileName(modelPath)} Tedd-CPU(F32) vs LLamaSharp-Vulkan", refVkLogits0, refVkToks, cpuF32Logits0, cpuF32Toks, minCos: 0.99995, maxMae: 0.03);
+        AssertExactMatch($"{Path.GetFileName(modelPath)} Tedd-CPU(F32) vs LLamaSharp-Vulkan", refVkLogits0[0], refVkToks, cpuF32Logits0[0], cpuF32Toks, minCos: 0.99995, maxMae: 0.03);
 
         // Tedd.LLM CPU (fast Q8_K/Q8_1 mode) must achieve > 0.998 cosine similarity & identical first token!
         var (cpuQ8Logits0, cpuQ8Toks) = RunTedd(weights, prompt, genSteps, useGpu: false, exactF32: false);
-        var (cos, mae) = LogitStats(refVkLogits0, cpuQ8Logits0);
+        var (cos, mae) = LogitStats(refVkLogits0[0], cpuQ8Logits0[0]);
         Assert.True(cos > 0.998, $"{Path.GetFileName(modelPath)} Tedd-CPU(Q8) cos={cos:F6} <= 0.998 (mae={mae:F4})");
         Assert.Equal(refVkToks[0], cpuQ8Toks[0]);
     }
 
-    private static async Task<(float[] logits0, int[] toks)> RunNativeLlamaAsync(string path, int[] promptIds, int genSteps, bool useGpu)
+    /// <summary>Greedy decode. Returns the logits and the token of each step.</summary>
+    private static async Task<(float[][] logits, int[] toks)> RunNativeLlamaAsync(string path, int[] promptIds, int genSteps, bool useGpu)
     {
         var mp = new ModelParams(path)
         {
@@ -184,27 +185,27 @@ public sealed class NativeParityTests
             Assert.Equal(DecodeResult.Ok, r);
         }
 
-        var logits0 = conv.Sample().ToArray();
+        var logits = new float[genSteps][];
         var toks = new int[genSteps];
-        var next = ArgMax(logits0);
         for (var i = 0; i < genSteps; i++)
         {
-            toks[i] = next;
+            logits[i] = conv.Sample().ToArray();
+            toks[i] = ArgMax(logits[i]);
             if (i + 1 < genSteps)
             {
-                conv.Prompt((LLamaToken)next);
+                conv.Prompt((LLamaToken)toks[i]);
                 while (conv.RequiresInference)
                 {
                     var r = await exec.Infer();
                     Assert.Equal(DecodeResult.Ok, r);
                 }
-                next = ArgMax(conv.Sample());
             }
         }
-        return (logits0, toks);
+        return (logits, toks);
     }
 
-    private static (float[] logits0, int[] toks) RunTedd(LlmWeights weights, int[] promptIds, int genSteps, bool useGpu, bool exactF32)
+    /// <summary>Greedy decode. With <paramref name="input"/>, each step gets these tokens instead of its own, so that all steps can be compared.</summary>
+    private static (float[][] logits, int[] toks) RunTedd(LlmWeights weights, int[] promptIds, int genSteps, bool useGpu, bool exactF32, int[] input = null)
     {
         CpuTensorOps.UseExactFloat32Dot = exactF32;
         try
@@ -212,23 +213,15 @@ public sealed class NativeParityTests
             ILlmGpuBackend gpu = useGpu ? VulkanComputeBackend.TryCreate(weights, weights.Params.BlockCount, out _) : null;
             using var engine = new LlmEngine(weights, maxContextTokens: 512, decodeThreads: 16, batchThreads: 16, gpuBackend: gpu);
             using var seq = engine.CreateSequence();
-            var logits0 = new float[weights.Params.VocabSize];
-            engine.ForwardTokens(seq, promptIds, logits0, computeLogits: true);
-            var cur = (float[])logits0.Clone();
+            var logits = new float[genSteps][];
             var toks = new int[genSteps];
-            var next = GreedyGrammarSampler.SimdArgMax(cur, out _);
-            Span<int> one = stackalloc int[1];
             for (var i = 0; i < genSteps; i++)
             {
-                toks[i] = next;
-                if (i + 1 < genSteps)
-                {
-                    one[0] = next;
-                    engine.ForwardTokens(seq, one, cur, computeLogits: true);
-                    next = GreedyGrammarSampler.SimdArgMax(cur, out _);
-                }
+                logits[i] = new float[weights.Params.VocabSize];
+                engine.ForwardTokens(seq, i == 0 ? promptIds : [(input ?? toks)[i - 1]], logits[i], computeLogits: true);
+                toks[i] = GreedyGrammarSampler.SimdArgMax(logits[i], out _);
             }
-            return (logits0, toks);
+            return (logits, toks);
         }
         finally
         {
@@ -243,6 +236,22 @@ public sealed class NativeParityTests
         Assert.True(mae <= maxMae, $"{label}: mae={mae:F5} > {maxMae} (cos={cos:F7})");
         for (var i = 0; i < refT.Length; i++)
             Assert.True(refT[i] == gotT[i], $"{label}: token mismatch at step {i} (ref={refT[i]}, got={gotT[i]}, cos={cos:F7}, mae={mae:F5})");
+    }
+
+    /// <summary>
+    /// Compare the logits and the most probable token of each step, after the same input tokens. The random weights can give two tokens almost the same logit. Then the
+    /// rounding of the CPU decides, so a different token is permitted if its logit in the reference is less than 0.005 below the largest one.
+    /// </summary>
+    private static void AssertEveryStepMatches(string label, float[][] refL, int[] refT, float[][] gotL, int[] gotT, double minCos, double maxMae)
+    {
+        for (var i = 0; i < refT.Length; i++)
+        {
+            var (cos, mae) = LogitStats(refL[i], gotL[i]);
+            Assert.True(cos >= minCos, $"{label}: step {i}: cosine={cos:F7} < {minCos} (mae={mae:F5})");
+            Assert.True(mae <= maxMae, $"{label}: step {i}: mae={mae:F5} > {maxMae} (cos={cos:F7})");
+            var gap = refL[i][refT[i]] - refL[i][gotT[i]];
+            Assert.True(gap < 0.005f, $"{label}: token mismatch at step {i} (ref={refT[i]}, got={gotT[i]}, gap={gap:F5}, cos={cos:F7}, mae={mae:F5})");
+        }
     }
 
     private static (double cos, double mae) LogitStats(float[] a, float[] b)
