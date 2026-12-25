@@ -83,7 +83,8 @@ jobs:
       - name: Test
         shell: pwsh
         run: |
-          dotnet test src/Tedd.LLM.sln --configuration Release --no-build --artifacts-path "$env:RUNNER_TEMP/llm-release/artifacts" --results-directory "$env:RUNNER_TEMP/llm-release/results" --logger "console;verbosity=minimal" --logger trx
+          # -m:1 runs one test project and framework at a time. The tests use all processors.
+          dotnet test src/Tedd.LLM.sln -m:1 --configuration Release --no-build --artifacts-path "$env:RUNNER_TEMP/llm-release/artifacts" --results-directory "$env:RUNNER_TEMP/llm-release/results" --logger "console;verbosity=minimal" --logger trx
           if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
       - uses: actions/upload-artifact@v7
         if: failure()

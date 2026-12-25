@@ -314,18 +314,18 @@ public sealed class MiniHttpServerTests
     [InlineData(true)]
     public async Task AClientCanSendItsBodySlowlyAfterAnEarlyAnswer(bool stops)
     {
-        await using var server = new MiniHttpServer("127.0.0.1", 0, (_, response, ct) => response.SendStatusAsync(200, ct)) { HandlerReadsBody = _ => true, LingerTimeout = TimeSpan.FromSeconds(1) };
+        await using var server = new MiniHttpServer("127.0.0.1", 0, (_, response, ct) => response.SendStatusAsync(200, ct)) { HandlerReadsBody = _ => true, LingerTimeout = TimeSpan.FromSeconds(4) }; // On a slow computer, the client can need more than a second between two writes.
         server.Start();
         using var client = new TcpClient { NoDelay = true };
         await client.ConnectAsync(server.BoundEndPoint);
         var stream = client.GetStream();
         await stream.WriteAsync(Encoding.ASCII.GetBytes("POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n"));
-        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 2500; await Task.Delay(20)) await stream.WriteAsync(new byte[1]);
+        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 6000; await Task.Delay(20)) await stream.WriteAsync(new byte[1]);
         if (!stops) client.Client.Shutdown(SocketShutdown.Send);
         using var reader = new StreamReader(stream);
         Assert.StartsWith("HTTP/1.1 200 OK\r\n", await reader.ReadToEndAsync().WaitAsync(Limit));
         if (!stops) return;
-        await Task.Delay(2500);
+        await Task.Delay(8000);
         await Assert.ThrowsAnyAsync<IOException>(async () => { while (true) await stream.WriteAsync(new byte[1]); }); // The server does not keep a silent client.
     }
 

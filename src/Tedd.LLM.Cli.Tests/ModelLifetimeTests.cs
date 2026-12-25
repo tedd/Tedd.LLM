@@ -624,14 +624,19 @@ public sealed class ModelLifetimeTests
         server.Start();
         var body = $"{{\"model\":{JsonSerializer.Serialize(Path.Combine(dir, "b.gguf"))},\"prompt\":\"abc\",\"messages\":[{{\"role\":\"user\",\"content\":\"abc\"}}]}}";
         string[] urls = ["/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/completion", "/infill", "/tokenize", "/detokenize"];
+        using var arrived = new CountdownEvent(urls.Length);
         var responses = Array.ConvertAll(urls, async url =>
         {
             using var client = new TcpClient();
             await client.ConnectAsync(IPAddress.Loopback, server.Port);
-            await client.GetStream().WriteAsync(Encoding.UTF8.GetBytes($"POST {url} HTTP/1.1\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\n\r\n{body}"));
+            await client.GetStream().WriteAsync(Encoding.UTF8.GetBytes($"POST {url} HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\n\r\n"));
+            await client.GetStream().ReadExactlyAsync(new byte["HTTP/1.1 100 Continue\r\n\r\n".Length]); // Now the server has the connection, also on a slow computer.
+            await client.GetStream().WriteAsync(Encoding.UTF8.GetBytes(body));
+            arrived.Signal();
             try { return await client.GetStream().ReadAsync(new byte[1]); }
-            catch (IOException) { return 0; } // On a slow computer, the server can stop before it accepts the connection.
+            catch (IOException) { return 0; }
         });
+        Assert.True(arrived.Wait(Limit));
         await Task.Delay(300);
         Assert.All(responses, r => Assert.False(r.IsCompleted));
         await server.DisposeAsync().AsTask().WaitAsync(Limit);

@@ -200,7 +200,7 @@ public sealed class ModelStoreTests
         byte[][] files = [File.ReadAllBytes(Path.Combine(dir, "pulled.gguf")), [1, 2, 3]];
         var messages = string.Join(',', Enumerable.Repeat("""{"role":"user","content":"a"}""", 50_000)); // A request needs more time for them than a change. Thus its file is often gone at the end.
         var changes = 0;
-        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 1000 && !readers.Any(r => r.IsCompleted); changes++)
+        for (var time = Stopwatch.StartNew(); (time.ElapsedMilliseconds < 1000 || changes < 4) && !readers.Any(r => r.IsCompleted); changes++)
             store.SavePulledManifest("a", $$"""{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"{{AddBlob(store, files[changes % 2])}}"}],"messages":[{{messages}}]}""");
         stop.Cancel();
         Task.WaitAll(readers);
@@ -224,7 +224,7 @@ public sealed class ModelStoreTests
             Repeat(() => store.Resolve("b")), Repeat(() => store.Resolve("b")), Repeat(() => store.Resolve("b"))
         ];
         var changes = 0;
-        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 500; changes++)
+        for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < 500 || changes < 2; changes++)
         {
             store.CreateFromModelfile("a", file);
             store.CreateFromModelfile("b", file);
