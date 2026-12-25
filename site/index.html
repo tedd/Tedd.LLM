@@ -302,7 +302,7 @@
           <pre><code id="example-cli-ollama"># Start unified Ollama (/api/*) + OpenAI (/v1/*) server on :11434
 tedd-llm serve
 
-# Use the sampling defaults of Ollama and, on the CPU, its KV cache type (f16)
+# Use the sampling defaults of Ollama
 tedd-llm serve --compat ollama
 
 # Pull from Ollama registry or Hugging Face, or run a local .gguf directly
@@ -339,8 +339,8 @@ tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all
 # Measure prefill (pp) and decode (tg) tok/s
 tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
 
-# CPU with an f16 KV cache, the default type of llama.cpp
-tedd-llm bench -m model.gguf -ngl 0 -ctk f16 -ctv f16</code></pre>
+# CPU with an f32 KV cache: K and V without rounding (default: f16)
+tedd-llm bench -m model.gguf -ngl 0 -ctk f32</code></pre>
         </div>
       </div>
     </section>
@@ -617,7 +617,7 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
         </div>
       </div>
 
-      <p class="benchmark-method">GPU engines and LLamaSharp measured 2026-12-22, other CPU engines 2026-12-24 (commit 2ee690a, llama.cpp build 13554, Ollama 0.40.21) · AMD Ryzen 9 5950X (16C/32T) · NVIDIA GeForce RTX 4090 (24 GB) · .NET 10.0 (SDK 11.0.101) · Unsloth 2026.12.5 (PyTorch 2.10.0+cu130, Transformers 5.5.4, Triton 3.6.0, <code>FastLanguageModel.for_inference</code>) on the identical merged Safetensors weights from which the GGUF models were exported. Isolated worker process per engine so runtimes and VRAM never contend. The three CPU engines of 2026-12-24 ran interleaved in random order with almost no other load on the computer. They calculate all logits and use no drafts, and each one uses its default KV cache type. The computer was in normal use for the LLamaSharp values, thus these are not directly comparable. The smallest difference in CPU decode is that to <code>llama-bench</code> on Qwen3-0.6B: 1.04× (95% CI 1.02–1.07). Unsloth rows show split prefill/decode KV-cache throughput alongside <code>model.generate()</code> end-to-end tok/s; single-stream small-model PyTorch eager dispatch on Windows WDDM is host-launch-bound (~45–85 ms/tok), whereas <code>tedd-vulkan</code> replays one pre-recorded Vulkan command buffer per token (~1.10–1.37 ms/tok). Greedy token parity verified: 64/64 exact match across <code>tedd-vulkan</code> and <code>llamasharp-vulkan</code> on SmolLM2-360M, Qwen2.5-0.5B, and Qwen3-0.6B; 64/64 exact match between <code>tedd-vulkan Q8_0</code> and <code>unsloth-bf16</code> on SmolLM2-360M; 32/32 exact match vs <code>LLamaSharp Vulkan</code> (cosine &gt; 0.99995) on Qwen3.5-0.8B in <code>Tedd.LLM.NativeTests</code>. Raw data: <a href="assets/benchmarks.json">benchmarks.json</a> · Benchmark harness: <a href="https://github.com/tedd/Tedd.LLM/tree/main/src/Tedd.LLM.Benchmarks">Tedd.LLM.Benchmarks ↗</a>.</p>
+      <p class="benchmark-method">GPU engines and LLamaSharp measured 2026-12-22, other CPU engines 2026-12-24 (commit 2ee690a, llama.cpp build 13554, Ollama 0.40.21) · AMD Ryzen 9 5950X (16C/32T) · NVIDIA GeForce RTX 4090 (24 GB) · .NET 10.0 (SDK 11.0.101) · Unsloth 2026.12.5 (PyTorch 2.10.0+cu130, Transformers 5.5.4, Triton 3.6.0, <code>FastLanguageModel.for_inference</code>) on the identical merged Safetensors weights from which the GGUF models were exported. Isolated worker process per engine so runtimes and VRAM never contend. The three CPU engines of 2026-12-24 ran interleaved in random order with almost no other load on the computer. They calculate all logits and use no drafts, and each one uses the default KV cache type of its version: <code>f32</code> for <code>tedd-cpu</code> (<code>f16</code> since then) and <code>f16</code> for the other two. The computer was in normal use for the LLamaSharp values, thus these are not directly comparable. The smallest difference in CPU decode is that to <code>llama-bench</code> on Qwen3-0.6B: 1.04× (95% CI 1.02–1.07). Unsloth rows show split prefill/decode KV-cache throughput alongside <code>model.generate()</code> end-to-end tok/s; single-stream small-model PyTorch eager dispatch on Windows WDDM is host-launch-bound (~45–85 ms/tok), whereas <code>tedd-vulkan</code> replays one pre-recorded Vulkan command buffer per token (~1.10–1.37 ms/tok). Greedy token parity verified: 64/64 exact match across <code>tedd-vulkan</code> and <code>llamasharp-vulkan</code> on SmolLM2-360M, Qwen2.5-0.5B, and Qwen3-0.6B; 64/64 exact match between <code>tedd-vulkan Q8_0</code> and <code>unsloth-bf16</code> on SmolLM2-360M; 32/32 exact match vs <code>LLamaSharp Vulkan</code> (cosine &gt; 0.99995) on Qwen3.5-0.8B in <code>Tedd.LLM.NativeTests</code>. Raw data: <a href="assets/benchmarks.json">benchmarks.json</a> · Benchmark harness: <a href="https://github.com/tedd/Tedd.LLM/tree/main/src/Tedd.LLM.Benchmarks">Tedd.LLM.Benchmarks ↗</a>.</p>
     </section>
 
     <section class="section-shell quant-section" id="quantization">
@@ -685,7 +685,7 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
         <p><strong>Vulkan GPU offload:</strong> Requires a Vulkan 1.2 driver with Buffer Device Address support and sufficient VRAM for full offload. When unavailable, <code>VulkanComputeBackend.TryCreate</code> returns <code>null</code> and <code>LlmEngine</code> executes on CPU.</p>
         <p><strong>Shader compiler dependency:</strong> GLSL 450 compute shaders compile to SPIR-V 1.5 at runtime via <code>Silk.NET.Shaderc</code> and <code>Ahwoo.BRUTAL.ShaderC.Native</code>—no <code>llama.cpp</code> or <code>LLamaSharp</code> native binaries are used.</p>
         <p><strong>Hybrid recurrent rewind:</strong> Models with recurrent layers (<code>qwen35</code> Gated DeltaNet and <code>lfm2</code> ShortConv) cannot partially rewind recurrent state in-place; fork from a saved checkpoint or reset to token 0.</p>
-        <p><strong>Differences from llama.cpp and Ollama:</strong> By default, both tools store the CPU KV cache as <code>f16</code>, and Tedd.LLM stores it as <code>f32</code>. Select <code>f16</code> with <code>LlmEngineOptions.KvCacheType</code>, <code>-ctk f16</code>, or <code>OLLAMA_KV_CACHE_TYPE=f16</code>. <code>f16</code> halves the memory of the KV cache. The Vulkan backend always uses <code>f32</code>. Sampling defaults also differ, for example the repeat penalty (1.1 instead of 1.0). The presets <code>--compat ollama</code> and <code>--compat llama.cpp</code> select the sampling defaults and the KV cache type of the other tool. See the <a href="https://github.com/tedd/Tedd.LLM#differences-from-llamacpp-and-ollama">full comparison</a>.</p>
+        <p><strong>Differences from llama.cpp and Ollama:</strong> The sampling defaults differ, for example the repeat penalty (1.1 instead of 1.0). The presets <code>--compat ollama</code> and <code>--compat llama.cpp</code> select the sampling defaults of the other tool. On the CPU, all three tools store the KV cache as <code>f16</code> by default. For keys and values without rounding, select <code>f32</code> with <code>LlmEngineOptions.KvCacheType</code>, <code>-ctk f32</code>, or <code>OLLAMA_KV_CACHE_TYPE=f32</code>. This needs twice the memory for the KV cache. The Vulkan backend always uses <code>f32</code>. See the <a href="https://github.com/tedd/Tedd.LLM#differences-from-llamacpp-and-ollama">full comparison</a>.</p>
       </div>
     </section>
   </main>

@@ -273,9 +273,9 @@ public static class LlamaCliHandler
                                               Compute only the logits that the sampler can use (same output, CPU only, default: on)
               -ngl,--n-gpu-layers <n|all>     Vulkan GPU layers (0 = CPU-only, -1/99/all = full GPU)
                    --device <cpu|none|vulkan> Select execution device
-              -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f32; K and V share one type)
+              -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f16; K and V share one type)
               -ctv,--cache-type-v <f32|f16>   Same as -ctk; if both are given, they must be equal
-                   --compat <preset>          Use the KV cache type (f16) and the sampling defaults of another tool: ollama, llama.cpp (default: none)
+                   --compat <preset>          Use the sampling defaults and the KV cache type (f16) of another tool: ollama, llama.cpp (default: none)
                                               KV cache type: -ctk/-ctv has priority, then OLLAMA_KV_CACHE_TYPE, then --compat
 
             Prompt & Conversation:

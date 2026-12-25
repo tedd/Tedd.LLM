@@ -1,4 +1,4 @@
-// Purpose: verify the optional FP16 KV cache (LlmEngineOptions.KvCacheType) and the compatibility presets.
+// Purpose: verify the FP16 KV cache, which is the default, (LlmEngineOptions.KvCacheType) and the compatibility presets.
 // Responsibilities: prove that the FP16 decode is exact, that FP16 attention equals FP32 attention over rounded rows, and that every sequence operation keeps the FP16 rows.
 // Design intent: F16 may differ from F32 only by the rounding of K and V, so most assertions are bit-exact.
 using Tedd.LLM.Kernels;
@@ -221,7 +221,7 @@ public sealed unsafe class KvCacheTypeTests
         {
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, "llama");
             using var weights = LlmWeights.Load(path);
-            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 1, BatchThreads = 1 });
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 1, BatchThreads = 1, KvCacheType = KvCacheType.F32 });
             using var sequence = engine.CreateSequence();
             engine.ForwardTokens(sequence, [1, 4, 5], new float[weights.Params.VocabSize], computeLogits: true);
             sequence.KvLayers[0].K[1] = 1e6f;
@@ -290,12 +290,12 @@ public sealed unsafe class KvCacheTypeTests
             var logitsF16 = new float[vocab];
             var other = new float[vocab];
 
-            using var f32 = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 2, BatchThreads = 4 });
+            using var f32 = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 2, BatchThreads = 4, KvCacheType = KvCacheType.F32 });
             using var f16 = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 2, BatchThreads = 4, KvCacheType = KvCacheType.F16 });
             Assert.Equal(KvCacheType.F32, f32.KvCacheType);
             Assert.Equal(KvCacheType.F16, f16.KvCacheType);
-            Assert.DoesNotContain("F16", f32.PlacementDescription);
-            Assert.Contains("F16 KV", f16.PlacementDescription);
+            Assert.Contains("F32 KV", f32.PlacementDescription);
+            Assert.DoesNotContain("KV", f16.PlacementDescription);
 
             using var s32 = f32.CreateSequence();
             using var s16 = f16.CreateSequence();
@@ -378,15 +378,43 @@ public sealed unsafe class KvCacheTypeTests
     }
 
     [Theory]
-    [InlineData(LlmCompatibility.None, null, KvCacheType.F32)]
+    [InlineData(LlmCompatibility.None, null, KvCacheType.F16)]
     [InlineData(LlmCompatibility.LlamaCpp, null, KvCacheType.F16)]
     [InlineData(LlmCompatibility.Ollama, null, KvCacheType.F16)]
+    [InlineData(LlmCompatibility.None, KvCacheType.F32, KvCacheType.F32)]
     [InlineData(LlmCompatibility.None, KvCacheType.F16, KvCacheType.F16)]
     [InlineData(LlmCompatibility.Ollama, KvCacheType.F32, KvCacheType.F32)]
     public void ExplicitKvCacheTypeOverridesTheCompatibilityPreset(LlmCompatibility compatibility, KvCacheType? explicitType, KvCacheType expected)
     {
         var options = new LlmEngineOptions { Compatibility = compatibility, KvCacheType = explicitType };
         Assert.Equal(expected, options.EffectiveKvCacheType);
+    }
+
+    [Fact]
+    public void EveryConstructorUsesF16ByDefault()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, $"synth-kv-default-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, "llama");
+            using var weights = LlmWeights.Load(path);
+            using var positional = new LlmEngine(weights, 64, 1, 1);
+            using var options = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 1, BatchThreads = 1 });
+            using var sequence = new LlmSequenceState(weights.Params, 64);
+            using var restored = LlmSequenceState.DeserializeCheckpoint(weights.Params, 64, sequence.SerializeCheckpoint(0));
+            foreach (var engine in new[] { positional, options })
+            {
+                using var created = engine.CreateSequence();
+                Assert.Equal(KvCacheType.F16, engine.KvCacheType);
+                Assert.Equal(KvCacheType.F16, created.KvCacheType);
+            }
+            Assert.Equal(KvCacheType.F16, sequence.KvCacheType);
+            Assert.Equal(KvCacheType.F16, restored.KvCacheType);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
     }
 
     [Fact]

@@ -120,7 +120,7 @@ engine.ForwardTokens(seq, tokens, logits, computeLogits: true);
 
 ### Compatibility Presets
 
-`--compat llama.cpp` and `--compat ollama` select the KV cache type and the sampling defaults of the other tool:
+`--compat llama.cpp` and `--compat ollama` select the sampling defaults of the other tool:
 
 ```bash
 tedd-llm serve --compat ollama
@@ -129,11 +129,10 @@ tedd-llm -m model.gguf -p "Hello" --compat llama.cpp
 
 | Default | No preset | `--compat llama.cpp` | `--compat ollama` |
 | :--- | :--- | :--- | :--- |
-| KV cache type on the CPU | `f32` | `f16` | `f16` |
 | Repeat penalty | 1.1 | 1.0 (off) | 1.0 (off) |
 | `top_p` / `min_p` | 0.95 / 0.05 | 0.95 / 0.05 | 0.9 / 0 (off) |
 
-- **Scope:** `run`, `serve`, `server`, and the llama-cli options use the complete preset. `bench` always selects the most probable token, so it uses only the KV cache type. In the library, `LlmEngineOptions.Compatibility` also selects only the KV cache type.
+- **Scope:** `run`, `serve`, `server`, and the llama-cli options use the preset. A preset also selects the KV cache type of the other tool, but `f16` is the default of all three tools on the CPU. Therefore, a preset has no effect on `bench`, which always selects the most probable token. In the library, `LlmEngineOptions.Compatibility` selects only the KV cache type, so it has no effect either.
 - **Limits:** a preset sets values. It does not change the other defaults below, such as the sampler order, and it does not make the output identical to the other tool. Tedd.LLM does not use `general.sampling.sequence` and `general.sampling.xtc_*`, and with Mirostat it still applies the penalties, but llama.cpp does not. It uses `mirostat` from a Modelfile, but Ollama ignores it. A renamed or symlinked `tedd-llm` does not select a preset.
 
 ### Priority of Sampling Values
@@ -150,33 +149,32 @@ Stop sequences are an exception: those of all sources apply together.
 
 ### KV Cache Type on the CPU
 
-By default, llama.cpp and Ollama store the attention keys and values (K and V) as `f16`, and Tedd.LLM stores them as `f32`, without rounding. Tedd.LLM also supports `f16`, but no quantized type such as `q8_0`.
+By default, Tedd.LLM stores the attention keys and values (K and V) as `f16`, as llama.cpp and Ollama do. Tedd.LLM also supports `f32`, but no quantized type such as `q8_0`. Up to version 0.2.1, the default was `f32`.
 
-Keep `f32` if you have no reason to change it. Select `f16` to halve the memory of the KV cache, to decode faster with a long context (see **Speed** below), or to round K and V in the same way as the other tools. The presets above also select `f16`.
+Keep `f16` if you have no reason to change it: it needs half the memory of `f32` and usually decodes faster with a long context (see **Speed** below). Select `f32` to store K and V without rounding, or to use the same type as version 0.2.1.
 
 ```bash
-# CPU inference with f16. K and V share one type, so one of -ctk and -ctv is enough.
-tedd-llm serve -ngl 0 -ctk f16
-tedd-llm -m model.gguf -p "Hello" -ngl 0 -ctk f16
+# CPU inference with f32. K and V share one type, so one of -ctk and -ctv is enough.
+tedd-llm serve -ngl 0 -ctk f32
+tedd-llm -m model.gguf -p "Hello" -ngl 0 -ctk f32
 
-# Or use the Ollama environment variable. PowerShell: $env:OLLAMA_KV_CACHE_TYPE = "f16"; tedd-llm serve -ngl 0
-OLLAMA_KV_CACHE_TYPE=f16 tedd-llm serve -ngl 0
+# Or use the Ollama environment variable. PowerShell: $env:OLLAMA_KV_CACHE_TYPE = "f32"; tedd-llm serve -ngl 0
+OLLAMA_KV_CACHE_TYPE=f32 tedd-llm serve -ngl 0
 ```
 
 ```csharp
 using var engine = new LlmEngine(weights, new LlmEngineOptions
 {
     MaxContextTokens = 4096,
-    KvCacheType = KvCacheType.F16,             // explicit type
-    // Compatibility = LlmCompatibility.Ollama // or: the default type of the other runtime
+    KvCacheType = KvCacheType.F32 // default: F16
 });
 ```
 
-- **Priority:** `-ctk`/`-ctv`, then `OLLAMA_KV_CACHE_TYPE`, then `--compat`, then `f32`. In the library, `KvCacheType` has priority over `Compatibility`.
+- **Priority:** `-ctk`/`-ctv`, then `OLLAMA_KV_CACHE_TYPE`, then `--compat`, then `f16`. In the library, `KvCacheType` has priority over `Compatibility`.
 - **Scope:** the type applies to all models of the process, or to one engine in the library. An HTTP request cannot select it. The Vulkan backend always uses `f32`, and the CLI uses Vulkan if it finds a suitable GPU. `-ngl 0` selects the CPU, but `num_gpu` in an `/api/*` request has priority.
 - **Other types:** `-ctk q8_0` is an error. An unsupported value in `OLLAMA_KV_CACHE_TYPE`, such as `q8_0`, selects `f16` with a warning.
 - **Range:** Tedd.LLM limits `f16` values to ±65504. llama.cpp stores larger values as infinity.
-- **Checkpoints:** `SerializeCheckpoint` always stores K and V as `f16`, so a restored `f32` sequence contains rounded values.
+- **Checkpoints:** `SerializeCheckpoint` always stores K and V as `f16`, so a restored `f32` sequence contains rounded values. An `f16` sequence does not change.
 
 **Memory:** the table shows the KV data of one sequence with 4,096 tokens. The model weights need additional memory, which does not depend on the KV type. On the CPU, the server can use such a cache for each of 4 simultaneous generations (`-np`).
 
@@ -191,7 +189,7 @@ The process can reserve more than this for both types, because the cache grows i
 
 **Output:** the type has only a small effect. In a test with these four models (`Q4_K_M`), Tedd.LLM and llama.cpp got the same previous tokens at each of 1,280 decode steps. The most probable token agreed with llama.cpp in 1,254 steps with `f32` and in 1,256 steps with `f16`. For scale, llama.cpp agreed with itself in 1,256 steps after a change from its default (`f16`) to `-fa off -ctk f32 -ctv f32`. The test used the CPU library of LLamaSharp 0.30.0 with 150-token prompts.
 
-**Speed:** with `f16`, each token reads half as much KV data, but every value must be converted to `f32` before use. In a test with Tedd.LLM 0.2.1 and these four models on a Ryzen 9 5950X, with 2,000 tokens in the context and 16 threads, `f16` increased the decode speed by 37 % (Qwen3-0.6B), 23 % (SmolLM2-360M), 7 % (Qwen2.5-0.5B), and 5 % (Qwen3.5-0.8B). With 4 threads, the increase was 21 % for Qwen3-0.6B, and the others changed by 3 % or less. With 150 tokens, the change was between -1 % and +5 %. The largest loss in the test was 2.5 % (SmolLM2-360M, 768 tokens, 4 threads). The prefill speed changed by less than 2 %.
+**Speed:** with `f16`, each token reads half as much KV data, but every value must be converted to `f32` before use. In a test with Tedd.LLM 0.2.1 and these four models on a Ryzen 9 5950X, with 2,000 tokens in the context and 16 threads, `f16` increased the decode speed by 37 % (Qwen3-0.6B), 23 % (SmolLM2-360M), 7 % (Qwen2.5-0.5B), and 5 % (Qwen3.5-0.8B). With 4 threads, the increase was 21 % for Qwen3-0.6B, and the others changed by 3 % or less. With 150 tokens, the change was between -1 % and +5 %. The largest loss in the test was 2.5 % (SmolLM2-360M, 768 tokens, 4 threads). The prefill speed changed by less than 2 %. The speed on CPUs without AVX2, such as Arm64, was not measured.
 
 The result depends on the model, the context length, and the computer, so measure it with your model. The first two commands compare both types with 2,000 tokens in the context. The last command is the equivalent test of llama.cpp with `f16`: compare its rows `pp2000` and `tg64 @ d2000`, not `tg64`.
 
@@ -202,7 +200,7 @@ tedd-llm bench -m model.gguf -ngl 0 -t 16 -p 2000 -n 64 -ctk f16
 llama-bench -m model.gguf -ngl 0 -dev none -t 16 -p 2000 -n 64 -d 0,2000
 ```
 
-The CPU table in the Benchmarks section compares the defaults: `f32` for Tedd.LLM and `f16` for llama.cpp and Ollama.
+The CPU values in the Benchmarks section were measured before the change of the default: with `f32` for Tedd.LLM and `f16` for llama.cpp and Ollama.
 
 For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash attention, which is on by default on the CPU, llama.cpp converts `f32` keys and values to `f16` before attention.
 
@@ -228,7 +226,7 @@ In a chat, Tedd.LLM removes several messages at a time. The next turns then star
 
 Tedd.LLM reads the RoPE scaling of a GGUF file: the factors of Llama 3.1 to 3.3, linear scaling, and YaRN. A model with LongRoPE tables gives an error.
 
-To compare the text of the tools, use greedy decoding with a preset, because the repeat penalty also changes greedy output: `--temp 0 --compat llama.cpp`, or `temperature` 0 in a request to a server with a preset. For a comparison with `llama-cli`, also add `-st` to both commands: `llama-cli` always applies the chat template to `-p`, and `tedd-llm` applies it only with an option such as `-st`. Small numerical differences can still change the text: in a test with 12 prompts for each of the four models and 32 new tokens, the greedy text was equal to that of `llama-server` for 22 of 48 prompts with the preset, and for 4 with only `-ctk f16`. `llama-server` was equal to itself for 21 prompts after a change of its CPU kernels and threads (`-nr -t 4` instead of `-t 2`). With random sampling, the text differs even with a preset.
+To compare the text of the tools, use greedy decoding with a preset, because the repeat penalty also changes greedy output: `--temp 0 --compat llama.cpp`, or `temperature` 0 in a request to a server with a preset. For a comparison with `llama-cli`, also add `-st` to both commands: `llama-cli` always applies the chat template to `-p`, and `tedd-llm` applies it only with an option such as `-st`. Small numerical differences can still change the text: in a test with 12 prompts for each of the four models and 32 new tokens, the greedy text was equal to that of `llama-server` for 22 of 48 prompts with the preset, and for 4 with only `-ctk f16`, which is now the default. `llama-server` was equal to itself for 21 prompts after a change of its CPU kernels and threads (`-nr -t 4` instead of `-t 2`). With random sampling, the text differs even with a preset.
 
 This table and the table of the presets were verified against the sources of llama.cpp b13554 and Ollama v0.40.21, which contains llama.cpp b12973. The Ollama columns apply to GGUF models.
 

@@ -987,7 +987,7 @@ public static class OllamaCommandHandler
     /// <summary>Explain the KV cache options in the short help of run, serve/server and bench.</summary>
     internal static void PrintKvCacheHelp()
     {
-        Console.WriteLine("KV cache: f32 is the default. K and V share one type, so one of -ctk/-ctv is enough. --compat ollama and --compat llama.cpp select f16.");
+        Console.WriteLine("KV cache: f16 is the default, also with --compat. f32 does not round K and V, but needs twice the memory. K and V share one type, so one of -ctk/-ctv is enough.");
         Console.WriteLine("          Priority: -ctk/-ctv, then OLLAMA_KV_CACHE_TYPE, then --compat. The Vulkan backend always uses f32.");
     }
 

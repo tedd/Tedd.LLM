@@ -1,6 +1,6 @@
 // Purpose: tests for the sources of the sampling values, with and without --compat.
 // Responsibilities: verify the defaults of each preset, the keys that it reads from a GGUF file and a Modelfile, the priority of the sources, and that run, llama-cli mode and every server endpoint use them.
-// Design intent: the tests of the commands compare generated text with the text for the same values given directly. -ctk f32 keeps the logits equal, because --compat also selects the KV cache type.
+// Design intent: the tests of the commands compare generated text with the text for the same values given directly. -ctk keeps the logits equal, because --compat and the environment also select the KV cache type.
 using System.Net.Http.Json;
 using System.Text.Json;
 using Tedd.LLM.Cli.Models;

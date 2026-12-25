@@ -1,5 +1,5 @@
 // Purpose: KV cache type selection shared by every command that loads a model (llama-cli mode, run, serve/server, bench).
-// Responsibilities: parse --compat (SamplingPreset uses it too), -ctk and -ctv, apply the priority option > OLLAMA_KV_CACHE_TYPE > preset > F32, and report when the active backend does not use the requested type.
+// Responsibilities: parse --compat (SamplingPreset uses it too), -ctk and -ctv, apply the priority option > OLLAMA_KV_CACHE_TYPE > preset > default (F16), and report when the active backend does not use the requested type.
 // Design intent: resolution does no I/O and receives the environment value as a parameter. The preset-to-type mapping stays in LlmEngineOptions.
 using Tedd.LLM.Model;
 
@@ -105,10 +105,11 @@ public sealed class KvCacheSettings
         return new KvCacheSettings(args.Compatibility, type, warning, quiet);
     }
 
-    /// <summary>Note for a user who requested F16 while the Vulkan backend is active. Returned once per instance; null when there is nothing to report.</summary>
+    /// <summary>Note for a user who requested F16 with an option, the environment or a preset while the Vulkan backend is active. The default is not a request. Returned once per instance; null when there is nothing to report.</summary>
     public string TakeVulkanNote(bool vulkanActive)
     {
-        if (_quiet || !vulkanActive || (Type ?? LlmEngineOptions.GetDefaultKvCacheType(Compatibility)) != KvCacheType.F16)
+        if (_quiet || !vulkanActive || (Type == null && Compatibility == LlmCompatibility.None) ||
+            (Type ?? LlmEngineOptions.GetDefaultKvCacheType(Compatibility)) != KvCacheType.F16)
             return null;
         return Interlocked.Exchange(ref _vulkanNoteTaken, 1) == 0
             ? "Note: the Vulkan backend keeps K/V in f32. The requested KV cache type f16 applies only to CPU inference."

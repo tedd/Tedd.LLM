@@ -40,7 +40,8 @@ public sealed partial class ArchitectureAndVulkanParityTests
             var batchCpu = new float[batchToks.Length][];
             for (var b = 0; b < batchToks.Length; b++) batchCpu[b] = new float[vocab];
 
-            using (var cpu = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 4, gpuBackend: null))
+            // F32, because the Vulkan backend also keeps K/V in FP32.
+            using (var cpu = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 4, BatchThreads = 4, KvCacheType = KvCacheType.F32 }))
             {
                 using var sPrefill = cpu.CreateSequence();
                 cpu.ForwardTokens(sPrefill, prompt, logitsPrefill, computeLogits: true);

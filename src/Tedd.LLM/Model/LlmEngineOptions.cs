@@ -1,22 +1,22 @@
 // Purpose: engine construction options, including the KV cache element type and compatibility presets for other runtimes.
 // Responsibilities: resolve the effective KV cache type from an explicit choice or a compatibility preset.
-// Design intent: Tedd.LLM keeps K/V in FP32 by default; llama.cpp and Ollama round K/V to FP16. Callers that must reproduce that rounding can select it.
+// Design intent: K/V are FP16 by default, as in llama.cpp and Ollama: half the memory, and faster decode with a long context. Callers that need K/V without rounding can select FP32.
 namespace Tedd.LLM.Model;
 
 /// <summary>Element type of the CPU key/value cache.</summary>
 public enum KvCacheType
 {
-    /// <summary>32-bit float. No rounding of K/V. This is the default.</summary>
+    /// <summary>32-bit float. No rounding of K/V. The Vulkan backend always uses this type.</summary>
     F32 = 0,
 
-    /// <summary>IEEE half precision, rounded to nearest even. Half the memory of <see cref="F32"/>. This is the default of llama.cpp and Ollama.</summary>
+    /// <summary>IEEE half precision, rounded to nearest even. Half the memory of <see cref="F32"/>. This is the default, as in llama.cpp and Ollama.</summary>
     F16 = 1
 }
 
-/// <summary>Preset that selects the default KV cache type of another runtime. It changes no other setting. The --compat option of tedd-llm also selects sampling defaults.</summary>
+/// <summary>Preset that selects the default KV cache type of another runtime. At this time, all presets select <see cref="KvCacheType.F16"/>. It changes no other setting. The --compat option of tedd-llm also selects sampling defaults.</summary>
 public enum LlmCompatibility
 {
-    /// <summary>Tedd.LLM defaults (<see cref="KvCacheType.F32"/>).</summary>
+    /// <summary>Tedd.LLM defaults (<see cref="KvCacheType.F16"/>).</summary>
     None = 0,
 
     /// <summary>llama.cpp defaults (<see cref="KvCacheType.F16"/>).</summary>
@@ -29,6 +29,9 @@ public enum LlmCompatibility
 /// <summary>Options for <see cref="LlmEngine"/>.</summary>
 public sealed class LlmEngineOptions
 {
+    /// <summary>KV cache element type for CPU inference without an explicit type or a compatibility preset.</summary>
+    internal const KvCacheType DefaultKvCacheType = Model.KvCacheType.F16;
+
     /// <summary>Maximum number of tokens in one sequence.</summary>
     public int MaxContextTokens { get; init; } = 4096;
 
@@ -86,7 +89,7 @@ public sealed class LlmEngineOptions
     /// <summary>Default KV cache element type of <paramref name="compatibility"/>.</summary>
     public static KvCacheType GetDefaultKvCacheType(LlmCompatibility compatibility) => compatibility switch
     {
-        LlmCompatibility.None => Model.KvCacheType.F32,
+        LlmCompatibility.None => DefaultKvCacheType,
         LlmCompatibility.LlamaCpp or LlmCompatibility.Ollama => Model.KvCacheType.F16,
         _ => throw new ArgumentOutOfRangeException(nameof(compatibility))
     };

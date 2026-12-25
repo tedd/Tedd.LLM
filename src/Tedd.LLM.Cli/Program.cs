@@ -140,8 +140,8 @@ public static class Program
               tedd-llm bench -m <model.gguf> -p 512 -n 128 -r 3   Measure prefill (pp) and decode (tg) tok/s
 
             Compatibility options (run, serve, server, bench and llama-cli flags):
-              --compat <none|ollama|llama.cpp>                    Use the KV cache type (f16) and, except bench, the sampling defaults of another tool
-              -ctk, -ctv <f32|f16>                                KV cache type on CPU (default: f32; overrides --compat and OLLAMA_KV_CACHE_TYPE)
+              --compat <none|ollama|llama.cpp>                    Use the sampling defaults (except bench) and the KV cache type (f16) of another tool
+              -ctk, -ctv <f32|f16>                                KV cache type on CPU (default: f16; overrides --compat and OLLAMA_KV_CACHE_TYPE)
 
             Drop-in executable aliases:
               Copy or symlink tedd-llm as `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to use their
@@ -152,7 +152,7 @@ public static class Program
               OLLAMA_MODELS             Model storage directory (default: ~/.tedd-llm/models)
               OLLAMA_KEEP_ALIVE         Loaded model idle TTL (default: 5m; 0 = unload immediately, -1 = forever)
               OLLAMA_CONTEXT_LENGTH     Default context length (default: 4096)
-              OLLAMA_KV_CACHE_TYPE      KV cache type on CPU: f32 or f16 (default: f32; other values select f16 with a warning)
+              OLLAMA_KV_CACHE_TYPE      KV cache type on CPU: f32 or f16 (default: f16; other values select f16 with a warning)
               OLLAMA_MAX_LOADED_MODELS  Max concurrent resident models (default: 1)
               OLLAMA_ORIGINS            Comma-separated CORS allowed origins (default: *)
               HF_TOKEN                  Optional Hugging Face bearer token for gated models

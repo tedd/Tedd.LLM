@@ -51,6 +51,7 @@ public sealed class LlmLayerKvCache : IDisposable
     /// <summary>First byte of the value rows, for pinning independent of <see cref="Type"/>.</summary>
     internal ref byte VData => ref DataOf(_v, _v16);
 
+    /// <summary>An FP32 cache for one KV head of size <paramref name="kvDim"/>.</summary>
     public LlmLayerKvCache(int kvDim, int maxTokens, int initialCapacity = 256, bool skipZeroInit = false)
         : this(kvDim, maxTokens, KvCacheType.F32, initialCapacity)
     {
@@ -226,8 +227,9 @@ public sealed class LlmSequenceState : IDisposable
     private float[] _hidden = [];
     private int _hiddenStart, _hiddenCount;
 
+    /// <summary>An empty sequence with the default KV cache type (<see cref="KvCacheType.F16"/>). <see cref="LlmEngine.CreateSequence"/> uses the type of the engine.</summary>
     public LlmSequenceState(LlmHyperParams hparams, int maxContextTokens, int initialCapacity = 256)
-        : this(hparams, maxContextTokens, KvCacheType.F32, initialCapacity)
+        : this(hparams, maxContextTokens, LlmEngineOptions.DefaultKvCacheType, initialCapacity)
     {
     }
 
@@ -560,9 +562,9 @@ public sealed class LlmSequenceState : IDisposable
             throw new InvalidOperationException("Hybrid recurrent sequences have no state for a shorter prefix.");
     }
 
-    /// <summary>Restore a sequence state from a RAM checkpoint produced by <see cref="SerializeCheckpoint"/>.</summary>
+    /// <summary>Restore a sequence state with the default KV cache type (<see cref="KvCacheType.F16"/>) from a RAM checkpoint produced by <see cref="SerializeCheckpoint"/>.</summary>
     public static LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot) =>
-        DeserializeCheckpoint(hparams, maxContextTokens, snapshot, KvCacheType.F32);
+        DeserializeCheckpoint(hparams, maxContextTokens, snapshot, LlmEngineOptions.DefaultKvCacheType);
 
     /// <summary>Restore a sequence state with KV cache type <paramref name="kvCacheType"/> from a RAM checkpoint. Snapshots do not depend on the cache type.</summary>
     public static unsafe LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot, KvCacheType kvCacheType)

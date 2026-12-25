@@ -110,9 +110,10 @@ public sealed class KvCacheSettingsTests
     [InlineData(null, "\"f32\"", "ollama", KvCacheType.F32)]
     [InlineData(null, null, "ollama", KvCacheType.F16)]
     [InlineData(null, "  ", "llama.cpp", KvCacheType.F16)]
-    [InlineData(null, "", "none", KvCacheType.F32)]
-    [InlineData(null, null, null, KvCacheType.F32)]
-    public void PriorityIsOptionThenEnvironmentThenPresetThenF32(string option, string environment, string compat, KvCacheType expected)
+    [InlineData(null, "", "none", KvCacheType.F16)]
+    [InlineData(null, "f32", null, KvCacheType.F32)]
+    [InlineData(null, null, null, KvCacheType.F16)]
+    public void PriorityIsOptionThenEnvironmentThenPresetThenF16(string option, string environment, string compat, KvCacheType expected)
     {
         var args = new List<string>();
         if (option != null) args.AddRange(["-ctk", option]);
@@ -141,7 +142,7 @@ public sealed class KvCacheSettingsTests
     }
 
     [Fact]
-    public void VulkanNoteAppearsOnceForEveryRouteToF16()
+    public void VulkanNoteAppearsOnceForEveryRequestOfF16ButNotForTheDefault()
     {
         KvCacheSettings[] f16 =
         [
@@ -157,6 +158,7 @@ public sealed class KvCacheSettingsTests
         }
 
         Assert.Null(KvCacheSettings.Resolve(Args(), null).TakeVulkanNote(vulkanActive: true));
+        Assert.Null(KvCacheSettings.Resolve(Args("--compat", "ollama", "-ctk", "f32"), null).TakeVulkanNote(vulkanActive: true));
         Assert.Null(KvCacheSettings.Resolve(Args("-ctk", "f16"), null, quiet: true).TakeVulkanNote(vulkanActive: true));
     }
 
@@ -169,22 +171,22 @@ public sealed class KvCacheSettingsTests
             var entry = store.Resolve(path);
 
             using (var loaded = LoadedModel.Load(entry, 64, 0, 2, 2))
-                Assert.Equal(KvCacheType.F32, loaded.Engine.KvCacheType);
-            using (var loaded = LoadedModel.Load(entry, 64, 0, 2, 2, kvCache: KvCacheSettings.Resolve(Args("-ctk", "f16"), null)))
                 Assert.Equal(KvCacheType.F16, loaded.Engine.KvCacheType);
+            using (var loaded = LoadedModel.Load(entry, 64, 0, 2, 2, kvCache: KvCacheSettings.Resolve(Args("-ctk", "f32"), null)))
+                Assert.Equal(KvCacheType.F32, loaded.Engine.KvCacheType);
             using (var loaded = LoadedModel.Load(entry, 64, 0, 2, 2, kvCache: KvCacheSettings.Resolve(Args("--compat", "llama.cpp"), null)))
                 Assert.Equal(KvCacheType.F16, loaded.Engine.KvCacheType);
 
-            using var manager = new ModelManager(store, 64, 0, 2, 2, KvCacheSettings.Resolve(Args("--compat", "ollama"), null));
+            using var manager = new ModelManager(store, 64, 0, 2, 2, KvCacheSettings.Resolve(Args("--compat", "ollama"), "f32"));
             using (var use = manager.GetOrLoadAsync(path).GetAwaiter().GetResult())
-                Assert.Equal(KvCacheType.F16, use.Model.Engine.KvCacheType);
+                Assert.Equal(KvCacheType.F32, use.Model.Engine.KvCacheType);
         });
     }
 
     [Theory]
     [InlineData("f16")]
     [InlineData("f32")]
-    public void BenchReportsTheTypeInJsonAndOnlyF16InMarkdown(string type)
+    public void BenchReportsTheTypeInJsonAndOnlyF32InMarkdown(string type)
     {
         WithModel((_, path) =>
         {
@@ -205,8 +207,8 @@ public sealed class KvCacheSettingsTests
             }
 
             var markdown = Bench("md");
-            Assert.Equal(type == "f16", markdown.Contains("F16 KV", StringComparison.OrdinalIgnoreCase));
-            Assert.DoesNotContain("f32", markdown, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(type == "f32", markdown.Contains("F32 KV", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain("f16", markdown, StringComparison.OrdinalIgnoreCase);
         });
     }
 

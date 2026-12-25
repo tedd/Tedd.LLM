@@ -136,7 +136,7 @@ public static class BenchCommandHandler
         }
         else
         {
-            // PlacementDescription names the KV cache type when it is not the default (f32).
+            // PlacementDescription names the KV cache type when it is not the default (f16 on the CPU).
             output.WriteLine("| model | size | backend | threads | test | t/s |");
             output.WriteLine("| :--- | ---: | :--- | ---: | :--- | ---: |");
             if (nPrompt > 0)

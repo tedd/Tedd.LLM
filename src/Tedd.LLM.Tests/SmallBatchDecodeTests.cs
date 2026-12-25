@@ -289,14 +289,14 @@ public sealed unsafe class SmallBatchDecodeTests
 
     [Theory]
     [MemberData(nameof(Models))]
-    public void SelectedLogitsHaveTheBitsOfAllLogits(string arch, GgmlType type)
+    public void SelectedLogitsHaveTheBitsOfAllLogits(string arch, GgmlType type, KvCacheType kv)
     {
         var path = Path.Combine(AppContext.BaseDirectory, $"selected-{arch}-{type}-{Guid.NewGuid():N}.gguf");
         try
         {
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
             using var weights = LlmWeights.Load(path);
-            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 4, BatchThreads = 3, KvCacheType = kv });
             var vocab = weights.Params.VocabSize;
             var rng = new Random(7);
             var all = new float[vocab];
@@ -323,25 +323,29 @@ public sealed unsafe class SmallBatchDecodeTests
         }
     }
 
-    public static TheoryData<string, GgmlType> Models()
+    public static TheoryData<string, GgmlType, KvCacheType> Models()
     {
-        var data = new TheoryData<string, GgmlType>();
-        foreach (var arch in new[] { "llama", "qwen2", "qwen3", "qwen35", "qwen35-equal", "lfm2", "gemma4" }) { data.Add(arch, GgmlType.F32); data.Add(arch, GgmlType.Q4_K); data.Add(arch, GgmlType.Q8_0); }
+        var data = new TheoryData<string, GgmlType, KvCacheType>();
+        foreach (var arch in new[] { "llama", "qwen2", "qwen3", "qwen35", "qwen35-equal", "lfm2", "gemma4" })
+        {
+            foreach (var type in new[] { GgmlType.F32, GgmlType.Q4_K, GgmlType.Q8_0 }) data.Add(arch, type, KvCacheType.F16);
+            data.Add(arch, GgmlType.Q4_K, KvCacheType.F32);
+        }
         foreach (var type in SyntheticWeights.AllTypes)
-            if (type is not (GgmlType.F32 or GgmlType.Q4_K or GgmlType.Q8_0)) data.Add("qwen3", type);
+            if (type is not (GgmlType.F32 or GgmlType.Q4_K or GgmlType.Q8_0)) data.Add("qwen3", type, KvCacheType.F16);
         return data;
     }
 
     [Theory]
     [MemberData(nameof(Models))]
-    public void AllLogitsAndSequenceStateHaveTheBitsOfSingleTokenDecode(string arch, GgmlType type)
+    public void AllLogitsAndSequenceStateHaveTheBitsOfSingleTokenDecode(string arch, GgmlType type, KvCacheType kv)
     {
         var path = Path.Combine(AppContext.BaseDirectory, $"small-batch-{arch}-{type}-{Guid.NewGuid():N}.gguf");
         try
         {
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
             using var weights = LlmWeights.Load(path);
-            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 4, BatchThreads = 3, KvCacheType = kv });
             var vocab = weights.Params.VocabSize;
             var recurrent = weights.Params.HasAnyRecurrentLayer;
             var rng = new Random(7);
@@ -382,7 +386,7 @@ public sealed unsafe class SmallBatchDecodeTests
 
     [Theory]
     [MemberData(nameof(Models))]
-    public void TokensWithoutLogitsChangeNeitherTheLogitsNorTheState(string arch, GgmlType type)
+    public void TokensWithoutLogitsChangeNeitherTheLogitsNorTheState(string arch, GgmlType type, KvCacheType kv)
     {
         // The layers behind the last KV cache or recurrent state calculate only the tokens whose logits the caller requests.
         var path = Path.Combine(AppContext.BaseDirectory, $"no-logits-{arch}-{type}-{Guid.NewGuid():N}.gguf");
@@ -391,7 +395,7 @@ public sealed unsafe class SmallBatchDecodeTests
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
             using var weights = LlmWeights.Load(path);
             Assert.Equal(arch == "gemma4" ? 1 : weights.Params.BlockCount - 1, weights.Params.LastStateLayer);
-            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 4);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 4, BatchThreads = 4, KvCacheType = kv });
             var vocab = weights.Params.VocabSize;
             var rng = new Random(11);
             var last = new float[vocab];
@@ -423,7 +427,7 @@ public sealed unsafe class SmallBatchDecodeTests
 
     [Theory]
     [MemberData(nameof(Models))]
-    public void LockstepDecodeHasTheBitsOfSingleTokenDecode(string arch, GgmlType type)
+    public void LockstepDecodeHasTheBitsOfSingleTokenDecode(string arch, GgmlType type, KvCacheType kv)
     {
         const int Sequences = 7;
         var path = Path.Combine(AppContext.BaseDirectory, $"lockstep-{arch}-{type}-{Guid.NewGuid():N}.gguf");
@@ -431,7 +435,7 @@ public sealed unsafe class SmallBatchDecodeTests
         {
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, type);
             using var weights = LlmWeights.Load(path);
-            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 4, BatchThreads = 3, KvCacheType = kv });
             var vocab = weights.Params.VocabSize;
             var rng = new Random(7);
             var single = new float[vocab];
@@ -467,22 +471,29 @@ public sealed unsafe class SmallBatchDecodeTests
     }
 
     [Theory]
-    [InlineData("llama")]
-    [InlineData("qwen3")]
-    [InlineData("qwen35")]
-    [InlineData("qwen35-equal")]
-    [InlineData("lfm2")]
-    [InlineData("gemma4")]
-    public void LargeLockstepBatchAgreesWithSingleTokenDecode(string arch)
+    [InlineData("llama", KvCacheType.F32, 1e-4f)]
+    [InlineData("llama", KvCacheType.F16, 4e-3f)]
+    [InlineData("qwen3", KvCacheType.F32, 1e-4f)]
+    [InlineData("qwen3", KvCacheType.F16, 4e-3f)]
+    [InlineData("qwen35", KvCacheType.F32, 1e-4f)]
+    [InlineData("qwen35", KvCacheType.F16, 4e-3f)]
+    [InlineData("qwen35-equal", KvCacheType.F32, 1e-4f)]
+    [InlineData("qwen35-equal", KvCacheType.F16, 4e-3f)]
+    [InlineData("lfm2", KvCacheType.F32, 1e-4f)]
+    [InlineData("lfm2", KvCacheType.F16, 4e-3f)]
+    [InlineData("gemma4", KvCacheType.F32, 1e-4f)]
+    [InlineData("gemma4", KvCacheType.F16, 4e-3f)]
+    public void LargeLockstepBatchAgreesWithSingleTokenDecode(string arch, KvCacheType kv, float tolerance)
     {
         // More sequences than one attention or DeltaNet dispatch can take. FP32 weights have no activation rounding, which would hide small errors.
+        // The kernels of a large batch add in another order, so an F16 cache can round a value to the other neighbor. In 100 runs per model, the largest F16 error was 1.7e-3 (gemma4).
         const int Sequences = 40;
         var path = Path.Combine(AppContext.BaseDirectory, $"lockstep-large-{arch}-{Guid.NewGuid():N}.gguf");
         try
         {
             ArchitectureAndVulkanParityTests.WriteSyntheticArchitectureGguf(path, arch, GgmlType.F32);
             using var weights = LlmWeights.Load(path);
-            using var engine = new LlmEngine(weights, maxContextTokens: 64, decodeThreads: 4, batchThreads: 3);
+            using var engine = new LlmEngine(weights, new LlmEngineOptions { MaxContextTokens = 64, DecodeThreads = 4, BatchThreads = 3, KvCacheType = kv });
             var vocab = weights.Params.VocabSize;
             var rng = new Random(9);
             var single = new float[vocab];
@@ -497,7 +508,7 @@ public sealed unsafe class SmallBatchDecodeTests
                 {
                     engine.ForwardTokens(expected[s], tokens.AsSpan(s, 1), single);
                     var error = single.Zip(logits[s], (a, b) => MathF.Abs(a - b)).Max();
-                    Assert.True(error <= 1e-4f * single.Max(MathF.Abs), $"{arch}: sequence {s}, step {step}, error {error}");
+                    Assert.True(error <= tolerance * single.Max(MathF.Abs), $"{arch} {kv}: sequence {s}, step {step}, error {error}");
                 }
             }
             foreach (var s in expected.Concat(actual)) s.Dispose();

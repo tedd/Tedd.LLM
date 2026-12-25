@@ -21,7 +21,7 @@
     "rounds": 8,
     "statistic": "median of 8 process means; Std is the standard deviation over the 8 rounds",
     "order": "engines interleaved in random order in each round, on a computer with almost no other load",
-    "settings": "tedd-llm bench and llama-bench: default KV cache types (f32 and f16), all logits calculated, no drafts. Ollama: /api/generate with num_ctx 4096",
+    "settings": "tedd-llm bench and llama-bench: default KV cache types of these versions (f32 and f16; the default of tedd-llm is f16 since then), all logits calculated, no drafts. Ollama: /api/generate with num_ctx 4096",
     "teddDecodeSpeedup": "geometric mean of the per-round decode ratio tedd-cpu / engine, with 95% confidence interval",
     "llamasharp": "measured 2026-12-22 on the same computer in normal use, thus not directly comparable"
   },
