@@ -10,7 +10,7 @@
 
   <!-- One version for all projects. A change of this value on the deploy branch releases the NuGet package. -->
   <PropertyGroup>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Authors>Tedd Hansen</Authors>
     <Company>Tedd Hansen</Company>
     <Product>Tedd.LLM</Product>

@@ -1,6 +1,7 @@
 // Purpose: unified HTTP API server implementing Ollama (/api/*), OpenAI (/v1/*), and llama.cpp llama-server (/completion, /tokenize, /detokenize, /health, /props, /slots) endpoints.
 // Responsibilities: act as a drop-in replacement backend for OllamaSharp, Ollama CLI, OpenAI SDKs, and llama.cpp server clients on one port.
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -15,7 +16,8 @@ namespace Tedd.LLM.Cli.Server;
 
 public sealed class ApiServer : IAsyncDisposable
 {
-    public const string ServerVersion = "0.1.0";
+    /// <summary>The version of Directory.Build.props, without the commit that the compiler adds.</summary>
+    public static readonly string ServerVersion = typeof(ApiServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion.Split('+')[0];
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {

@@ -36,7 +36,7 @@ public sealed class ModelPuller
             handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
 
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromHours(2) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("tedd-llm/0.1.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"tedd-llm/{Server.ApiServer.ServerVersion}");
 
         if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
             trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))

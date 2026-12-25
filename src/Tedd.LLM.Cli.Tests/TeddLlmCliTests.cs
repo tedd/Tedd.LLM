@@ -19,6 +19,10 @@ namespace Tedd.LLM.Cli.Tests;
 public sealed class TeddLlmCliTests
 {
     [Fact]
+    public void TheProgramShowsTheVersionOfTheBuild() =>
+        Assert.StartsWith(typeof(ApiServer).Assembly.GetName().Version.ToString(3), ApiServer.ServerVersion);
+
+    [Fact]
     public void ModelfileParserHandlesDirectivesMultilineBlocksAndParameters()
     {
         const string text = """"

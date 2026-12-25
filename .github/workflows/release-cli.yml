@@ -136,6 +136,7 @@ jobs:
           EXE: ${{ matrix.exe }}
           ARCHIVE: ${{ matrix.archive }}
           SMOKE_TEST: ${{ matrix.smoke_test }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
         run: |
           $stageDir = Join-Path $env:RUNNER_TEMP "tedd-llm-cli/$($env:RID)/stage"
           $outDir   = Join-Path $env:RUNNER_TEMP "tedd-llm-cli/$($env:RID)/dist"
@@ -161,8 +162,9 @@ jobs:
           }
 
           if ($env:SMOKE_TEST -eq 'true') {
-            & "$binPath" --version
-            if ($LASTEXITCODE -ne 0) { throw "Smoke test --version failed for $($env:RID)." }
+            $shown = & "$binPath" --version | Out-String
+            Write-Host $shown
+            if ($LASTEXITCODE -ne 0 -or -not $shown.Trim().EndsWith(" $env:VERSION")) { throw "Smoke test --version failed for $($env:RID): expected $env:VERSION." }
             & "$binPath" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Smoke test --help failed for $($env:RID)." }
           }
