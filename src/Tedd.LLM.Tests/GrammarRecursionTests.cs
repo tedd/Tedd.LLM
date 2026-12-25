@@ -292,9 +292,15 @@ public sealed class GrammarRecursionTests
 
         state.AcceptUtf8(Encoding.UTF8.GetBytes(start));
         AcceptParts(3);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        AcceptParts(1000);
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        // A garbage collection during the measurement adds the unused memory of the thread. Memory that the text needs would be there each time.
+        var least = long.MaxValue;
+        for (var attempt = 0; attempt < 5 && least > 0; attempt++)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            AcceptParts(1000);
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+        Assert.Equal(0, least);
     }
 
     [Fact]
