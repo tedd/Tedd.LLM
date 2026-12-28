@@ -9,7 +9,7 @@ A pure-C# .NET native CPU and GPU Large Language Model (LLM) inference engine an
 ## Highlights
 
 - **Pure C# + GLSL** — Memory-mapped GGUF v2/v3 reader, tokenizers, GBNF grammar sampler, quantized CPU SIMD kernels, and runtime-compiled SPIR-V Vulkan compute shaders owned directly in managed .NET.
-- **CPU & GPU Execution** — Multi-threaded AVX2/FMA CPU backend (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `BF16`, `F16`, `F32`) and full-offload Vulkan 1.2 Compute backend (Buffer Device Address push constants, subgroup-cooperative quantized MatMul, cooperative matrix tensor cores, single-submit staging fusion, automatic CPU fallback).
+- **CPU & GPU Execution** — Multi-threaded AVX2/FMA CPU backend (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `BF16`, `F16`, `F32`) with L3-cache topology placement and adaptive load control across Windows, Linux, and macOS, plus full-offload Vulkan 1.2 Compute backend (Buffer Device Address push constants, subgroup-cooperative quantized MatMul, cooperative matrix tensor cores, single-submit staging fusion, automatic CPU fallback).
 - **Modern Model Architectures** — `llama` (Llama / SmolLM2), `qwen2`, `qwen3`, `qwen35` (Gated DeltaNet + Conv1D + QG attention + partial NeoX RoPE, multi-token prediction), `lfm2` (ShortConv hybrid), and `gemma4` (SWA, shared KV layers, proportional RoPE, Per-Layer Embeddings, final logit softcapping, and its draft model for speculative decoding).
 - **Drop-In CLI & HTTP Server (`tedd-llm`)** — Single self-contained executable supporting both **Ollama** (`serve`, `run`, `pull`, `create`, `list`, `show`, `ps`, `cp`, `rm`, `stop` + `/api/*`) and **llama.cpp** (`-m`, `-p`, `-cnv`, `-ngl`, `--grammar`, `-j`, `server`, `bench` + `/completion`, `/tokenize`, `/v1/*`).
 - **Production Serving Features** — Prefix fork/rewind, FP16 KV checkpoint serialization, lockstep multi-sequence batched decode (`ForwardBatchSingleToken`), zero-allocation `TokenToSpan` UTF-8 decoding, and 3-tier AVX2 GBNF grammar-constrained sampling.
@@ -20,21 +20,21 @@ Isolated-process benchmarks (`pp=128`, `tg=64`, `ctx=2048`, `16t` CPU / RTX 4090
 
 | Model (`Q4_K_M`) | `tedd-vulkan` (C#) | `llama-bench` (CUDA) | `Ollama` GPU | `LLamaSharp` Vulkan | `Unsloth` 4-bit / BF16 | `tedd-cpu` (C#, 16t) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SmolLM2-360M** | **27,693 pp / 911.6 tg** | 17,114 / 810.1 | 7,905 / 586.8 | 13,087 / 373.1 | 984 / 19.1 · 1,214 / 12.9 | **2,054 pp / 139.8 tg** |
-| **Qwen2.5-0.5B** | **27,442 pp / 898.2 tg** | 21,173 / 793.9 | 6,689 / 398.1 | 14,613 / 385.3 | 1,319 / 22.3 · 2,130 / 21.2 | **1,870 pp / 98.1 tg** |
-| **Qwen3-0.6B** | **23,066 pp / 797.9 tg** | 22,003 / 730.4 | 5,763 / 463.4 | 11,391 / 377.2 | 774 / 17.3 · 1,060 / 14.7 | **1,558 pp / 89.1 tg** |
-| **Qwen3.5-0.8B** | **17,824 pp / 728.1 tg** | 16,169 / 576.1 | 3,491 / 387.0 | 13,470 / 282.3 | 748 / 11.7 · 1,094 / 13.8 | **1,262 pp / 66.2 tg** |
+| **SmolLM2-360M** | **27,693 pp / 911.6 tg** | 17,114 / 810.1 | 7,905 / 586.8 | 13,087 / 373.1 | 984 / 19.1 · 1,214 / 12.9 | **2,610 pp / 144.6 tg** |
+| **Qwen2.5-0.5B** | **27,442 pp / 898.2 tg** | 21,173 / 793.9 | 6,689 / 398.1 | 14,613 / 385.3 | 1,319 / 22.3 · 2,130 / 21.2 | **2,320 pp / 97.3 tg** |
+| **Qwen3-0.6B** | **23,066 pp / 797.9 tg** | 22,003 / 730.4 | 5,763 / 463.4 | 11,391 / 377.2 | 774 / 17.3 · 1,060 / 14.7 | **1,955 pp / 91.1 tg** |
+| **Qwen3.5-0.8B** | **17,824 pp / 728.1 tg** | 16,169 / 576.1 | 3,491 / 387.0 | 13,470 / 282.3 | 748 / 11.7 · 1,094 / 13.8 | **1,521 pp / 62.4 tg** |
 
-CPU engines, 16 threads (`pp / tg`, median of 8 interleaved rounds, 2026-12-24, llama.cpp build 13554, Ollama 0.40.21):
+CPU engines, 16 threads (`pp / tg`, median of 8 interleaved rounds, 2026-12-28, commit `8ca6a82`, llama.cpp build 13554, Ollama 0.40.26, LLamaSharp 0.30.0):
 
-| Model (`Q4_K_M`) | `tedd-cpu` (C#) | `llama-bench` CPU | `Ollama` CPU | `LLamaSharp` CPU (2026-12-22) |
+| Model (`Q4_K_M`) | `tedd-cpu` (C#) | `llama-bench` CPU | `Ollama` CPU | `LLamaSharp` CPU |
 | :--- | ---: | ---: | ---: | ---: |
-| **SmolLM2-360M** | **2,054 / 139.8** | 636 / 117.0 | 568 / 107.9 | 601 / 92.8 |
-| **Qwen2.5-0.5B** | **1,870 / 98.1** | 596 / 89.0 | 540 / 81.7 | 556 / 72.5 |
-| **Qwen3-0.6B** | **1,558 / 89.1** | 1,086 / 85.6 | 1,063 / 76.6 | 777 / 59.2 |
-| **Qwen3.5-0.8B** | **1,262 / 66.2** | 804 / 58.3 | 749 / 56.3 | 485 / 41.1 |
+| **SmolLM2-360M** | **2,610 / 144.6** | 628 / 107.7 | 575 / 99.4 | 615 / 100.0 |
+| **Qwen2.5-0.5B** | **2,320 / 97.3** | 586 / 82.8 | 535 / 74.8 | 574 / 79.2 |
+| **Qwen3-0.6B** | **1,955 / 91.1** | 1,052 / 77.8 | 1,071 / 70.9 | 917 / 70.8 |
+| **Qwen3.5-0.8B** | **1,521 / 62.4** | 786 / 53.7 | 733 / 52.4 | 512 / 43.0 |
 
-Each engine calculates all logits, and no drafts are in use. The computer had almost no other load, but it was in normal use for the `LLamaSharp` values, thus these are not directly comparable. The smallest difference in decode is that to `llama-bench` on Qwen3-0.6B: 1.04× (95% CI 1.02–1.07).
+All four engines ran interleaved in random order per round (3 timed repetitions after 3 warmups for `tedd-cpu`, `Ollama`, and `LLamaSharp`, and built-in warmup for `llama-bench`), all using their default `f16` KV cache, calculating all logits, and with no drafts, on a lightly loaded desktop (median background load 3.3–3.8 of 32 logical threads; rounds with transient background CPU spikes were discarded and re-run as whole rounds). Across the four models, per-round geometric mean decode speedups over `llama-bench` are 1.16× (95% CI 1.13–1.20) on Qwen2.5-0.5B, 1.18× (1.12–1.25) on Qwen3-0.6B, 1.18× (1.14–1.22) on Qwen3.5-0.8B, and 1.34× (1.24–1.45) on SmolLM2-360M.
 
 All throughput values are tokens/second (higher is better). See interactive charts, `Q8_0` parity results (64/64 exact greedy match vs Unsloth BF16 on SmolLM2-360M at 807.0 tok/s), and full CPU/GPU tables on the [GitHub Pages site](https://tedd.github.io/Tedd.LLM/#benchmarks).
 
@@ -200,7 +200,7 @@ tedd-llm bench -m model.gguf -ngl 0 -t 16 -p 2000 -n 64 -ctk f16
 llama-bench -m model.gguf -ngl 0 -dev none -t 16 -p 2000 -n 64 -d 0,2000
 ```
 
-The CPU values in the Benchmarks section were measured before the change of the default: with `f32` for Tedd.LLM and `f16` for llama.cpp and Ollama.
+The CPU values in the Benchmarks section were measured with the default `f16` KV cache on all four engines.
 
 For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash attention, which is on by default on the CPU, llama.cpp converts `f32` keys and values to `f16` before attention.
 

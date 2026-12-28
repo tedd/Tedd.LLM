@@ -32,12 +32,12 @@ const backendProfiles = {
   cpu: {
     barLabel: "CPU · AVX2 / FMA SIMD",
     computeTitle: "Multi-threaded AVX2 / FMA kernels",
-    computeDetail: "20 GGML quant & float formats · separate decode/batch thread pools · zero-copy mmap weights",
+    computeDetail: "20 GGML quant & float formats · L3-topology placement & adaptive load control (Win/Linux/macOS)",
     computeTag: "AVX2 · FMA",
-    cacheTitle: "Host KV & recurrent state",
-    cacheDetail: "Lazy-grown KV buffers · O(1) prefix rewind · fast deep fork · FP16 RAM snapshots",
+    cacheTitle: "Host F16 KV & recurrent state",
+    cacheDetail: "Default F16 KV cache (optional F32) · O(1) prefix rewind · fast deep fork · FP16 RAM snapshots",
     cacheTag: "Host RAM",
-    placement: "CPU (8d/8b threads) · zero native inference binaries"
+    placement: "CPU (16d/16b threads) · zero native inference binaries"
   }
 };
 
@@ -87,11 +87,12 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 12.9, prefill: 1213.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 139.8, prefill: 2054.1, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 117.0, prefill: 635.8, ours: false },
-        { label: "Ollama · CPU", decode: 107.9, prefill: 567.6, ours: false },
-        { label: "LLamaSharp · CPU (2026-12-22)", decode: 92.8, prefill: 600.8, ours: false }
-      ]
+        { label: "Tedd.LLM · CPU (C#)", decode: 144.6, prefill: 2610.4, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 107.7, prefill: 627.8, ours: false },
+        { label: "LLamaSharp · CPU", decode: 100.0, prefill: 614.8, ours: false },
+        { label: "Ollama · CPU", decode: 99.4, prefill: 575.2, ours: false }
+      ],
+      cpuDecodeNote: "Per-round geometric mean vs llama.cpp CLI: 1.34× (95% CI 1.24–1.45)."
     },
     "qwen25-0.5b": {
       meta: "379.4 MiB · qwen2 arch · 24 layers · pp=128, tg=64 · 64/64 exact Vulkan parity vs LLamaSharp",
@@ -104,11 +105,12 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 21.2, prefill: 2130.1, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 98.1, prefill: 1869.6, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 89.0, prefill: 595.6, ours: false },
-        { label: "Ollama · CPU", decode: 81.7, prefill: 539.9, ours: false },
-        { label: "LLamaSharp · CPU (2026-12-22)", decode: 72.5, prefill: 556.4, ours: false }
-      ]
+        { label: "Tedd.LLM · CPU (C#)", decode: 97.3, prefill: 2319.5, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 82.8, prefill: 585.7, ours: false },
+        { label: "LLamaSharp · CPU", decode: 79.2, prefill: 573.5, ours: false },
+        { label: "Ollama · CPU", decode: 74.8, prefill: 535.2, ours: false }
+      ],
+      cpuDecodeNote: "Per-round geometric mean vs llama.cpp CLI: 1.16× (95% CI 1.13–1.20)."
     },
     "qwen3-0.6b": {
       meta: "378.3 MiB · qwen3 arch · 28 layers · pp=128, tg=64 · 64/64 exact Vulkan parity vs LLamaSharp",
@@ -121,12 +123,12 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · BF16 (CUDA)", decode: 14.7, prefill: 1059.5, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 89.1, prefill: 1558.2, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 85.6, prefill: 1085.9, ours: false },
-        { label: "Ollama · CPU", decode: 76.6, prefill: 1063.1, ours: false },
-        { label: "LLamaSharp · CPU (2026-12-22)", decode: 59.2, prefill: 777.0, ours: false }
+        { label: "Tedd.LLM · CPU (C#)", decode: 91.1, prefill: 1954.9, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 77.8, prefill: 1052.1, ours: false },
+        { label: "Ollama · CPU", decode: 70.9, prefill: 1070.8, ours: false },
+        { label: "LLamaSharp · CPU", decode: 70.8, prefill: 916.7, ours: false }
       ],
-      cpuDecodeNote: "Mean ratio of the 8 rounds: 1.04× (95% CI 1.02–1.07)."
+      cpuDecodeNote: "Per-round geometric mean vs llama.cpp CLI: 1.18× (95% CI 1.12–1.25)."
     },
     "qwen35-0.8b": {
       meta: "504.8 MiB · qwen35 Gated DeltaNet · 24 layers · pp=128, tg=64 · 32/32 native Vulkan parity",
@@ -139,11 +141,12 @@ if (benchModelSelect && benchDeviceSelect) {
         { label: "Unsloth · 4-bit (CUDA)", decode: 11.7, prefill: 747.7, ours: false, unsloth: true }
       ],
       cpu: [
-        { label: "Tedd.LLM · CPU (C#)", decode: 66.2, prefill: 1262.1, ours: true },
-        { label: "llama.cpp CLI · CPU", decode: 58.3, prefill: 803.9, ours: false },
-        { label: "Ollama · CPU", decode: 56.3, prefill: 749.5, ours: false },
-        { label: "LLamaSharp · CPU (2026-12-22)", decode: 41.1, prefill: 485.1, ours: false }
-      ]
+        { label: "Tedd.LLM · CPU (C#)", decode: 62.4, prefill: 1521.0, ours: true },
+        { label: "llama.cpp CLI · CPU", decode: 53.7, prefill: 785.8, ours: false },
+        { label: "Ollama · CPU", decode: 52.4, prefill: 733.1, ours: false },
+        { label: "LLamaSharp · CPU", decode: 43.0, prefill: 511.8, ours: false }
+      ],
+      cpuDecodeNote: "Per-round geometric mean vs llama.cpp CLI: 1.18× (95% CI 1.14–1.22)."
     }
   };
 
