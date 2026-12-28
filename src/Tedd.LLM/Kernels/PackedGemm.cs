@@ -333,6 +333,7 @@ internal static unsafe partial class PackedGemm
         {
             RunGroup(ref j, tile, p, r0, sums, memory, p + 1, r0, null, 0);
             RunGroup(ref j, tile, p + 1, r0, sums + (long)j.TileTokens * Rows, memory, nextP, nextRow, target, p->M);
+            ApplyActivationInPlace(sums, sums + (long)j.TileTokens * Rows, tile.Count, j.Act == GemmActivation.GeGlu);
         }
         else
         {
@@ -349,8 +350,7 @@ internal static unsafe partial class PackedGemm
         var sums = (float*)(memory + PanelBytes);
         var target = p->Out + (long)tile.Start * p->M + r0;
         var rows = Math.Min(Rows, p->M - r0);
-        if (gated) ApplyActivation(sums, sums + (long)j.TileTokens * Rows, target, p->M, tile.Count, rows, j.Act == GemmActivation.GeGlu);
-        else CopyGroup(sums, target, p->M, p->Bias == null ? null : p->Bias + r0, rows, tile.Count, p->Adds);
+        CopyGroup(sums, target, p->M, gated || p->Bias == null ? null : p->Bias + r0, rows, tile.Count, !gated && p->Adds);
     }
 
     /// <summary>The tokens and the group of a unit. The units of one tile are consecutive, so that a worker keeps the activations of the tile in its L2 cache.</summary>
@@ -405,16 +405,12 @@ internal static unsafe partial class PackedGemm
         }
     }
 
-    private static void ApplyActivation(float* gate, float* up, float* dst, long stride, int tokens, int rows, bool gelu)
+    private static void ApplyActivationInPlace(float* gate, float* up, int tokens, bool gelu)
     {
-        float* buf = stackalloc float[Rows];
-        for (var t = 0; t < tokens; t++, gate += Rows, up += Rows, dst += stride)
+        for (var t = 0; t < tokens; t++, gate += Rows, up += Rows)
         {
-            var o = rows == Rows ? dst : buf;
-            CpuTensorOps.ApplyAct8(gate, up, o, gelu);
-            CpuTensorOps.ApplyAct8(gate + 8, up + 8, o + 8, gelu);
-            if (rows != Rows)
-                for (var r = 0; r < rows; r++) dst[r] = buf[r];
+            CpuTensorOps.ApplyAct8(gate, up, gate, gelu);
+            CpuTensorOps.ApplyAct8(gate + 8, up + 8, gate + 8, gelu);
         }
     }
 
@@ -433,10 +429,10 @@ internal static unsafe partial class PackedGemm
         var w = p->W + r0 * p->RowBytes;
         var panels = p->PanelsOf(r0);
         var isK = GgmlTypeInfo.IsKQuant(p->Type);
-        new Span<float>(acc, tokens * Rows).Clear();
 
         for (var c = 0; c < j.K; c += blockCols)
         {
+            var first = c == 0;
             var cols = Math.Min(blockCols, j.K - c);
             if (panels != null) PackInterleaved(p->Type, panels, p->PanelBytes, j.K, c, cols, panel);
             else Pack(p->Type, w, p->RowBytes, rows, c, cols, panel);
@@ -468,21 +464,21 @@ internal static unsafe partial class PackedGemm
                     // Less than 4 tokens occur only in the last tile of a pass with thousands of tokens.
                     switch (n)
                     {
-                        case 6: KernelF<N6>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
-                        case 5: KernelF<N5>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
-                        case 4: KernelF<N4>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
-                        case 3: KernelF<N3>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
-                        case 2: KernelF<N2>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
-                        default: KernelF<N1>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows); break;
+                        case 6: KernelF<N6>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows, first); break;
+                        case 5: KernelF<N5>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows, first); break;
+                        case 4: KernelF<N4>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows, first); break;
+                        case 3: KernelF<N3>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows, first); break;
+                        case 2: KernelF<N2>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows, first); break;
+                        default: KernelF<N1>((float*)panel, cols, x + t * FBlockCols, acc + t * Rows, first); break;
                     }
                     continue;
                 }
                 switch (n)
                 {
-                    case 4: Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
-                    case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
-                    case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
-                    default: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows); break;
+                    case 4: Kernel<N4>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows, first); break;
+                    case 3: Kernel<N3>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows, first); break;
+                    case 2: Kernel<N2>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows, first); break;
+                    default: Kernel<N1>(p->Type, panel, cols, q + t * j.QStride, j.QStride, meta + t * metaStride, metaStride, acc + t * Rows, Rows, first); break;
                 }
             }
             next.Advance(int.MaxValue);
@@ -548,26 +544,26 @@ internal static unsafe partial class PackedGemm
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Kernel<TN>(GgmlType type, byte* panel, int cols, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride) where TN : struct, ITokens
+    private static void Kernel<TN>(GgmlType type, byte* panel, int cols, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride, bool first) where TN : struct, ITokens
     {
         switch (type)
         {
-            case GgmlType.Q4_K: KernelK<TN, Q4KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.Q5_K: KernelK<TN, Q5KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.Q2_K: KernelK16<TN, Q2KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.IQ4_XS: KernelK<TN, IQ4XSFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.IQ3_S: KernelK<TN, Q4KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.Q4_K: KernelK<TN, Q4KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.Q5_K: KernelK<TN, Q5KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.Q2_K: KernelK16<TN, Q2KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.IQ4_XS: KernelK<TN, IQ4XSFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.IQ3_S: KernelK<TN, Q4KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
             case GgmlType.IQ2_S:
             case GgmlType.IQ2_XS:
-            case GgmlType.IQ2_XXS: KernelK16<TN, IQ2Format>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.IQ2_XXS: KernelK16<TN, IQ2Format>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
             case GgmlType.IQ3_XXS:
             case GgmlType.Q3_K:
-            case GgmlType.Q6_K: KernelK16<TN, Q6KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.Q4_0: KernelB<TN, Q40Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.Q4_1: KernelB<TN, Q41Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.Q5_0: KernelB<TN, Q50Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride); break;
-            case GgmlType.Q5_1: KernelB<TN, Q51Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride); break;
-            default: KernelB<TN, Q80Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride); break;
+            case GgmlType.Q6_K: KernelK16<TN, Q6KFormat>(panel, cols / 256, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.Q4_0: KernelB<TN, Q40Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.Q4_1: KernelB<TN, Q41Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.Q5_0: KernelB<TN, Q50Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride, first); break;
+            case GgmlType.Q5_1: KernelB<TN, Q51Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride, first); break;
+            default: KernelB<TN, Q80Format>(panel, cols / 32, q, qStride, meta, metaStride, acc, accStride, first); break;
         }
     }
 
@@ -1137,7 +1133,7 @@ internal static unsafe partial class PackedGemm
     /// IQ4_XS is (low nibble + 16 * high nibble - 128) and runs as two planes of 32 columns, because u8 products saturate int16. The scales of the high plane contain the factor 16.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void KernelK<TN, TF>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride)
+    private static void KernelK<TN, TF>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride, bool first)
         where TN : struct, ITokens where TF : struct, IFormat
     {
         byte* raw = stackalloc byte[8 * 32 + 32];
@@ -1147,8 +1143,8 @@ internal static unsafe partial class PackedGemm
         {
             var wp = w + (TF.TwoPlanes ? KTwoWeights : KWeights);
             var sc = (short*)(w + KScales);
-            for (var i = 0; i < 2 * TN.N; i++) Avx.Store(sum + i * 8, Vector256<int>.Zero);
-            for (var part = TF.TwoPlanes ? 16 : 8 * TF.Splits; part > 0; part--)
+            var firstPart = TF.TwoPlanes ? 16 : 8 * TF.Splits;
+            for (var part = firstPart; part > 0; part--)
             {
                 var a00 = Vector256<short>.Zero; var a01 = a00; var a10 = a00; var a11 = a00; var a20 = a00; var a21 = a00; var a30 = a00; var a31 = a00;
                 Step<TN>(wp, q, q1, q2, q3, 0, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
@@ -1166,15 +1162,40 @@ internal static unsafe partial class PackedGemm
                 if (!TF.TwoPlanes || (part & 1) != 0) q += 32 / TF.Splits;
                 var s0 = Avx.LoadVector256(sc);
                 var s1 = Avx.LoadVector256(sc + 16);
-                AddInt32(sum, Avx2.MultiplyAddAdjacent(a00, s0));
-                AddInt32(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
-                if (TN.N > 1) { AddInt32(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); AddInt32(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
-                if (TN.N > 2) { AddInt32(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); AddInt32(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
-                if (TN.N > 3) { AddInt32(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); AddInt32(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                if (part == firstPart)
+                {
+                    Avx.Store(sum, Avx2.MultiplyAddAdjacent(a00, s0));
+                    Avx.Store(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
+                    if (TN.N > 1) { Avx.Store(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); Avx.Store(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
+                    if (TN.N > 2) { Avx.Store(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); Avx.Store(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
+                    if (TN.N > 3) { Avx.Store(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); Avx.Store(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                }
+                else
+                {
+                    AddInt32(sum, Avx2.MultiplyAddAdjacent(a00, s0));
+                    AddInt32(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
+                    if (TN.N > 1) { AddInt32(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); AddInt32(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
+                    if (TN.N > 2) { AddInt32(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); AddInt32(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
+                    if (TN.N > 3) { AddInt32(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); AddInt32(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                }
                 // A scale covers 32 columns.
                 if (TF.Splits == 1 || (part & 1) != 0) sc += 32;
             }
 
+            var overwrite = first && sb == 0;
+            var wD0 = Avx.LoadVector256((float*)w);
+            var wD1 = Avx.LoadVector256((float*)w + 8);
+            var wDm0 = TF.TwoPlanes ? Vector256<float>.Zero : Avx.LoadVector256((float*)w + 16);
+            var wDm1 = TF.TwoPlanes ? Vector256<float>.Zero : Avx.LoadVector256((float*)w + 24);
+            var mp0 = (short*)(w + KMins);
+            var m00 = Avx.LoadVector256(mp0);
+            var m01 = Avx.LoadVector256(mp0 + 32);
+            var m02 = Avx.LoadVector256(mp0 + 64);
+            var m03 = Avx.LoadVector256(mp0 + 96);
+            var m10 = Avx.LoadVector256(mp0 + 16);
+            var m11 = Avx.LoadVector256(mp0 + 48);
+            var m12 = Avx.LoadVector256(mp0 + 80);
+            var m13 = Avx.LoadVector256(mp0 + 112);
             for (var t = 0; t < TN.N; t++)
             {
                 var mt = meta + t * metaStride;
@@ -1183,22 +1204,28 @@ internal static unsafe partial class PackedGemm
                 var b23 = Avx2.BroadcastScalarToVector256((int*)(mt + KSums32) + 1).AsInt16();
                 var b45 = Avx2.BroadcastScalarToVector256((int*)(mt + KSums32) + 2).AsInt16();
                 var b67 = Avx2.BroadcastScalarToVector256((int*)(mt + KSums32) + 3).AsInt16();
-                for (var v = 0; v < 2; v++)
+                var mins0 = Avx2.Add(
+                    Avx2.Add(Avx2.MultiplyAddAdjacent(b01, m00), Avx2.MultiplyAddAdjacent(b23, m01)),
+                    Avx2.Add(Avx2.MultiplyAddAdjacent(b45, m02), Avx2.MultiplyAddAdjacent(b67, m03)));
+                var mins1 = Avx2.Add(
+                    Avx2.Add(Avx2.MultiplyAddAdjacent(b01, m10), Avx2.MultiplyAddAdjacent(b23, m11)),
+                    Avx2.Add(Avx2.MultiplyAddAdjacent(b45, m12), Avx2.MultiplyAddAdjacent(b67, m13)));
+                var a = acc + t * accStride;
+                var prev0 = overwrite ? Vector256<float>.Zero : Avx.LoadVector256(a);
+                var prev1 = overwrite ? Vector256<float>.Zero : Avx.LoadVector256(a + 8);
+                if (TF.TwoPlanes)
                 {
-                    var mp = (short*)(w + KMins + v * 32);
-                    var mins = Avx2.Add(
-                        Avx2.Add(Avx2.MultiplyAddAdjacent(b01, Avx.LoadVector256(mp)), Avx2.MultiplyAddAdjacent(b23, Avx.LoadVector256(mp + 32))),
-                        Avx2.Add(Avx2.MultiplyAddAdjacent(b45, Avx.LoadVector256(mp + 64)), Avx2.MultiplyAddAdjacent(b67, Avx.LoadVector256(mp + 96))));
-                    var a = acc + t * accStride + v * 8;
-                    if (TF.TwoPlanes)
-                    {
-                        // The minimum is an integer times D.
-                        var total = Avx2.Subtract(Avx.LoadVector256(sum + t * 16 + v * 8), mins);
-                        Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + v * 8)), Avx.ConvertToVector256Single(total), Avx.LoadVector256(a)));
-                        continue;
-                    }
-                    var f = Fma.MultiplyAddNegated(Avx.Multiply(d, Avx.LoadVector256((float*)w + 16 + v * 8)), Avx.ConvertToVector256Single(mins), Avx.LoadVector256(a));
-                    Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + v * 8)), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16 + v * 8)), f));
+                    var total0 = Avx2.Subtract(Avx.LoadVector256(sum + t * 16), mins0);
+                    var total1 = Avx2.Subtract(Avx.LoadVector256(sum + t * 16 + 8), mins1);
+                    Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, wD0), Avx.ConvertToVector256Single(total0), prev0));
+                    Avx.Store(a + 8, Fma.MultiplyAdd(Avx.Multiply(d, wD1), Avx.ConvertToVector256Single(total1), prev1));
+                }
+                else
+                {
+                    var f0 = Fma.MultiplyAddNegated(Avx.Multiply(d, wDm0), Avx.ConvertToVector256Single(mins0), prev0);
+                    var f1 = Fma.MultiplyAddNegated(Avx.Multiply(d, wDm1), Avx.ConvertToVector256Single(mins1), prev1);
+                    Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, wD0), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16)), f0));
+                    Avx.Store(a + 8, Fma.MultiplyAdd(Avx.Multiply(d, wD1), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16 + 8)), f1));
                 }
             }
         }
@@ -1210,7 +1237,7 @@ internal static unsafe partial class PackedGemm
     /// The values of the 2-bit IQ types are larger (43), so they are two planes with the same scales.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void KernelK16<TN, TF>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride)
+    private static void KernelK16<TN, TF>(byte* w, int superBlocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride, bool first)
         where TN : struct, ITokens where TF : struct, IFormat
     {
         byte* raw = stackalloc byte[8 * 32 + 32];
@@ -1222,8 +1249,8 @@ internal static unsafe partial class PackedGemm
             var wp = w + (TF.HasMinimum ? K2Weights : K6Weights);
             var sc = (short*)(w + (TF.HasMinimum ? K2Scales : K6Scales));
             var start = meta + KPairs16;
-            for (var i = 0; i < 2 * TN.N; i++) Avx.Store(sum + i * 8, Vector256<int>.Zero);
-            for (var group = TF.TwoPlanes ? 32 : 16; group > 0; group--)
+            var firstGroup = TF.TwoPlanes ? 32 : 16;
+            for (var group = firstGroup; group > 0; group--)
             {
                 var a00 = TF.HasMinimum ? Vector256<short>.Zero : Avx2.BroadcastScalarToVector256((int*)start).AsInt16(); var a01 = a00;
                 var a10 = TN.N > 1 && !TF.HasMinimum ? Avx2.BroadcastScalarToVector256((int*)(start + m1)).AsInt16() : Vector256<short>.Zero; var a11 = a10;
@@ -1235,32 +1262,53 @@ internal static unsafe partial class PackedGemm
                 Step<TN>(wp, q, q1, q2, q3, 3, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
                 var s0 = Avx.LoadVector256(sc);
                 var s1 = Avx.LoadVector256(sc + 16);
-                AddInt32(sum, Avx2.MultiplyAddAdjacent(a00, s0));
-                AddInt32(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
-                if (TN.N > 1) { AddInt32(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); AddInt32(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
-                if (TN.N > 2) { AddInt32(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); AddInt32(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
-                if (TN.N > 3) { AddInt32(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); AddInt32(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                if (group == firstGroup)
+                {
+                    Avx.Store(sum, Avx2.MultiplyAddAdjacent(a00, s0));
+                    Avx.Store(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
+                    if (TN.N > 1) { Avx.Store(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); Avx.Store(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
+                    if (TN.N > 2) { Avx.Store(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); Avx.Store(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
+                    if (TN.N > 3) { Avx.Store(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); Avx.Store(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                }
+                else
+                {
+                    AddInt32(sum, Avx2.MultiplyAddAdjacent(a00, s0));
+                    AddInt32(sum + 8, Avx2.MultiplyAddAdjacent(a01, s1));
+                    if (TN.N > 1) { AddInt32(sum + 16, Avx2.MultiplyAddAdjacent(a10, s0)); AddInt32(sum + 24, Avx2.MultiplyAddAdjacent(a11, s1)); }
+                    if (TN.N > 2) { AddInt32(sum + 32, Avx2.MultiplyAddAdjacent(a20, s0)); AddInt32(sum + 40, Avx2.MultiplyAddAdjacent(a21, s1)); }
+                    if (TN.N > 3) { AddInt32(sum + 48, Avx2.MultiplyAddAdjacent(a30, s0)); AddInt32(sum + 56, Avx2.MultiplyAddAdjacent(a31, s1)); }
+                }
                 wp += 256;
                 if (TF.TwoPlanes && (group & 1) == 0) continue; // The second plane is next.
                 q += 16; sc += 32; start += 4;
             }
 
+            var overwrite = first && sb == 0;
+            var wD0 = Avx.LoadVector256((float*)w);
+            var wD1 = Avx.LoadVector256((float*)w + 8);
+            var wDm0 = TF.HasMinimum ? Avx.LoadVector256((float*)w + 16) : Vector256<float>.Zero;
+            var wDm1 = TF.HasMinimum ? Avx.LoadVector256((float*)w + 24) : Vector256<float>.Zero;
             for (var t = 0; t < TN.N; t++)
             {
                 var d = Avx.BroadcastScalarToVector256((float*)(meta + t * metaStride));
                 var a = acc + t * accStride;
+                var prev0 = overwrite ? Vector256<float>.Zero : Avx.LoadVector256(a);
+                var prev1 = overwrite ? Vector256<float>.Zero : Avx.LoadVector256(a + 8);
                 if (TF.HasMinimum)
                 {
-                    for (var v = 0; v < 2; v++)
+                    var mins0 = Vector256<int>.Zero;
+                    var mins1 = Vector256<int>.Zero;
+                    for (var i = 0; i < 8; i++)
                     {
-                        var mins = Vector256<int>.Zero;
-                        for (var i = 0; i < 8; i++)
-                            mins = Avx2.Add(mins, Avx2.MultiplyAddAdjacent(Avx2.BroadcastScalarToVector256((int*)(meta + t * metaStride + KSums16) + i).AsInt16(), Avx.LoadVector256((short*)(w + K2Mins + i * 64 + v * 32))));
-                        Avx.Store(a + v * 8, Fma.MultiplyAddNegated(Avx.Multiply(d, Avx.LoadVector256((float*)w + 16 + v * 8)), Avx.ConvertToVector256Single(mins), Avx.LoadVector256(a + v * 8)));
+                        var b = Avx2.BroadcastScalarToVector256((int*)(meta + t * metaStride + KSums16) + i).AsInt16();
+                        mins0 = Avx2.Add(mins0, Avx2.MultiplyAddAdjacent(b, Avx.LoadVector256((short*)(w + K2Mins + i * 64))));
+                        mins1 = Avx2.Add(mins1, Avx2.MultiplyAddAdjacent(b, Avx.LoadVector256((short*)(w + K2Mins + i * 64 + 32))));
                     }
+                    prev0 = Fma.MultiplyAddNegated(Avx.Multiply(d, wDm0), Avx.ConvertToVector256Single(mins0), prev0);
+                    prev1 = Fma.MultiplyAddNegated(Avx.Multiply(d, wDm1), Avx.ConvertToVector256Single(mins1), prev1);
                 }
-                Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w)), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16)), Avx.LoadVector256(a)));
-                Avx.Store(a + 8, Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + 8)), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16 + 8)), Avx.LoadVector256(a + 8)));
+                Avx.Store(a, Fma.MultiplyAdd(Avx.Multiply(d, wD0), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16)), prev0));
+                Avx.Store(a + 8, Fma.MultiplyAdd(Avx.Multiply(d, wD1), Avx.ConvertToVector256Single(Avx.LoadVector256(sum + t * 16 + 8)), prev1));
             }
         }
     }
@@ -1272,7 +1320,7 @@ internal static unsafe partial class PackedGemm
     /// Q4_1 / Q5_1 are the same with one more product: (the value of the middle code) * (the sum of the columns).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void KernelB<TN, TF>(byte* w, int blocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride)
+    private static void KernelB<TN, TF>(byte* w, int blocks, sbyte* q, long qStride, byte* meta, long metaStride, float* acc, long accStride, bool first)
         where TN : struct, ITokens where TF : struct, IFormat
     {
         byte* raw = stackalloc byte[8 * 32 + 32];
@@ -1313,10 +1361,11 @@ internal static unsafe partial class PackedGemm
             Step<TN>(wp, q, q1, q2, q3, 5, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
             Step<TN>(wp, q, q1, q2, q3, 6, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
             Step<TN>(wp, q, q1, q2, q3, 7, ref a00, ref a01, ref a10, ref a11, ref a20, ref a21, ref a30, ref a31);
-            FinishB<TF>(w, a00, a01, low, meta, acc);
-            if (TN.N > 1) FinishB<TF>(w, a10, a11, low + 16, meta + metaStride, acc + accStride);
-            if (TN.N > 2) FinishB<TF>(w, a20, a21, low + 32, meta + 2 * metaStride, acc + 2 * accStride);
-            if (TN.N > 3) FinishB<TF>(w, a30, a31, low + 48, meta + 3 * metaStride, acc + 3 * accStride);
+            var overwrite = first && bl == 0;
+            FinishB<TF>(w, a00, a01, low, meta, acc, overwrite);
+            if (TN.N > 1) FinishB<TF>(w, a10, a11, low + 16, meta + metaStride, acc + accStride, overwrite);
+            if (TN.N > 2) FinishB<TF>(w, a20, a21, low + 32, meta + 2 * metaStride, acc + 2 * accStride, overwrite);
+            if (TN.N > 3) FinishB<TF>(w, a30, a31, low + 48, meta + 3 * metaStride, acc + 3 * accStride, overwrite);
             w = wp + 512;
         }
     }
@@ -1328,7 +1377,7 @@ internal static unsafe partial class PackedGemm
             : Avx2.ShiftLeftLogical(Avx2.BroadcastScalarToVector256((int*)meta + 1).AsInt16(), 4);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FinishB<TF>(byte* w, Vector256<short> a0, Vector256<short> a1, int* low, byte* meta, float* acc) where TF : struct, IFormat
+    private static void FinishB<TF>(byte* w, Vector256<short> a0, Vector256<short> a1, int* low, byte* meta, float* acc, bool overwrite) where TF : struct, IFormat
     {
         var unit = Vector256.Create((short)(TF.TwoPlanes ? 16 : 1));
         var i0 = Avx2.MultiplyAddAdjacent(a0, unit);
@@ -1339,8 +1388,10 @@ internal static unsafe partial class PackedGemm
             i1 = Avx2.Add(i1, Avx.LoadVector256(low + 8));
         }
         var d = Avx.BroadcastScalarToVector256((float*)meta);
-        var r0 = Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w)), Avx.ConvertToVector256Single(i0), Avx.LoadVector256(acc));
-        var r1 = Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + 8)), Avx.ConvertToVector256Single(i1), Avx.LoadVector256(acc + 8));
+        var prev0 = overwrite ? Vector256<float>.Zero : Avx.LoadVector256(acc);
+        var prev1 = overwrite ? Vector256<float>.Zero : Avx.LoadVector256(acc + 8);
+        var r0 = Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w)), Avx.ConvertToVector256Single(i0), prev0);
+        var r1 = Fma.MultiplyAdd(Avx.Multiply(d, Avx.LoadVector256((float*)w + 8)), Avx.ConvertToVector256Single(i1), prev1);
         if (TF.HasMinimum)
         {
             var negativeSum = Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.BroadcastScalarToVector256((int*)meta + 1).AsInt16(), Vector256<short>.One));
@@ -1380,7 +1431,7 @@ internal static unsafe partial class PackedGemm
             case GgmlType.BF16: AddFloat(typeof(BF16Weights)); break;
             default: return;
         }
-        list.Add(self, nameof(ApplyActivation), nameof(TryRun), nameof(RunGroup), nameof(CommitPrepared), nameof(PrepareUnit), nameof(CopyGroup));
+        list.Add(self, nameof(ApplyActivationInPlace), nameof(TryRun), nameof(RunGroup), nameof(CommitPrepared), nameof(PrepareUnit), nameof(CopyGroup));
 
         // The length of a prompt decides which kernels for less than the largest number of tokens it needs.
         void AddQuantized(string quantize, string pack, string kernel, Type format)

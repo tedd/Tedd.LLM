@@ -36,10 +36,10 @@ public sealed class LlmEngineOptions
     public int MaxContextTokens { get; init; } = 4096;
 
     /// <summary>CPU threads for single-token decode.</summary>
-    public int DecodeThreads { get; init; } = Math.Max(1, Environment.ProcessorCount / 2);
+    public int DecodeThreads { get; init; } = Kernels.CpuTopology.Current.RecommendedDecodeThreads;
 
     /// <summary>CPU threads for prompt prefill and multi-sequence decode.</summary>
-    public int BatchThreads { get; init; } = Math.Max(1, Environment.ProcessorCount / 2);
+    public int BatchThreads { get; init; } = Kernels.CpuTopology.Current.PhysicalCoreCount;
 
     /// <summary>Optional GPU backend. The Vulkan backend always keeps K/V in FP32.</summary>
     public ILlmGpuBackend GpuBackend { get; init; }

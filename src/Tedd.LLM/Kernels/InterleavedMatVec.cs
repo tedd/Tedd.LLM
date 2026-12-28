@@ -218,11 +218,34 @@ internal static unsafe class InterleavedMatVec
     /// output[r] = W[r] * x + bias[r] for r0 to r1. A range that starts or ends in a panel is permitted.
     /// <paramref name="prefetchEnd"/> is the end of the rows that the caller will read after r1, or 0.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
     internal static void MatVecRows(GgmlType tagged, byte* w, long rowBytes, BlockQ8_1* q81, BlockQ8_K* q8k, float* output, float* bias, int k, int r0, int r1, int prefetchEnd = 0)
     {
         float* part = stackalloc float[Rows];
         var last = LastLine(w, rowBytes, Math.Max(r1, prefetchEnd));
+        var baseType = (GgmlType)((int)tagged & ~Tag);
+        if (baseType == GgmlType.Q6_K && k / 256 <= 64)
+        {
+            // Precompute activation-only Q6_K offset sums ONCE for the whole row chunk instead of once per 8-row panel!
+            var n = k / 256;
+            int* starts = stackalloc int[n * 16];
+            PrecomputeQ6KStarts(q8k, n, starts);
+            for (var r = r0 & ~(Rows - 1); r < r1; r += Rows)
+            {
+                if (r >= r0 && r + Rows <= r1)
+                {
+                    PanelQ6KPrepared(w + r * rowBytes, last, q8k, n, starts, output + r);
+                    continue;
+                }
+                PanelQ6KPrepared(w + r * rowBytes, last, q8k, n, starts, part);
+                for (var i = Math.Max(r, r0); i < Math.Min(r + Rows, r1); i++)
+                    output[i] = part[i - r];
+            }
+            if (bias != null)
+                for (var r = r0; r < r1; r++)
+                    output[r] += bias[r];
+            return;
+        }
         for (var r = r0 & ~(Rows - 1); r < r1; r += Rows)
         {
             if (r >= r0 && r + Rows <= r1)
@@ -623,7 +646,7 @@ internal static unsafe class InterleavedMatVec
     /// The sums can wrap before the last product, but the addition is modular, so that the last value is exact.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<int> HalfQ6K(byte* h, byte* l, sbyte* q, int* start, byte* scales, [ConstantExpected] uint first, [ConstantExpected] uint second)
+    private static Vector256<int> HalfQ6K(byte* h, byte* l, sbyte* q, int* start, Vector256<byte> sc0, Vector256<byte> sc1, [ConstantExpected] uint first, [ConstantExpected] uint second)
     {
         var t0 = Avx2.BroadcastScalarToVector256(start + first).AsInt16();
         var t1 = Avx2.BroadcastScalarToVector256(start + second).AsInt16();
@@ -634,11 +657,54 @@ internal static unsafe class InterleavedMatVec
         StepQ6K(h + 64, l + 64, q + 8, ref t0, ref t1, ref t2, ref t3);
         StepQ6K(h + 96, l + 96, q + 12, ref t0, ref t1, ref t2, ref t3);
         return Avx2.Add(
-            Avx2.Add(Avx2.MultiplyAddAdjacent(t0, SignedScale(scales, first)), Avx2.MultiplyAddAdjacent(t1, SignedScale(scales, second))),
-            Avx2.Add(Avx2.MultiplyAddAdjacent(t2, SignedScale(scales + 32, first)), Avx2.MultiplyAddAdjacent(t3, SignedScale(scales + 32, second))));
+            Avx2.Add(Avx2.MultiplyAddAdjacent(t0, SignedScale(sc0, first)), Avx2.MultiplyAddAdjacent(t1, SignedScale(sc0, second))),
+            Avx2.Add(Avx2.MultiplyAddAdjacent(t2, SignedScale(sc1, first)), Avx2.MultiplyAddAdjacent(t3, SignedScale(sc1, second))));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PrecomputeQ6KStarts(BlockQ8_K* y, int n, int* starts)
+    {
+        for (; n > 0; n--, y++, starts += 16)
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                var pairs = Avx2.MultiplyAddAdjacent(Vector256<byte>.One, Avx.LoadVector256(y->Qs + i * 32)).AsInt32();
+                var sums = Avx2.Add(pairs.AsInt16(), Avx2.Shuffle(pairs, 0x4E).AsInt16());
+                sums = Avx2.Add(sums, Avx2.Shuffle(sums.AsInt32(), 0xB1).AsInt16());
+                sums = Avx2.Subtract(Vector256<short>.Zero, Avx2.ShiftLeftLogical(sums, 5));
+                starts[2 * i] = sums.AsInt32().GetElement(0);
+                starts[2 * i + 1] = sums.AsInt32().GetElement(4);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void PanelQ6KPrepared(byte* w, byte* last, BlockQ8_K* y, int n, int* start, float* dst)
+    {
+        var scales = (ushort*)w;
+        w = Vectors(w, ScaleBytes(n, 1), last);
+        var acc = Vector256<float>.Zero;
+        for (; n > 0; n--, w += 1664, y++, scales += Rows, start += 16)
+        {
+            var sum = Vector256<int>.Zero;
+            for (var g = 0; g < 2; g++)
+            {
+                var h = w + 128 + g * 256;
+                var l = w + 640 + g * 512;
+                PrefetchBlock(h, last, 256);
+                PrefetchBlock(l, last, 256);
+                PrefetchBlock(l + 256, last, 256);
+                var sc0 = Avx.LoadVector256(w + g * 64);
+                var sc1 = Avx.LoadVector256(w + g * 64 + 32);
+                sum = Avx2.Add(sum, HalfQ6K(h, l, y->Qs + g * 128, start + g * 8, sc0, sc1, 0, 2));
+                sum = Avx2.Add(sum, HalfQ6K(h + 128, l + 128, y->Qs + g * 128 + 16, start + g * 8, sc0, sc1, 1, 3));
+            }
+            acc = Fma.MultiplyAdd(Avx.Multiply(Halves(scales), Avx.BroadcastScalarToVector256(&y->D)), Avx.ConvertToVector256Single(sum), acc);
+        }
+        Avx.Store(dst, acc);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
     private static void PanelQ6K(byte* w, byte* last, BlockQ8_K* y, int n, float* dst)
     {
         var scales = (ushort*)w;
@@ -666,8 +732,10 @@ internal static unsafe class InterleavedMatVec
                 PrefetchBlock(h, last, 256);
                 PrefetchBlock(l, last, 256);
                 PrefetchBlock(l + 256, last, 256);
-                sum = Avx2.Add(sum, HalfQ6K(h, l, y->Qs + g * 128, start + g * 8, w + g * 64, 0, 2));
-                sum = Avx2.Add(sum, HalfQ6K(h + 128, l + 128, y->Qs + g * 128 + 16, start + g * 8, w + g * 64, 1, 3));
+                var sc0 = Avx.LoadVector256(w + g * 64);
+                var sc1 = Avx.LoadVector256(w + g * 64 + 32);
+                sum = Avx2.Add(sum, HalfQ6K(h, l, y->Qs + g * 128, start + g * 8, sc0, sc1, 0, 2));
+                sum = Avx2.Add(sum, HalfQ6K(h + 128, l + 128, y->Qs + g * 128 + 16, start + g * 8, sc0, sc1, 1, 3));
             }
             acc = Fma.MultiplyAdd(Avx.Multiply(Halves(scales), Avx.BroadcastScalarToVector256(&y->D)), Avx.ConvertToVector256Single(sum), acc);
         }

@@ -290,15 +290,22 @@ internal static unsafe class PrefillAttention
         for (var lane = 0; lane < n; lane += 8)
             Softmax8(scores + lane, len, first - tilePos - lane, n - lane, a.Window, invSum + lane);
 
-        // rows[t] = sum over p of weight[p][t] * V[p]
-        new Span<float>(rows, n * headDim).Clear();
+        // rows[t] = sum over p of weight[p][t] * V[p] (overwrite on p == 0 instead of clearing rows first)
         var v = j.VP + g * (headDim / 16) * j.ColumnStride + skip * 16L;
-        for (var p = 0; p < len; p += BlockPositions)
+        if (len <= 0)
         {
-            var depth = Math.Min(BlockPositions, len - p);
-            for (var c = 0; c < headDim / 16; c++)
-                for (var t = 0; t < n; t += KernelRows)
-                    MultiplyRows(Math.Min(KernelRows, n - t), scores + (long)p * Lanes + t, 1, Lanes, v + c * j.ColumnStride + p * 16L, depth, rows + t * headDim + c * 16, headDim, add: true);
+            new Span<float>(rows, n * headDim).Clear();
+        }
+        else
+        {
+            for (var p = 0; p < len; p += BlockPositions)
+            {
+                var depth = Math.Min(BlockPositions, len - p);
+                var add = p > 0;
+                for (var c = 0; c < headDim / 16; c++)
+                    for (var t = 0; t < n; t += KernelRows)
+                        MultiplyRows(Math.Min(KernelRows, n - t), scores + (long)p * Lanes + t, 1, Lanes, v + c * j.ColumnStride + p * 16L, depth, rows + t * headDim + c * 16, headDim, add: add);
+            }
         }
     }
 

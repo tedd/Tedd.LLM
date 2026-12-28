@@ -34,6 +34,7 @@ public sealed unsafe partial class LlmEngine : IDisposable
     private readonly int _decodeThreads;
     private readonly int _batchThreads;
     private readonly int _maxContextTokens;
+    private readonly bool _exceedsSingleL3;
     private readonly KvCacheType _kvCacheType = LlmEngineOptions.DefaultKvCacheType;
     private bool _disposed;
 
@@ -90,6 +91,16 @@ public sealed unsafe partial class LlmEngine : IDisposable
         _decodeThreads = Math.Max(1, decodeThreads);
         _batchThreads = Math.Max(1, batchThreads);
         _gpu = gpuBackend;
+        var l3Bytes = CpuTopology.Current.LastL3CacheBytes;
+        if (l3Bytes > 0)
+        {
+            long totalWeightBytes = 0;
+            foreach (var t in weights.File.Tensors.Values)
+            {
+                totalWeightBytes += t.ByteLength;
+                if (totalWeightBytes > l3Bytes) { _exceedsSingleL3 = true; break; }
+            }
+        }
         DraftCost = new DraftCost(_decodeThreads);
         if (repackWeights && !IsGpuActive)
         {
@@ -237,7 +248,8 @@ public sealed unsafe partial class LlmEngine : IDisposable
         }
 
         var threads = tokens.Length > 1 ? _batchThreads : _decodeThreads;
-        CpuWorkerPool.Shared.BeginBurst(threads);
+        var mode = tokens.Length == 1 && _exceedsSingleL3 ? CpuWorkerPool.BurstMode.DramBandwidth : CpuWorkerPool.BurstMode.ComputeOrCache;
+        CpuWorkerPool.Shared.BeginBurst(threads, mode);
         try { ForwardCpuTokens(seq, tokens, outLogits, computeLogits ? tokens.Length - 1 : tokens.Length, threads); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
@@ -260,7 +272,8 @@ public sealed unsafe partial class LlmEngine : IDisposable
             throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
 
         var threads = tokens.Length > 1 ? _batchThreads : _decodeThreads;
-        CpuWorkerPool.Shared.BeginBurst(threads);
+        var mode = tokens.Length == 1 && _exceedsSingleL3 ? CpuWorkerPool.BurstMode.DramBandwidth : CpuWorkerPool.BurstMode.ComputeOrCache;
+        CpuWorkerPool.Shared.BeginBurst(threads, mode);
         try { ForwardCpuTokens(seq, tokens, outLogits, tokens.Length - 1, threads, [selection]); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
@@ -332,7 +345,7 @@ public sealed unsafe partial class LlmEngine : IDisposable
         expected = 0f;
         var count = 0;
         var product = 1f;
-        CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
+        CpuWorkerPool.Shared.BeginBurst(_decodeThreads, _exceedsSingleL3 ? CpuWorkerPool.BurstMode.DramBandwidth : CpuWorkerPool.BurstMode.ComputeOrCache);
         try
         {
             if (drafts.IsEmpty || !(DraftModel?.Begin(seq, token, text, DraftCost) ?? BeginNextn(seq, token, drafts.Length)))
@@ -393,7 +406,7 @@ public sealed unsafe partial class LlmEngine : IDisposable
         if (seq.TokenCount + tokens.Length > _maxContextTokens)
             throw new InvalidOperationException($"Sequence length {seq.TokenCount + tokens.Length} exceeds context limit {_maxContextTokens}.");
 
-        CpuWorkerPool.Shared.BeginBurst(_decodeThreads);
+        CpuWorkerPool.Shared.BeginBurst(_decodeThreads, _exceedsSingleL3 ? CpuWorkerPool.BurstMode.DramBandwidth : CpuWorkerPool.BurstMode.ComputeOrCache);
         try { ForwardCpuTokens(seq, tokens, logits, firstLogit: 0, _decodeThreads, [selection]); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }
@@ -475,7 +488,8 @@ public sealed unsafe partial class LlmEngine : IDisposable
         }
 
         // CPU batched multi-sequence decode: run shared weight MatMuls across all B sequences together!
-        CpuWorkerPool.Shared.BeginBurst(_batchThreads);
+        var mode = count < PackedGemm.MinTokens && _exceedsSingleL3 ? CpuWorkerPool.BurstMode.DramBandwidth : CpuWorkerPool.BurstMode.ComputeOrCache;
+        CpuWorkerPool.Shared.BeginBurst(_batchThreads, mode);
         try { ForwardCpuBatchSingleToken(seqs, tokens, outLogits, selections); }
         finally { CpuWorkerPool.Shared.EndBurst(); }
     }

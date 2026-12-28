@@ -95,7 +95,7 @@ internal static unsafe partial class PackedGemm
 
     /// <summary>acc[t][0..15] += x[t] * (the 16 rows of the panel). The tokens of <paramref name="x"/> have a distance of <see cref="FBlockCols"/> columns.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void KernelF<TN>(float* w, int cols, float* x, float* acc) where TN : struct, ITokens
+    private static void KernelF<TN>(float* w, int cols, float* x, float* acc, bool first) where TN : struct, ITokens
     {
         var a00 = Vector256<float>.Zero; var a01 = Vector256<float>.Zero;
         var a10 = Vector256<float>.Zero; var a11 = Vector256<float>.Zero;
@@ -141,18 +141,26 @@ internal static unsafe partial class PackedGemm
                 a51 = Fma.MultiplyAdd(v, w1, a51);
             }
         }
-        AddTo(acc, a00, a01);
-        if (TN.N > 1) AddTo(acc + Rows, a10, a11);
-        if (TN.N > 2) AddTo(acc + 2 * Rows, a20, a21);
-        if (TN.N > 3) AddTo(acc + 3 * Rows, a30, a31);
-        if (TN.N > 4) AddTo(acc + 4 * Rows, a40, a41);
-        if (TN.N > 5) AddTo(acc + 5 * Rows, a50, a51);
+        StoreOrAdd(acc, a00, a01, first);
+        if (TN.N > 1) StoreOrAdd(acc + Rows, a10, a11, first);
+        if (TN.N > 2) StoreOrAdd(acc + 2 * Rows, a20, a21, first);
+        if (TN.N > 3) StoreOrAdd(acc + 3 * Rows, a30, a31, first);
+        if (TN.N > 4) StoreOrAdd(acc + 4 * Rows, a40, a41, first);
+        if (TN.N > 5) StoreOrAdd(acc + 5 * Rows, a50, a51, first);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static void AddTo(float* acc, Vector256<float> low, Vector256<float> high)
+        static void StoreOrAdd(float* acc, Vector256<float> low, Vector256<float> high, bool first)
         {
-            Avx.Store(acc, Avx.Add(Avx.LoadVector256(acc), low));
-            Avx.Store(acc + 8, Avx.Add(Avx.LoadVector256(acc + 8), high));
+            if (first)
+            {
+                Avx.Store(acc, low);
+                Avx.Store(acc + 8, high);
+            }
+            else
+            {
+                Avx.Store(acc, Avx.Add(Avx.LoadVector256(acc), low));
+                Avx.Store(acc + 8, Avx.Add(Avx.LoadVector256(acc + 8), high));
+            }
         }
     }
 }

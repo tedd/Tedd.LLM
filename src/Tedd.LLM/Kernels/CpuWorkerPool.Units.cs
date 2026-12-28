@@ -5,6 +5,7 @@
 // them (35 to 67 % of the decode time, 30 to 54 % of the prefill time). The protocol writes only to the cache line of the worker itself, so that it has no measurable
 // cost on a quiet computer.
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
@@ -176,16 +177,27 @@ internal sealed unsafe partial class CpuWorkerPool
             RunUnitsOwned(threads, units, compute, commit, pTask, taskBytes == 0 ? sizeof(TTask) : taskBytes, canRepeat, inputs, resultBytes, maxLateMicroseconds, prepare, commitPrepared, prepareUnits, canRepeatPrepare, ranges, weights);
     }
 
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowTaskTooLarge() => throw new ArgumentException("The task description is too large.", "task");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowTooManyInputs() => throw new ArgumentException("Too many input arrays.", "inputs");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowInvalidRanges() => throw new ArgumentOutOfRangeException("ranges");
+
     // Not generic, so that the start of a program compiles it once and not for each type of a task.
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void RunUnitsOwned(
         int threads, int units, delegate*<void*, int, byte*, void> compute, delegate*<void*, int, byte*, void> commit, void* task, int taskBytes, bool canRepeat,
         ReadOnlySpan<Array> inputs, long resultBytes, int maxLateMicroseconds,
         delegate*<void*, int, byte*, void> prepare, delegate*<void*, int, byte*, void> commitPrepared, int prepareUnits, bool canRepeatPrepare, int ranges, WeightGroup* weights)
     {
-        if (taskBytes > MaxUnitTaskBytes) throw new ArgumentException("The task description is too large.", nameof(task));
-        if (inputs.Length > MaxUnitInputs) throw new ArgumentException("Too many input arrays.", nameof(inputs));
-        if (ranges is < 1 or > MaxUnitRanges || units % ranges != 0 || prepareUnits % ranges != 0) throw new ArgumentOutOfRangeException(nameof(ranges));
+        if ((uint)taskBytes > MaxUnitTaskBytes) ThrowTaskTooLarge();
+        if (inputs.Length > MaxUnitInputs) ThrowTooManyInputs();
+        if ((uint)(ranges - 1) >= MaxUnitRanges) ThrowInvalidRanges();
+        if (ranges > 1 && (units % ranges != 0 || (prepareUnits > 0 && prepareUnits % ranges != 0))) ThrowInvalidRanges();
         var n = Math.Clamp(Math.Min(threads, units), 1, _maxWorkers);
         if (resultBytes > _unitBufferStride - UnitResultOffset) GrowUnitBuffers(Math.Max(resultBytes, _unitBufferStride * 3 / 2), n);
         else if (n > _unitBufferWorkers) GrowUnitBuffers(_unitBufferStride - UnitResultOffset, n);
@@ -226,15 +238,26 @@ internal sealed unsafe partial class CpuWorkerPool
         try
         {
             if (prepareUnits > 0) PrepareAsCaller(n, generation, ref dispatch, buffer, canRepeatPrepare ? maxLate : -1, inputs);
-            time = Stopwatch.GetTimestamp();
             var claims = new UnitClaims(_unitCounters, units, ranges, 0);
-            while (claims.TryNext(out var unit))
+            if (canRepeat)
             {
-                compute(task, unit, buffer);
-                commit(task, unit, buffer);
-                var now = Stopwatch.GetTimestamp();
-                fastest = Math.Min(fastest, now - time);
-                time = now;
+                time = Stopwatch.GetTimestamp();
+                while (claims.TryNext(out var unit))
+                {
+                    compute(task, unit, buffer);
+                    commit(task, unit, buffer);
+                    var now = Stopwatch.GetTimestamp();
+                    fastest = Math.Min(fastest, now - time);
+                    time = now;
+                }
+            }
+            else
+            {
+                while (claims.TryNext(out var unit))
+                {
+                    compute(task, unit, buffer);
+                    commit(task, unit, buffer);
+                }
             }
         }
         catch (Exception ex)
