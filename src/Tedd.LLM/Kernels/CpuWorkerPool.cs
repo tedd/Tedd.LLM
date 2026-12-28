@@ -6,6 +6,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace Tedd.LLM.Kernels;
@@ -65,11 +66,10 @@ internal sealed unsafe partial class CpuWorkerPool
 
     private PlacementPolicy _preferredPolicy = PlacementPolicy.Adaptive;
 
-    // Lightweight host-load monitor (sampled at most once per 50 ms on BeginBurst / periodic dispatch — zero hot-path syscalls).
+    // Lightweight cross-platform host-load monitor (Windows GetSystemTimes, Linux /proc/stat, macOS host_statistics; sampled at most once per 50 ms — zero hot-path syscalls or allocations).
     private static readonly long s_loadSampleIntervalTicks = Stopwatch.Frequency / 20; // 50 ms
     private long _lastLoadSampleTimestamp;
-    private long _lastSysBusy100ns;
-    private long _lastProcCpu100ns;
+    private CpuTopology.CpuLoadSample _loadSample;
     private double _externalBusyCores;
     private bool _underLoad;
     private bool _smtRelax;
@@ -91,7 +91,7 @@ internal sealed unsafe partial class CpuWorkerPool
     internal double EstimatedExternalBusyCores => _externalBusyCores;
 
     [ThreadStatic] private static int t_burstDepth;
-    [ThreadStatic] private static CpuTopology.GroupAffinity t_savedCallerAffinity;
+    [ThreadStatic] private static CpuTopology.ThreadAffinityState t_savedCallerAffinity;
     [ThreadStatic] private static bool t_callerAffinitySaved;
 
     // Separate cache line for busy owner flag.
@@ -181,13 +181,20 @@ internal sealed unsafe partial class CpuWorkerPool
         while (Volatile.Read(ref *doneSlot) != targetGen) WaitStep(ref spins);
     }
 
-    /// <summary>One step of a wait for another worker: first about 25 us of PAUSE, then yields.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CpuSpinPause()
+    {
+        if (X86Base.IsSupported) X86Base.Pause();
+        else if (ArmBase.IsSupported) ArmBase.Yield();
+    }
+
+    /// <summary>One step of a wait for another worker: first about 25 us of PAUSE/YIELD, then OS yields.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WaitStep(ref int spins)
     {
         if (spins < 1_500)
         {
-            if (X86Base.IsSupported) X86Base.Pause();
+            CpuSpinPause();
             spins++;
         }
         else if (spins < 1_564)
@@ -266,7 +273,6 @@ internal sealed unsafe partial class CpuWorkerPool
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SampleHostLoadIfDue(int requestedWorkers)
     {
-        if (!OperatingSystem.IsWindows()) return;
         var now = Stopwatch.GetTimestamp();
         var prev = Volatile.Read(ref _lastLoadSampleTimestamp);
         if (prev != 0 && now - prev < s_loadSampleIntervalTicks) return;
@@ -275,51 +281,37 @@ internal sealed unsafe partial class CpuWorkerPool
         {
             prev = _lastLoadSampleTimestamp;
             if (prev != 0 && now - prev < s_loadSampleIntervalTicks) return;
-            if (!GetSystemTimes(out var sysIdle, out var sysKernel, out var sysUser) ||
-                !GetProcessTimes(GetCurrentProcessHandle(), out _, out _, out var procKernel, out var procUser))
-                return;
 
-            var sysBusy = (sysKernel - sysIdle) + sysUser;
-            var procCpu = procKernel + procUser;
-
-            if (prev != 0)
+            var topo = CpuTopology.Current;
+            if (topo.TrySampleSystemAndProcessCpu(ref _loadSample, now, out var sysBusyCores, out var procBusyCores))
             {
-                var wallSec = (double)(now - prev) / Stopwatch.Frequency;
-                if (wallSec is > 0.01 and < 2.0)
+                var extCores = Math.Max(0.0, sysBusyCores - procBusyCores);
+                _externalBusyCores = extCores;
+
+                var moderateEnter = Math.Max(4.0, topo.PhysicalCoreCount * 0.35);
+                var moderateExit = moderateEnter * 0.65;
+                var smtEnter = extCores >= Math.Max(6.0, topo.PhysicalCoreCount * 0.50) && requestedWorkers + extCores > topo.PhysicalCoreCount + 2.0;
+                var smtExit = extCores >= Math.Max(4.0, topo.PhysicalCoreCount * 0.35) && requestedWorkers + extCores > topo.PhysicalCoreCount;
+                var severeEnter = extCores >= Math.Max(8.0, topo.LogicalProcessorCount * 0.55) || sysBusyCores >= topo.LogicalProcessorCount * 0.88;
+                var severeExit = extCores >= Math.Max(6.0, topo.LogicalProcessorCount * 0.40) || sysBusyCores >= topo.LogicalProcessorCount * 0.75;
+
+                var loaded = _underLoad ? extCores >= moderateExit : extCores >= moderateEnter;
+                var smtRelax = _smtRelax ? smtExit : smtEnter;
+                var severe = _severeLoad ? severeExit : severeEnter;
+
+                if (loaded != _underLoad)
                 {
-                    var sysBusyCores = Math.Max(0.0, (sysBusy - _lastSysBusy100ns) / 1e7 / wallSec);
-                    var procBusyCores = Math.Max(0.0, (procCpu - _lastProcCpu100ns) / 1e7 / wallSec);
-                    var extCores = Math.Max(0.0, sysBusyCores - procBusyCores);
-                    _externalBusyCores = extCores;
-
-                    var topo = CpuTopology.Current;
-                    var moderateEnter = Math.Max(4.0, topo.PhysicalCoreCount * 0.35);
-                    var moderateExit = moderateEnter * 0.65;
-                    var smtEnter = extCores >= Math.Max(6.0, topo.PhysicalCoreCount * 0.50) && requestedWorkers + extCores > topo.PhysicalCoreCount + 2.0;
-                    var smtExit = extCores >= Math.Max(4.0, topo.PhysicalCoreCount * 0.35) && requestedWorkers + extCores > topo.PhysicalCoreCount;
-                    var severeEnter = extCores >= Math.Max(8.0, topo.LogicalProcessorCount * 0.55) || sysBusyCores >= topo.LogicalProcessorCount * 0.88;
-                    var severeExit = extCores >= Math.Max(6.0, topo.LogicalProcessorCount * 0.40) || sysBusyCores >= topo.LogicalProcessorCount * 0.75;
-
-                    var loaded = _underLoad ? extCores >= moderateExit : extCores >= moderateEnter;
-                    var smtRelax = _smtRelax ? smtExit : smtEnter;
-                    var severe = _severeLoad ? severeExit : severeEnter;
-
-                    if (loaded != _underLoad)
-                    {
-                        Volatile.Write(ref _underLoad, loaded);
-                        // Shorten idle-outside-burst spin so background processes get the CPU promptly,
-                        // while active bursts retain full HotSpinIterations in WorkerLoop.
-                        Volatile.Write(ref _sleep.HotSpinLimit, loaded ? LoadedHotSpinIterations : HotSpinIterations);
-                    }
-                    if (smtRelax != _smtRelax)
-                        Volatile.Write(ref _smtRelax, smtRelax);
-                    if (severe != _severeLoad)
-                        Volatile.Write(ref _severeLoad, severe);
+                    Volatile.Write(ref _underLoad, loaded);
+                    // Shorten idle-outside-burst spin so background processes get the CPU promptly,
+                    // while active bursts retain full HotSpinIterations in WorkerLoop.
+                    Volatile.Write(ref _sleep.HotSpinLimit, loaded ? LoadedHotSpinIterations : HotSpinIterations);
                 }
+                if (smtRelax != _smtRelax)
+                    Volatile.Write(ref _smtRelax, smtRelax);
+                if (severe != _severeLoad)
+                    Volatile.Write(ref _severeLoad, severe);
             }
 
-            _lastSysBusy100ns = sysBusy;
-            _lastProcCpu100ns = procCpu;
             Volatile.Write(ref _lastLoadSampleTimestamp, now);
         }
         finally
@@ -332,12 +324,12 @@ internal sealed unsafe partial class CpuWorkerPool
     private static void ApplyCallerBurstPlacement(int workerCount, PlacementPolicy policy, bool allowSmt)
     {
         if (policy == PlacementPolicy.None || !CpuTopology.Current.SupportsAffinity) return;
-        if (TryResolvePlacement(0, workerCount, policy, allowSmt, out var group, out var mask, out var ideal))
+        if (TryResolvePlacement(0, workerCount, policy, allowSmt, out var group, out var mask, out var ideal, out var domainTag))
         {
-            if (CpuTopology.ApplyCurrentThreadPlacement(group, mask, ideal, setAffinityMask: true, out var prev))
+            if (CpuTopology.ApplyCurrentThreadPlacement(group, mask, ideal, setAffinityMask: true, out var prev, domainTag))
             {
                 t_savedCallerAffinity = prev;
-                t_callerAffinitySaved = prev.Mask != 0;
+                t_callerAffinitySaved = prev.HasSavedState;
             }
         }
     }
@@ -351,27 +343,27 @@ internal sealed unsafe partial class CpuWorkerPool
         if (workerCount <= 1 || !CpuTopology.Current.SupportsAffinity) return;
         if (policy == PlacementPolicy.None)
         {
-            if (CpuTopology.Current.TryGetRelaxedMask(CpuTopology.Current.LogicalProcessorCount, out var g, out var allMask))
-                CpuTopology.ApplyCurrentThreadPlacement(g, allMask, (byte)(workerId % CpuTopology.Current.LogicalProcessorCount), setAffinityMask: true, out _);
+            CpuTopology.Current.ResetCurrentThreadPlacement(workerId);
             return;
         }
-        if (TryResolvePlacement(workerId, workerCount, policy, allowSmt, out var group, out var mask, out var ideal))
-            CpuTopology.ApplyCurrentThreadPlacement(group, mask, ideal, setAffinityMask: true, out _);
+        if (TryResolvePlacement(workerId, workerCount, policy, allowSmt, out var group, out var mask, out var ideal, out var domainTag))
+            CpuTopology.ApplyCurrentThreadPlacement(group, mask, ideal, setAffinityMask: true, out _, domainTag);
     }
 
-    private static bool TryResolvePlacement(int workerIndex, int workerCount, PlacementPolicy policy, bool allowSmt, out ushort group, out nuint mask, out byte ideal)
+    private static bool TryResolvePlacement(int workerIndex, int workerCount, PlacementPolicy policy, bool allowSmt, out ushort group, out nuint mask, out byte ideal, out int domainTag)
     {
         var topo = CpuTopology.Current;
+        domainTag = 0;
         switch (policy)
         {
             case PlacementPolicy.LastL3Logical:
-                return topo.TryGetPlacement(workerIndex, workerCount, pinSingleCore: false, confineToLastL3WhenLogicalFits: true, out group, out mask, out ideal, allowSmt);
+                return topo.TryGetPlacement(workerIndex, workerCount, pinSingleCore: false, confineToLastL3WhenLogicalFits: true, out group, out mask, out ideal, out domainTag, allowSmt);
             case PlacementPolicy.LastL3Physical:
-                return topo.TryGetPlacement(workerIndex, workerCount, pinSingleCore: false, confineToLastL3WhenLogicalFits: false, out group, out mask, out ideal, allowSmt);
+                return topo.TryGetPlacement(workerIndex, workerCount, pinSingleCore: false, confineToLastL3WhenLogicalFits: false, out group, out mask, out ideal, out domainTag, allowSmt);
             case PlacementPolicy.PerCorePin:
-                return topo.TryGetPlacement(workerIndex, workerCount, pinSingleCore: true, confineToLastL3WhenLogicalFits: false, out group, out mask, out ideal, allowSmt: false);
+                return topo.TryGetPlacement(workerIndex, workerCount, pinSingleCore: true, confineToLastL3WhenLogicalFits: false, out group, out mask, out ideal, out domainTag, allowSmt: false);
             case PlacementPolicy.BalancedBandwidth:
-                return topo.TryGetBalancedBandwidthPlacement(workerIndex, workerCount, out group, out mask, out ideal, allowSmt);
+                return topo.TryGetBalancedBandwidthPlacement(workerIndex, workerCount, out group, out mask, out ideal, out domainTag, allowSmt);
             case PlacementPolicy.Relaxed:
                 ideal = (byte)(workerIndex % topo.LogicalProcessorCount);
                 // Under load, allow all logical processors if requested threads + competing load exceed physical cores.
@@ -384,15 +376,6 @@ internal sealed unsafe partial class CpuWorkerPool
                 return false;
         }
     }
-
-    [DllImport("kernel32.dll")]
-    private static extern bool GetSystemTimes(out long idleTime, out long kernelTime, out long userTime);
-
-    [DllImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
-    private static extern nint GetCurrentProcessHandle();
-
-    [DllImport("kernel32.dll")]
-    private static extern bool GetProcessTimes(nint hProcess, out long creationTime, out long exitTime, out long kernelTime, out long userTime);
 
     private static long SleepBit(int workerId) => 1L << Math.Min(workerId, 63);
 
@@ -613,7 +596,7 @@ internal sealed unsafe partial class CpuWorkerPool
                 {
                     if (spins < hotLimit)
                     {
-                        if (X86Base.IsSupported) X86Base.Pause();
+                        CpuSpinPause();
                         spins++;
                     }
                     else if (spins < hotLimit + YieldIterations)

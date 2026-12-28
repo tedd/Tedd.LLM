@@ -314,7 +314,7 @@ internal sealed unsafe partial class CpuWorkerPool
     private static bool IsEarly(long late)
     {
         if (late == long.MaxValue || Stopwatch.GetTimestamp() >= late) return false;
-        if (X86Base.IsSupported) X86Base.Pause();
+        CpuSpinPause();
         return true;
     }
 
