@@ -78,7 +78,7 @@ public static class LlamaCliHandler
             opts.Prompt = await Console.In.ReadToEndAsync(ct);
 
         using var loaded = LoadedModel.Load(entry, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, TimeSpan.FromMilliseconds(-1), kvCache, opts.Repack,
-            draft: new DraftModelSettings(opts.UseDraftModel, opts.DraftModel));
+            draft: new DraftModelSettings(opts.UseDraftModel, opts.DraftModel), cacheRamMib: opts.CacheRamMib);
         if (!opts.Quiet)
         {
             Console.Error.WriteLine(
@@ -275,6 +275,8 @@ public static class LlamaCliHandler
                    --device <cpu|none|vulkan> Select execution device
               -ctk,--cache-type-k <f32|f16>   KV cache type on CPU (default: f16; K and V share one type)
               -ctv,--cache-type-v <f32|f16>   Same as -ctk; if both are given, they must be equal
+              -cram,--cache-ram <MiB>         Host-RAM cache for evicted conversations (0 = off, -1 = unlimited; env: LLAMA_ARG_CACHE_RAM)
+                   --slot-save-path <dir>     Directory for server POST /slots/{id}?action=save|restore (env: LLAMA_ARG_SLOT_SAVE_PATH)
                    --compat <preset>          Use the sampling defaults and the KV cache type (f16) of another tool: ollama, llama.cpp (default: none)
                                               KV cache type: -ctk/-ctv has priority, then OLLAMA_KV_CACHE_TYPE, then --compat
 

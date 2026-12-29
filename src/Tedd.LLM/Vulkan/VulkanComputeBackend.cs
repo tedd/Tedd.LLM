@@ -441,42 +441,71 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             ZeroRecurrentSlot(_slots[slotId]);
     }
 
+    private readonly record struct DownloadSlice(VulkanBuffer Src, ulong SrcOffset, ulong ByteLength, int DstByteOffset, bool ConvertFp32ToFp16, bool TransposeSsm);
+    private readonly record struct UploadSlice(VulkanBuffer Dst, ulong DstOffset, ulong ByteLength, int SrcByteOffset, bool ConvertFp16ToFp32, bool TransposeSsm);
+
+    private static void CopyTransposedHeads(float* src, float* dst, int heads, int dim)
+    {
+        var mat = (long)dim * dim;
+        for (var h = 0; h < heads; h++)
+        {
+            var s = src + h * mat;
+            var d = dst + h * mat;
+            for (var r = 0; r < dim; r++)
+                for (var c = 0; c < dim; c++)
+                    d[c * dim + r] = s[r * dim + c];
+        }
+    }
+
     public byte[] SerializeSlot(int slotId, int prefixTokens)
     {
         var slot = _slots[slotId];
-        var totalBytes = 12L;
-        for (var il = 0; il < _hp.BlockCount; il++)
-        {
-            if (slot.K[il] != null)
-                totalBytes += 4 + (long)prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il) * 2 * sizeof(ushort);
-        }
-        if (prefixTokens > 0) totalBytes += LlmRecurrentState.SnapshotBytes(_hp);
-        var buffer = new byte[checked((int)totalBytes)];
+        var totalBytes = LlmSequenceState.GetCheckpointByteSize(_hp, prefixTokens);
+        var buffer = GC.AllocateUninitializedArray<byte>(checked((int)totalBytes));
         var span = buffer.AsSpan();
         BinaryPrimitives.WriteUInt32LittleEndian(span[0..4], 0x4B564353u);
         BinaryPrimitives.WriteInt32LittleEndian(span[4..8], prefixTokens);
         BinaryPrimitives.WriteInt32LittleEndian(span[8..12], _hp.BlockCount);
         var pos = 12;
 
-        float[] tmp = [];
+        const int maxStagingFloats = (int)(VulkanContext.StagingSizeBytes / sizeof(float));
+        var slices = prefixTokens > 0 ? new List<DownloadSlice>(_hp.BlockCount * 2) : null;
+
+        void QueueDownload(VulkanBuffer src, int count, bool fp16, bool transposeSsm = false)
+        {
+            if (fp16)
+            {
+                for (var off = 0; off < count; off += maxStagingFloats)
+                {
+                    var chunk = Math.Min(maxStagingFloats, count - off);
+                    slices?.Add(new DownloadSlice(src, (ulong)off * sizeof(float), (ulong)chunk * sizeof(float), pos + off * sizeof(ushort), true, false));
+                }
+                pos += count * sizeof(ushort);
+            }
+            else if (transposeSsm)
+            {
+                slices?.Add(new DownloadSlice(src, 0, (ulong)count, pos, false, true));
+                pos += count;
+            }
+            else
+            {
+                for (var off = 0; off < count; off += (int)VulkanContext.StagingSizeBytes)
+                {
+                    var chunk = Math.Min((int)VulkanContext.StagingSizeBytes, count - off);
+                    slices?.Add(new DownloadSlice(src, (ulong)off, (ulong)chunk, pos + off, false, false));
+                }
+                pos += count;
+            }
+        }
+
         for (var il = 0; il < _hp.BlockCount; il++)
         {
             if (slot.K[il] == null) continue;
             var floats = prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il);
-            if (tmp.Length < floats) tmp = new float[floats];
             BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), il);
             pos += 4;
-            fixed (float* pTmp = tmp)
-            fixed (byte* pBuf = buffer)
-            {
-                _ctx.DownloadFromDevice(slot.K[il], (byte*)pTmp, (ulong)floats * sizeof(float));
-                GgmlQuant.Fp32ToFp16Bulk(pTmp, (ushort*)(pBuf + pos), floats);
-                pos += floats * 2;
-
-                _ctx.DownloadFromDevice(slot.V[il], (byte*)pTmp, (ulong)floats * sizeof(float));
-                GgmlQuant.Fp32ToFp16Bulk(pTmp, (ushort*)(pBuf + pos), floats);
-                pos += floats * 2;
-            }
+            QueueDownload(slot.K[il], floats, fp16: true);
+            QueueDownload(slot.V[il], floats, fp16: true);
         }
         for (var il = 0; il < _hp.BlockCount && pos < buffer.Length; il++)
         {
@@ -484,9 +513,43 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
             BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), il);
             pos += 4;
             foreach (var (part, length) in RecurrentParts(slot, il))
+                QueueDownload(part, length, fp16: false, transposeSsm: ReferenceEquals(part, slot.Ssm[il]));
+        }
+
+        if (slices is { Count: > 0 })
+        {
+            var stagingPtr = (byte*)_ctx.Staging.MappedPtr;
+            fixed (byte* pBuf = buffer)
             {
-                fixed (byte* pBuf = buffer) _ctx.DownloadFromDevice(part, pBuf + pos, (ulong)length);
-                pos += length;
+                var idx = 0;
+                while (idx < slices.Count)
+                {
+                    _ctx.BeginCommandBuffer();
+                    ulong staged = 0;
+                    var batchStart = idx;
+                    while (idx < slices.Count && staged + slices[idx].ByteLength <= VulkanContext.StagingSizeBytes)
+                    {
+                        var s = slices[idx];
+                        var region = new BufferCopy { SrcOffset = s.SrcOffset, DstOffset = staged, Size = s.ByteLength };
+                        _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, s.Src.Handle, _ctx.Staging.Handle, 1, &region);
+                        staged += s.ByteLength;
+                        idx++;
+                    }
+                    _ctx.EndSubmitAndWait();
+
+                    ulong readOff = 0;
+                    for (var j = batchStart; j < idx; j++)
+                    {
+                        var s = slices[j];
+                        if (s.ConvertFp32ToFp16)
+                            GgmlQuant.Fp32ToFp16Bulk((float*)(stagingPtr + readOff), (ushort*)(pBuf + s.DstByteOffset), (int)(s.ByteLength / sizeof(float)));
+                        else if (s.TransposeSsm)
+                            CopyTransposedHeads((float*)(stagingPtr + readOff), (float*)(pBuf + s.DstByteOffset), _hp.SsmTimeStepRank, _hp.SsmStateSize);
+                        else
+                            System.Buffer.MemoryCopy(stagingPtr + readOff, pBuf + s.DstByteOffset, (long)s.ByteLength, (long)s.ByteLength);
+                        readOff += s.ByteLength;
+                    }
+                }
             }
         }
         return buffer;
@@ -499,48 +562,256 @@ public sealed unsafe class VulkanComputeBackend : ILlmGpuBackend
         return slot.Ssm[il] == null ? [conv] : [conv, (slot.Ssm[il], LlmRecurrentState.SsmLength(_hp, il) * sizeof(float))];
     }
 
-    public void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens)
+    public void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens) =>
+        DeserializeSlot(slotId, snapshot, prefixTokens, null);
+
+    public void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens, LlmRecurrentState recurrentState)
     {
         var slot = _slots[slotId];
         var span = snapshot.AsSpan();
         if (span.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(span[0..4]) != 0x4B564353u)
             throw new InvalidDataException("Invalid GPU KV snapshot header.");
-        if (BinaryPrimitives.ReadInt32LittleEndian(span[4..8]) != prefixTokens || BinaryPrimitives.ReadInt32LittleEndian(span[8..12]) != _hp.BlockCount)
+        var snapshotTokens = BinaryPrimitives.ReadInt32LittleEndian(span[4..8]);
+        var layerCount = BinaryPrimitives.ReadInt32LittleEndian(span[8..12]);
+        if (layerCount != _hp.BlockCount || snapshotTokens < 0 || prefixTokens < 0 || prefixTokens > snapshotTokens || prefixTokens > slot.MaxTokens)
             throw new InvalidDataException("The snapshot has another token count or layer count.");
+
+        if (recurrentState != null)
+        {
+            if (!ReferenceEquals(recurrentState.Params, _hp) || recurrentState.TokenCount != prefixTokens)
+                throw new ArgumentException("The recurrent state does not match the model or prefix length.", nameof(recurrentState));
+        }
+        else if (_hp.HasAnyRecurrentLayer && prefixTokens != snapshotTokens && prefixTokens != 0)
+        {
+            throw new InvalidDataException("The snapshot has another token count for recurrent layers.");
+        }
+
+        const int maxStagingFloats = (int)(VulkanContext.StagingSizeBytes / sizeof(float));
+        var slices = prefixTokens > 0 ? new List<UploadSlice>(_hp.BlockCount * 2) : null;
+
+        void QueueUpload(VulkanBuffer dst, int srcByteOffset, int count, bool fp16, bool transposeSsm = false)
+        {
+            if (fp16)
+            {
+                for (var off = 0; off < count; off += maxStagingFloats)
+                {
+                    var chunk = Math.Min(maxStagingFloats, count - off);
+                    slices?.Add(new UploadSlice(dst, (ulong)off * sizeof(float), (ulong)chunk * sizeof(float), srcByteOffset + off * sizeof(ushort), true, false));
+                }
+            }
+            else if (transposeSsm)
+            {
+                slices?.Add(new UploadSlice(dst, 0, (ulong)count, srcByteOffset, false, true));
+            }
+            else
+            {
+                for (var off = 0; off < count; off += (int)VulkanContext.StagingSizeBytes)
+                {
+                    var chunk = Math.Min((int)VulkanContext.StagingSizeBytes, count - off);
+                    slices?.Add(new UploadSlice(dst, (ulong)off, (ulong)chunk, srcByteOffset + off, false, false));
+                }
+            }
+        }
+
         var pos = 12;
         var recurrentBytes = 0L;
-        float[] tmp = [];
         while (pos < span.Length)
         {
+            if (span.Length - pos < 4) throw new InvalidDataException("The snapshot is incomplete.");
             var il = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
+            if ((uint)il >= (uint)layerCount) throw new InvalidDataException($"Snapshot contains invalid layer index {il}.");
             pos += 4;
             if (_hp.IsRecurrentLayer[il])
             {
                 foreach (var (part, length) in RecurrentParts(slot, il))
                 {
                     if (length > span.Length - pos) throw new InvalidDataException("The snapshot is incomplete.");
-                    fixed (byte* pSnap = snapshot) _ctx.UploadToDevice(part, pSnap + pos, (ulong)length);
+                    if (recurrentState == null && prefixTokens > 0)
+                        QueueUpload(part, pos, length, fp16: false, transposeSsm: ReferenceEquals(part, slot.Ssm[il]));
                     pos += length;
                     recurrentBytes += length;
                 }
                 recurrentBytes += 4;
                 continue;
             }
-            var floats = prefixTokens * _hp.HeadCountKv(il) * _hp.HeadDim(il);
-            if (tmp.Length < floats) tmp = new float[floats];
-            fixed (float* pTmp = tmp)
+            if (slot.K[il] == null) throw new InvalidDataException($"Snapshot contains KV for non-KV layer {il}.");
+            var kvDim = _hp.HeadCountKv(il) * _hp.HeadDim(il);
+            var snapshotFloats = snapshotTokens * kvDim;
+            var layerBytes = (long)snapshotFloats * 4;
+            if (span.Length - pos < layerBytes) throw new InvalidDataException("The snapshot is incomplete.");
+            var prefixFloats = prefixTokens * kvDim;
+            if (prefixFloats > 0)
+            {
+                QueueUpload(slot.K[il], pos, prefixFloats, fp16: true);
+                QueueUpload(slot.V[il], pos + snapshotFloats * sizeof(ushort), prefixFloats, fp16: true);
+            }
+            pos += checked((int)layerBytes);
+        }
+        LlmSequenceState.CheckSnapshotState(_hp, snapshotTokens, recurrentBytes);
+
+        if (prefixTokens == 0)
+        {
+            if (_hp.HasAnyRecurrentLayer) ZeroRecurrentSlot(slot);
+            return;
+        }
+
+        if (slices is { Count: > 0 })
+        {
+            var stagingPtr = (byte*)_ctx.Staging.MappedPtr;
             fixed (byte* pSnap = snapshot)
             {
-                GgmlQuant.Fp16ToFp32Bulk((ushort*)(pSnap + pos), pTmp, floats);
-                _ctx.UploadToDevice(slot.K[il], (byte*)pTmp, (ulong)floats * sizeof(float));
-                pos += floats * 2;
+                var idx = 0;
+                while (idx < slices.Count)
+                {
+                    ulong staged = 0;
+                    var batchStart = idx;
+                    while (idx < slices.Count && staged + slices[idx].ByteLength <= VulkanContext.StagingSizeBytes)
+                    {
+                        var s = slices[idx];
+                        if (s.ConvertFp16ToFp32)
+                            GgmlQuant.Fp16ToFp32Bulk((ushort*)(pSnap + s.SrcByteOffset), (float*)(stagingPtr + staged), (int)(s.ByteLength / sizeof(float)));
+                        else if (s.TransposeSsm)
+                            CopyTransposedHeads((float*)(pSnap + s.SrcByteOffset), (float*)(stagingPtr + staged), _hp.SsmTimeStepRank, _hp.SsmStateSize);
+                        else
+                            System.Buffer.MemoryCopy(pSnap + s.SrcByteOffset, stagingPtr + staged, (long)s.ByteLength, (long)s.ByteLength);
+                        staged += s.ByteLength;
+                        idx++;
+                    }
 
-                GgmlQuant.Fp16ToFp32Bulk((ushort*)(pSnap + pos), pTmp, floats);
-                _ctx.UploadToDevice(slot.V[il], (byte*)pTmp, (ulong)floats * sizeof(float));
-                pos += floats * 2;
+                    _ctx.BeginCommandBuffer();
+                    ulong srcOff = 0;
+                    for (var j = batchStart; j < idx; j++)
+                    {
+                        var s = slices[j];
+                        var region = new BufferCopy { SrcOffset = srcOff, DstOffset = s.DstOffset, Size = s.ByteLength };
+                        _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _ctx.Staging.Handle, s.Dst.Handle, 1, &region);
+                        srcOff += s.ByteLength;
+                    }
+                    _ctx.EndSubmitAndWait();
+                }
             }
         }
-        LlmSequenceState.CheckSnapshotState(_hp, prefixTokens, recurrentBytes);
+
+        if (recurrentState != null)
+            RestoreRecurrentSlot(slotId, recurrentState);
+    }
+
+    public void SaveRecurrentSlot(int slotId, LlmRecurrentState dst)
+    {
+        ArgumentNullException.ThrowIfNull(dst);
+        if (!_hp.HasAnyRecurrentLayer) return;
+        var slot = _slots[slotId];
+        var items = new List<(VulkanBuffer Src, float[] Dst, ulong Offset, ulong Bytes, bool Transpose)>(_hp.BlockCount * 2);
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            if (!_hp.IsRecurrentLayer[il]) continue;
+            AddChunks(slot.Conv[il], dst.Conv[il], transpose: false);
+            AddChunks(slot.Ssm[il], dst.Ssm[il], transpose: true);
+        }
+
+        void AddChunks(VulkanBuffer buf, float[] arr, bool transpose)
+        {
+            if (buf == null || arr == null || arr.Length == 0) return;
+            var total = (ulong)arr.Length * sizeof(float);
+            if (transpose)
+            {
+                items.Add((buf, arr, 0, total, true));
+                return;
+            }
+            for (ulong off = 0; off < total; off += VulkanContext.StagingSizeBytes)
+                items.Add((buf, arr, off, Math.Min(VulkanContext.StagingSizeBytes, total - off), false));
+        }
+
+        var stagingPtr = (byte*)_ctx.Staging.MappedPtr;
+        var idx = 0;
+        while (idx < items.Count)
+        {
+            _ctx.BeginCommandBuffer();
+            ulong staged = 0;
+            var batchStart = idx;
+            while (idx < items.Count && staged + items[idx].Bytes <= VulkanContext.StagingSizeBytes)
+            {
+                var it = items[idx];
+                var region = new BufferCopy { SrcOffset = it.Offset, DstOffset = staged, Size = it.Bytes };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, it.Src.Handle, _ctx.Staging.Handle, 1, &region);
+                staged += it.Bytes;
+                idx++;
+            }
+            _ctx.EndSubmitAndWait();
+
+            ulong readOff = 0;
+            for (var j = batchStart; j < idx; j++)
+            {
+                var it = items[j];
+                fixed (float* pDst = it.Dst)
+                {
+                    if (it.Transpose)
+                        CopyTransposedHeads((float*)(stagingPtr + readOff), pDst, _hp.SsmTimeStepRank, _hp.SsmStateSize);
+                    else
+                        System.Buffer.MemoryCopy(stagingPtr + readOff, (byte*)pDst + it.Offset, (long)it.Bytes, (long)it.Bytes);
+                }
+                readOff += it.Bytes;
+            }
+        }
+    }
+
+    public void RestoreRecurrentSlot(int slotId, LlmRecurrentState src)
+    {
+        ArgumentNullException.ThrowIfNull(src);
+        if (!_hp.HasAnyRecurrentLayer) return;
+        var slot = _slots[slotId];
+        var items = new List<(float[] Src, VulkanBuffer Dst, ulong Offset, ulong Bytes, bool Transpose)>(_hp.BlockCount * 2);
+        for (var il = 0; il < _hp.BlockCount; il++)
+        {
+            if (!_hp.IsRecurrentLayer[il]) continue;
+            AddChunks(src.Conv[il], slot.Conv[il], transpose: false);
+            AddChunks(src.Ssm[il], slot.Ssm[il], transpose: true);
+        }
+
+        void AddChunks(float[] arr, VulkanBuffer buf, bool transpose)
+        {
+            if (buf == null || arr == null || arr.Length == 0) return;
+            var total = (ulong)arr.Length * sizeof(float);
+            if (transpose)
+            {
+                items.Add((arr, buf, 0, total, true));
+                return;
+            }
+            for (ulong off = 0; off < total; off += VulkanContext.StagingSizeBytes)
+                items.Add((arr, buf, off, Math.Min(VulkanContext.StagingSizeBytes, total - off), false));
+        }
+
+        var stagingPtr = (byte*)_ctx.Staging.MappedPtr;
+        var idx = 0;
+        while (idx < items.Count)
+        {
+            ulong staged = 0;
+            var batchStart = idx;
+            while (idx < items.Count && staged + items[idx].Bytes <= VulkanContext.StagingSizeBytes)
+            {
+                var it = items[idx];
+                fixed (float* pSrc = it.Src)
+                {
+                    if (it.Transpose)
+                        CopyTransposedHeads(pSrc, (float*)(stagingPtr + staged), _hp.SsmTimeStepRank, _hp.SsmStateSize);
+                    else
+                        System.Buffer.MemoryCopy((byte*)pSrc + it.Offset, stagingPtr + staged, (long)it.Bytes, (long)it.Bytes);
+                }
+                staged += it.Bytes;
+                idx++;
+            }
+
+            _ctx.BeginCommandBuffer();
+            ulong srcOff = 0;
+            for (var j = batchStart; j < idx; j++)
+            {
+                var it = items[j];
+                var region = new BufferCopy { SrcOffset = srcOff, DstOffset = it.Offset, Size = it.Bytes };
+                _ctx.Vk.CmdCopyBuffer(_ctx.CommandBuffer, _ctx.Staging.Handle, it.Dst.Handle, 1, &region);
+                srcOff += it.Bytes;
+            }
+            _ctx.EndSubmitAndWait();
+        }
     }
 
     private void ZeroRecurrentSlot(GpuSlot slot)

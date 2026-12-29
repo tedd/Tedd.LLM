@@ -21,6 +21,9 @@ public interface ILlmGpuBackend : IDisposable
     void RewindSequenceSlot(int slotId, int newTokenCount);
     byte[] SerializeSlot(int slotId, int prefixTokens);
     void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens);
+    void DeserializeSlot(int slotId, byte[] snapshot, int prefixTokens, LlmRecurrentState recurrentState);
+    void SaveRecurrentSlot(int slotId, LlmRecurrentState dst);
+    void RestoreRecurrentSlot(int slotId, LlmRecurrentState src);
     void ForwardTokens(int slotId, int startPos, ReadOnlySpan<int> tokens, Span<float> outLastLogits, bool computeLogits);
     void ForwardBatchSingleToken(ReadOnlySpan<int> slotIds, ReadOnlySpan<int> positions, ReadOnlySpan<int> tokens, float[][] outLogits);
 }
@@ -181,11 +184,65 @@ public sealed unsafe partial class LlmEngine : IDisposable
         return source.Fork(prefixTokens);
     }
 
+    /// <summary>Save the current recurrent layer states of <paramref name="seq"/> (works on both CPU and GPU).</summary>
+    public LlmRecurrentState SaveRecurrentState(LlmSequenceState seq)
+    {
+        ArgumentNullException.ThrowIfNull(seq);
+        if (IsGpuActive && seq.GpuSlotId >= 0)
+        {
+            var saved = new LlmRecurrentState(_hp) { TokenCount = seq.TokenCount };
+            _gpu.SaveRecurrentSlot(seq.GpuSlotId, saved);
+            return saved;
+        }
+        return seq.SaveRecurrentState();
+    }
+
     /// <summary>Copy the first tokens of a sequence, up to the position of <paramref name="saved"/>, into a new one.</summary>
-    public LlmSequenceState ForkSequence(LlmSequenceState source, LlmRecurrentState saved) => source.Fork(saved);
+    public LlmSequenceState ForkSequence(LlmSequenceState source, LlmRecurrentState saved)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (IsGpuActive && source.GpuSlotId >= 0)
+        {
+            CheckGpuSavedState(source, saved);
+            var fork = CreateSequence();
+            try
+            {
+                _gpu.CopySequenceSlot(source.GpuSlotId, fork.GpuSlotId, saved.TokenCount);
+                _gpu.RestoreRecurrentSlot(fork.GpuSlotId, saved);
+                fork.TokenCount = saved.TokenCount;
+                return fork;
+            }
+            catch
+            {
+                fork.Dispose();
+                throw;
+            }
+        }
+        return source.Fork(saved);
+    }
 
     /// <summary>Go back to the position of <paramref name="saved"/>, which must come from the same tokens.</summary>
-    public void RewindSequence(LlmSequenceState seq, LlmRecurrentState saved) => seq.Rewind(saved);
+    public void RewindSequence(LlmSequenceState seq, LlmRecurrentState saved)
+    {
+        ArgumentNullException.ThrowIfNull(seq);
+        if (IsGpuActive && seq.GpuSlotId >= 0)
+        {
+            CheckGpuSavedState(seq, saved);
+            _gpu.RestoreRecurrentSlot(seq.GpuSlotId, saved);
+            seq.TokenCount = saved.TokenCount;
+            return;
+        }
+        seq.Rewind(saved);
+    }
+
+    private void CheckGpuSavedState(LlmSequenceState seq, LlmRecurrentState saved)
+    {
+        ArgumentNullException.ThrowIfNull(saved);
+        if (!ReferenceEquals(saved.Params, _hp))
+            throw new ArgumentException("The recurrent state is from another model.", nameof(saved));
+        if (saved.TokenCount < 0 || saved.TokenCount > seq.TokenCount)
+            throw new ArgumentOutOfRangeException(nameof(saved), "The sequence has fewer tokens than the recurrent state.");
+    }
 
     /// <summary>Rewind a sequence back to <paramref name="newTokenCount"/> tokens.</summary>
     public void RewindSequence(LlmSequenceState seq, int newTokenCount)
@@ -204,33 +261,76 @@ public sealed unsafe partial class LlmEngine : IDisposable
         seq.Rewind(newTokenCount);
     }
 
+    /// <summary>Serialize all evaluated tokens of <paramref name="seq"/> into a compact FP16 RAM/disk checkpoint.</summary>
+    public byte[] SerializeCheckpoint(LlmSequenceState seq)
+    {
+        ArgumentNullException.ThrowIfNull(seq);
+        return SerializeCheckpoint(seq, seq.TokenCount);
+    }
+
     /// <summary>Serialize a sequence prefix into a RAM checkpoint byte buffer.</summary>
     public byte[] SerializeCheckpoint(LlmSequenceState seq, int prefixTokens)
     {
+        ArgumentNullException.ThrowIfNull(seq);
         if (IsGpuActive && seq.GpuSlotId >= 0)
         {
+            if (prefixTokens < 0 || prefixTokens > seq.TokenCount)
+                throw new ArgumentOutOfRangeException(nameof(prefixTokens));
             LlmSequenceState.CheckSnapshotLength(_hp, seq.TokenCount, prefixTokens);
             return _gpu.SerializeSlot(seq.GpuSlotId, prefixTokens);
         }
         return seq.SerializeCheckpoint(prefixTokens);
     }
 
-    /// <summary>Restore a sequence state from a RAM checkpoint byte buffer.</summary>
+    /// <summary>Restore all tokens of a RAM/disk checkpoint into a new sequence state (uploading to a GPU slot when Vulkan offload is active).</summary>
+    public LlmSequenceState DeserializeCheckpoint(byte[] snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        return DeserializeCheckpoint(snapshot, LlmSequenceState.GetCheckpointTokenCount(snapshot));
+    }
+
+    /// <summary>Restore a sequence state (or its first <paramref name="prefixTokens"/> tokens) from a RAM checkpoint byte buffer.</summary>
     public LlmSequenceState DeserializeCheckpoint(byte[] snapshot, int prefixTokens)
     {
+        ArgumentNullException.ThrowIfNull(snapshot);
         if (IsGpuActive)
         {
             var seq = CreateSequence();
-            try { _gpu.DeserializeSlot(seq.GpuSlotId, snapshot, prefixTokens); }
+            try
+            {
+                RestoreCheckpoint(seq, snapshot, prefixTokens, null);
+                return seq;
+            }
             catch
             {
                 seq.Dispose();
                 throw;
             }
-            seq.TokenCount = prefixTokens;
-            return seq;
         }
-        return LlmSequenceState.DeserializeCheckpoint(_hp, _maxContextTokens, snapshot, _kvCacheType);
+        return LlmSequenceState.DeserializeCheckpoint(_hp, _maxContextTokens, snapshot, prefixTokens, _kvCacheType);
+    }
+
+    /// <summary>Restore all tokens of <paramref name="snapshot"/> into an existing sequence state (uploading directly into its GPU slot when Vulkan is active).</summary>
+    public void RestoreCheckpoint(LlmSequenceState seq, byte[] snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        RestoreCheckpoint(seq, snapshot, LlmSequenceState.GetCheckpointTokenCount(snapshot), null);
+    }
+
+    /// <summary>Restore the first <paramref name="prefixTokens"/> tokens of <paramref name="snapshot"/> into an existing sequence state, optionally applying a saved <paramref name="recurrentState"/>.</summary>
+    public void RestoreCheckpoint(LlmSequenceState seq, byte[] snapshot, int prefixTokens, LlmRecurrentState recurrentState = null)
+    {
+        ArgumentNullException.ThrowIfNull(seq);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (!ReferenceEquals(seq.Params, _hp))
+            throw new ArgumentException("The sequence belongs to another model.", nameof(seq));
+        if (IsGpuActive && seq.GpuSlotId >= 0)
+        {
+            _gpu.DeserializeSlot(seq.GpuSlotId, snapshot, prefixTokens, recurrentState);
+            seq.TokenCount = prefixTokens;
+            return;
+        }
+        seq.RestoreCheckpoint(snapshot, prefixTokens, recurrentState);
     }
 
     /// <summary>Process one or more tokens for <paramref name="seq"/>, optionally computing output logits for the final token.</summary>

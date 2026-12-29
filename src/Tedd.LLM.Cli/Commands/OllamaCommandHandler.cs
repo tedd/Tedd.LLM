@@ -48,7 +48,7 @@ public static class OllamaCommandHandler
         var kvCache = KvCacheSettings.ResolveFromEnvironment(opts.KvCache, opts.Quiet);
         var store = new ModelStore();
         store.EnsureDirectories();
-        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache, opts.Parallel, opts.Repack)
+        using var manager = new ModelManager(store, opts.ContextSize, opts.GpuLayers, opts.Threads, opts.ThreadsBatch, kvCache, opts.Parallel, opts.Repack, opts.CacheRamMib)
         {
             Draft = new DraftModelSettings(opts.UseDraftModel),
             // The time of a reply tells its client something about the replies that lookup has learned. Clients on other computers can be other persons.
@@ -81,7 +81,8 @@ public static class OllamaCommandHandler
         }
         else if (opts.DraftModel != null) throw new ArgumentException("The option -md needs the model that the draft model is for (-m or -hf).");
 
-        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose)
+        var slotSavePath = opts.SlotSavePath ?? Environment.GetEnvironmentVariable("LLAMA_ARG_SLOT_SAVE_PATH");
+        await using var server = new ApiServer(manager, host, port, opts.ApiKey, opts.Verbose, slotSavePath)
         {
             Lookup = opts.Lookup,
             SelectLogits = opts.SelectLogits,
@@ -116,7 +117,7 @@ public static class OllamaCommandHandler
             Console.WriteLine("Usage: tedd-llm run <model|path.gguf> [prompt] [options]");
             Console.WriteLine("Options: --verbose, --insecure, --format json, --raw, --keepalive <dur>, --hidethinking, --think, --no-think, --no-lookup, --no-logit-selection,");
             Console.WriteLine("         -md/--model-draft <path.gguf>, --no-draft,");
-            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, --repeat-penalty <f>, -n <n>, --seed <n>, --system <msg>,");
+            Console.WriteLine("         -c/--ctx-size <n>, -t/--threads <n>, -ngl <n>, -cram/--cache-ram <MiB>, --temp <f>, --top-k <n>, --top-p <f>, --min-p <f>, --repeat-penalty <f>, -n <n>, --seed <n>, --system <msg>,");
             Console.WriteLine("         -ctk/--cache-type-k <f32|f16>, -ctv/--cache-type-v <f32|f16>, --compat <none|ollama|llama.cpp>");
             PrintKvCacheHelp();
             PrintSamplingHelp("option");
@@ -127,6 +128,7 @@ public static class OllamaCommandHandler
         var promptParts = new List<string>();
         var samplingArgs = new SamplingArguments();
         int? ctxSize = null, threads = null, gpuLayers = null;
+        long? cacheRamMib = null;
         string systemPrompt = null;
         var kvArgs = new KvCacheArguments();
         bool verbose = false, insecure = false, raw = false, hideThinking = false, lookup = true, selectLogits = true;
@@ -162,6 +164,7 @@ public static class OllamaCommandHandler
                 }
                 case "-c": case "--ctx-size": ctxSize = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "-t": case "--threads": threads = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "-cram": case "--cache-ram": cacheRamMib = long.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "-ngl": case "--n-gpu-layers": case "--gpu-layers":
                 {
                     var v = Next().Trim().ToLowerInvariant();
@@ -223,7 +226,7 @@ public static class OllamaCommandHandler
         LoadedModel LoadModel(LocalModelEntry model)
         {
             var values = FindEngineValues(model);
-            return LoadedModel.Load(model, values.Context, values.GpuLayers, values.Threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft);
+            return LoadedModel.Load(model, values.Context, values.GpuLayers, values.Threads, null, TimeSpan.FromMilliseconds(-1), kvCache, draft: draft, cacheRamMib: cacheRamMib);
         }
 
         systemPrompt ??= entry.SystemPrompt;
@@ -973,15 +976,17 @@ public static class OllamaCommandHandler
     private static void PrintServeHelp(bool llamaServerMode)
     {
         Console.WriteLine(llamaServerMode
-            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection] [--api-key <key>]"
-            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [--no-lookup] [--no-logit-selection]");
+            ? "Usage: tedd-llm server [-m <model.gguf>] [--host 127.0.0.1] [--port 8080] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [-cram <MiB>] [--slot-save-path <dir>] [--no-lookup] [--no-logit-selection] [--api-key <key>]"
+            : "Usage: tedd-llm serve [--host 127.0.0.1] [--port 11434] [-m <preload.gguf>] [-c 4096] [-ngl 99] [-t <n>] [-np <n>] [-cram <MiB>] [--slot-save-path <dir>] [--no-lookup] [--no-logit-selection]");
         Console.WriteLine("         [-md <draft.gguf>] [--no-draft] [-ctk|--cache-type-k <f32|f16>] [-ctv|--cache-type-v <f32|f16>] [--compat <none|ollama|llama.cpp>]");
         Console.WriteLine("Parallel: -np <n> generations run at the same time, each with the complete context (default: 4 on the CPU, 1 with GPU layers).");
+        Console.WriteLine("Chat cache: -cram/--cache-ram <MiB> caches evicted conversations in host RAM and uploads them back to CPU/GPU on resume (0 = off, -1 = unlimited).");
+        Console.WriteLine("            --slot-save-path <dir> enables POST /slots/{id}?action=save|restore for persistent disk checkpoints.");
         Console.WriteLine("Drafts: --no-draft does not use a draft model or the multi-token prediction (MTP) of a model.");
         Console.WriteLine("Lookup: --share-lookup learns phrases from the replies to all clients (default if only this computer can connect), --no-share-lookup only from each conversation.");
         PrintKvCacheHelp();
         PrintSamplingHelp("field of the request, option such as --temp");
-        Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_NUM_PARALLEL, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE, OLLAMA_ORIGINS");
+        Console.WriteLine("Environment: OLLAMA_HOST, OLLAMA_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_MAX_LOADED_MODELS, OLLAMA_NUM_PARALLEL, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE, OLLAMA_ORIGINS, LLAMA_ARG_CACHE_RAM, LLAMA_ARG_SLOT_SAVE_PATH");
     }
 
     /// <summary>Explain the KV cache options in the short help of run, serve/server and bench.</summary>

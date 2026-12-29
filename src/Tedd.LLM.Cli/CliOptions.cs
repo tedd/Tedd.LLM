@@ -30,6 +30,10 @@ public sealed class LlamaCliOptions
     public bool SelectLogits { get; set; } = true;
     /// <summary>Simultaneous generations of the server. Null or less than 1: automatic (see <see cref="Runtime.LoadedModel.ResolveParallel"/>).</summary>
     public int? Parallel { get; set; }
+    /// <summary>Maximum host-RAM prompt cache size in MiB for evicted conversations (0 = disabled, negative = unlimited, null = automatic / <c>LLAMA_ARG_CACHE_RAM</c>).</summary>
+    public long? CacheRamMib { get; set; }
+    /// <summary>Directory enabling <c>POST /slots/{id}?action=save|restore</c> persistent slot checkpoints.</summary>
+    public string SlotSavePath { get; set; }
     public bool Interactive { get; set; }
     public bool? Conversation { get; set; }
     public bool SingleTurn { get; set; }
@@ -225,6 +229,12 @@ public sealed class LlamaCliOptions
                 case "-a": case "--alias": _ = Next(); break;
                 case "-np": case "--parallel":
                     opt.Parallel = int.Parse(Next(), CultureInfo.InvariantCulture);
+                    break;
+                case "-cram": case "--cache-ram":
+                    opt.CacheRamMib = long.Parse(Next(), CultureInfo.InvariantCulture);
+                    break;
+                case "--slot-save-path":
+                    opt.SlotSavePath = Next();
                     break;
 
                 default:

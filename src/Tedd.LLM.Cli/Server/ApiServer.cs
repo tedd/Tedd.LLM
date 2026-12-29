@@ -1,5 +1,6 @@
 // Purpose: unified HTTP API server implementing Ollama (/api/*), OpenAI (/v1/*), and llama.cpp llama-server (/completion, /tokenize, /detokenize, /health, /props, /slots) endpoints.
 // Responsibilities: act as a drop-in replacement backend for OllamaSharp, Ollama CLI, OpenAI SDKs, and llama.cpp server clients on one port.
+using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Text;
@@ -35,6 +36,7 @@ public sealed class ApiServer : IAsyncDisposable
     private readonly ModelManager _manager;
     private readonly MiniHttpServer _http;
     private readonly string _apiKey;
+    private readonly string _slotSavePath;
     private readonly bool _verbose;
 
     public string BaseUrl => _http.BaseUrl;
@@ -48,10 +50,11 @@ public sealed class ApiServer : IAsyncDisposable
     /// <summary>Supplies the sampling values that a request does not contain.</summary>
     public SamplingPreset SamplingPreset { get; init; } = new(LlmCompatibility.None, new SamplingArguments());
 
-    public ApiServer(ModelManager manager, string host, int port, string apiKey = null, bool verbose = false)
+    public ApiServer(ModelManager manager, string host, int port, string apiKey = null, bool verbose = false, string slotSavePath = null)
     {
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
         _apiKey = apiKey;
+        _slotSavePath = string.IsNullOrWhiteSpace(slotSavePath) ? null : slotSavePath.Trim();
         _verbose = verbose;
         _http = new MiniHttpServer(host, port, RouteAsync) { HandlerReadsBody = req => req.Method == "POST" && req.Path.StartsWith("/api/blobs/", StringComparison.Ordinal) };
     }
@@ -189,6 +192,13 @@ public sealed class ApiServer : IAsyncDisposable
                 return;
             }
 
+            if (req.Method == "POST" && path.StartsWith("/slots/", StringComparison.Ordinal))
+            {
+                var slotText = Uri.UnescapeDataString(path["/slots/".Length..]);
+                await HandleLlamaSlotActionAsync(req, resp, slotText, ct);
+                return;
+            }
+
             await resp.SendJsonAsync(404, new { error = $"404 page not found: {req.Method} {req.Path}" }, JsonOpts, ct);
         }
         catch (FileNotFoundException fnf)
@@ -198,6 +208,10 @@ public sealed class ApiServer : IAsyncDisposable
         catch (JsonException jex)
         {
             await resp.SendErrorAsync(400, $"invalid JSON: {jex.Message}", ct);
+        }
+        catch (InvalidDataException idex)
+        {
+            await resp.SendErrorAsync(400, idex.Message, ct);
         }
         catch (PromptTooLongException ptl) when (!path.StartsWith("/api/", StringComparison.Ordinal))
         {
@@ -1007,9 +1021,136 @@ public sealed class ApiServer : IAsyncDisposable
         {
             id,
             n_ctx = active?.ContextLength ?? LoadedModel.GetDefaultContextLength(),
+            n_cached = active != null ? active.Slots.All[id].Cached.Count : 0,
             is_processing = active != null && active.Slots.All[id].InUse,
             model = active?.Entry.Name ?? string.Empty
         }), JsonOpts, ct);
+    }
+
+    private async Task HandleLlamaSlotActionAsync(MiniHttpRequest req, MiniHttpResponse resp, string slotText, CancellationToken ct)
+    {
+        if (!int.TryParse(slotText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var slotId) || slotId < 0)
+            throw new ArgumentException($"Invalid slot id '{slotText}'.");
+
+        using var doc = req.Body.Length > 0 ? JsonDocument.Parse(req.Body) : null;
+        var root = doc?.RootElement ?? default;
+        var action = GetQueryParameter(req.Query, "action") ?? GetString(root, "action");
+        if (string.IsNullOrWhiteSpace(action))
+            throw new ArgumentException("Missing 'action' parameter (expected 'save', 'restore', or 'erase').");
+
+        var actionNorm = action.Trim().ToLowerInvariant();
+        if (actionNorm is not ("erase" or "save" or "restore"))
+            throw new ArgumentException($"Unknown slot action '{action}'. Valid actions: save, restore, erase.");
+
+        (string FullPath, string Filename) targetFile = default;
+        if (actionNorm is "save" or "restore")
+        {
+            targetFile = ResolveSlotSaveFilePath(GetString(root, "filename"), createDirectory: actionNorm == "save");
+            if (actionNorm == "restore" && !File.Exists(targetFile.FullPath))
+                throw new FileNotFoundException($"Slot checkpoint file '{targetFile.Filename}' not found.");
+        }
+
+        var active = _manager.GetRunningModels().FirstOrDefault();
+        var activeRef = active == null ? null
+            : active.Entry.Name == Path.GetFileName(active.Entry.ModelPath) ? active.Entry.ModelPath : active.Entry.Name;
+        var modelName = GetString(root, "model") ?? activeRef ?? _manager.DefaultModelName;
+        using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
+        var loaded = use.Model;
+        if (slotId >= loaded.Slots.Count)
+            throw new ArgumentException($"Invalid slot id {slotId}; model has {loaded.Slots.Count} slot(s).");
+
+        switch (actionNorm)
+        {
+            case "erase":
+            {
+                var erased = 0;
+                await loaded.Scheduler.RunAsync(() => erased = loaded.Slots.EraseSlot(slotId));
+                await resp.SendJsonAsync(200, new { id_slot = slotId, n_erased = erased }, JsonOpts, ct);
+                return;
+            }
+            case "save":
+            {
+                var (fullPath, filename) = targetFile;
+                var sw = Stopwatch.StartNew();
+                (byte[] Data, int TokenCount) saved = default;
+                await loaded.Scheduler.RunAsync(() => saved = loaded.Slots.SaveSlot(slotId));
+                var tempPath = fullPath + $".{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    await File.WriteAllBytesAsync(tempPath, saved.Data, CancellationToken.None);
+                    File.Move(tempPath, fullPath, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+                sw.Stop();
+                await resp.SendJsonAsync(200, new
+                {
+                    id_slot = slotId,
+                    filename,
+                    n_saved = saved.TokenCount,
+                    n_written = saved.Data.Length,
+                    timings = new { save_ms = sw.Elapsed.TotalMilliseconds }
+                }, JsonOpts, ct);
+                return;
+            }
+            case "restore":
+            {
+                var (fullPath, filename) = targetFile;
+                var sw = Stopwatch.StartNew();
+                var bytes = await File.ReadAllBytesAsync(fullPath, ct);
+                var restored = 0;
+                await loaded.Scheduler.RunAsync(() => restored = loaded.Slots.RestoreSlot(slotId, bytes));
+                sw.Stop();
+                await resp.SendJsonAsync(200, new
+                {
+                    id_slot = slotId,
+                    filename,
+                    n_restored = restored,
+                    n_read = bytes.Length,
+                    timings = new { restore_ms = sw.Elapsed.TotalMilliseconds }
+                }, JsonOpts, ct);
+                return;
+            }
+        }
+    }
+
+    private (string FullPath, string Filename) ResolveSlotSaveFilePath(string filename, bool createDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(_slotSavePath))
+            throw new InvalidOperationException("Slot save/restore is disabled. Start the server with --slot-save-path <directory>.");
+        if (string.IsNullOrWhiteSpace(filename))
+            throw new ArgumentException("Missing 'filename' field.");
+        if (Path.IsPathRooted(filename))
+            throw new ArgumentException("Slot checkpoint 'filename' must be a relative path inside --slot-save-path.");
+
+        var rootDir = Path.GetFullPath(_slotSavePath);
+        var fullPath = Path.GetFullPath(Path.Combine(rootDir, filename));
+        var rel = Path.GetRelativePath(rootDir, fullPath);
+        if (rel == "." || rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+            throw new ArgumentException("Slot checkpoint 'filename' must stay within --slot-save-path.");
+
+        if (createDirectory)
+        {
+            var parent = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+        }
+        return (fullPath, filename);
+    }
+
+    private static string GetQueryParameter(string query, string key)
+    {
+        if (string.IsNullOrEmpty(query)) return null;
+        foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = part.IndexOf('=');
+            var k = eq >= 0 ? part[..eq] : part;
+            if (string.Equals(Uri.UnescapeDataString(k), key, StringComparison.OrdinalIgnoreCase))
+                return eq >= 0 ? Uri.UnescapeDataString(part[(eq + 1)..]) : string.Empty;
+        }
+        return null;
     }
 
     private async Task HandleLlamaCompletionAsync(MiniHttpRequest req, MiniHttpResponse resp, CancellationToken ct)
@@ -1021,6 +1162,7 @@ public sealed class ApiServer : IAsyncDisposable
         var prompt = GetString(root, "prompt") ?? string.Empty;
         var stream = GetBool(root, "stream", false);
         var cachePrompt = GetBool(root, "cache_prompt", true);
+        var preferredSlot = root.ValueKind == JsonValueKind.Object && TryGetInt(root, "id_slot", out var slotId) ? slotId : -1;
 
         using var use = await _manager.GetOrLoadAsync(modelName, ct: ct);
         var (loaded, freshlyLoaded) = use;
@@ -1031,6 +1173,7 @@ public sealed class ApiServer : IAsyncDisposable
             PreTokenizedContext = PromptLimit.Tokenize(loaded, prompt),
             ParseSpecial = true,
             CachePrompt = cachePrompt,
+            PreferredSlot = preferredSlot,
             Lookup = Lookup,
             SelectLogits = SelectLogits,
             Sampling = sampling,

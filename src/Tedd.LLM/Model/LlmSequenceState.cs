@@ -402,6 +402,7 @@ public sealed class LlmSequenceState : IDisposable
         public int* DataOffsets;
         public int Count;
         public int Tokens;
+        public int SnapshotTokens;
         public bool Serialize;
         public bool KvF16;
     }
@@ -414,7 +415,7 @@ public sealed class LlmSequenceState : IDisposable
         {
             var layout = s.Layouts[i];
             var pK = (ushort*)(s.Buffer + s.DataOffsets[i]);
-            var pV = pK + (long)s.Tokens * layout.KvHeads * layout.HeadDim;
+            var pV = pK + (long)s.SnapshotTokens * layout.KvHeads * layout.HeadDim;
             for (var p = 0; p < s.Tokens; p++)
             {
                 for (var h = 0; h < layout.KvHeads; h++, pK += layout.HeadDim, pV += layout.HeadDim)
@@ -443,7 +444,7 @@ public sealed class LlmSequenceState : IDisposable
     }
 
     private static unsafe void RunCheckpointPinned(
-        LlmLayerKvCache[] kvLayers, int* layerIndices, int* dataOffsets, int tokens,
+        LlmLayerKvCache[] kvLayers, int* layerIndices, int* dataOffsets, int tokens, int snapshotTokens,
         int baseIdx, int localIdx, int count,
         byte** kPtrs, byte** vPtrs, KvLayout* layouts, byte* bufPtr, bool serialize)
     {
@@ -452,7 +453,7 @@ public sealed class LlmSequenceState : IDisposable
             var task = new CheckpointTask
             {
                 Buffer = bufPtr, KPtrs = kPtrs, VPtrs = vPtrs, Layouts = layouts,
-                DataOffsets = dataOffsets + baseIdx, Tokens = tokens,
+                DataOffsets = dataOffsets + baseIdx, Tokens = tokens, SnapshotTokens = snapshotTokens,
                 Count = count, Serialize = serialize,
                 KvF16 = kvLayers[layerIndices[baseIdx]].Type == KvCacheType.F16
             };
@@ -470,9 +471,38 @@ public sealed class LlmSequenceState : IDisposable
             kPtrs[localIdx] = pk;
             vPtrs[localIdx] = pv;
             layouts[localIdx] = layer.Layout;
-            RunCheckpointPinned(kvLayers, layerIndices, dataOffsets, tokens, baseIdx, localIdx + 1, count, kPtrs, vPtrs, layouts, bufPtr, serialize);
+            RunCheckpointPinned(kvLayers, layerIndices, dataOffsets, tokens, snapshotTokens, baseIdx, localIdx + 1, count, kPtrs, vPtrs, layouts, bufPtr, serialize);
         }
     }
+
+    /// <summary>Return the number of tokens stored in a checkpoint produced by <see cref="SerializeCheckpoint(int)"/>.</summary>
+    public static int GetCheckpointTokenCount(ReadOnlySpan<byte> snapshot)
+    {
+        if (snapshot.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(snapshot[0..4]) != 0x4B564353u)
+            throw new InvalidDataException("Invalid LLM KV cache snapshot header.");
+        var tokens = BinaryPrimitives.ReadInt32LittleEndian(snapshot[4..8]);
+        if (tokens < 0)
+            throw new InvalidDataException("Invalid LLM KV cache snapshot token count.");
+        return tokens;
+    }
+
+    /// <summary>Exact byte size of a checkpoint for <paramref name="prefixTokens"/> tokens of <paramref name="hparams"/>.</summary>
+    public static long GetCheckpointByteSize(LlmHyperParams hparams, int prefixTokens)
+    {
+        ArgumentNullException.ThrowIfNull(hparams);
+        if (prefixTokens < 0) throw new ArgumentOutOfRangeException(nameof(prefixTokens));
+        var totalBytes = 12L;
+        for (var il = 0; il < hparams.BlockCount; il++)
+        {
+            if (hparams.HasOwnKv(il))
+                totalBytes += 4 + (long)prefixTokens * hparams.HeadCountKv(il) * hparams.HeadDim(il) * 2 * sizeof(ushort);
+        }
+        if (prefixTokens > 0) totalBytes += LlmRecurrentState.SnapshotBytes(hparams);
+        return totalBytes;
+    }
+
+    /// <summary>Serialize all evaluated tokens of this sequence into a compact FP16 byte snapshot for RAM or disk caching.</summary>
+    public byte[] SerializeCheckpoint() => SerializeCheckpoint(TokenCount);
 
     /// <summary>
     /// Serialize the active prefix up to <paramref name="prefixTokens"/> into a compact FP16 byte snapshot for RAM caching. The state of recurrent layers is stored
@@ -528,7 +558,7 @@ public sealed class LlmSequenceState : IDisposable
                 for (var b0 = 0; b0 < activeCount; b0 += MaxPinChunk)
                 {
                     var cnt = Math.Min(MaxPinChunk, activeCount - b0);
-                    RunCheckpointPinned(KvLayers, pIdx, pOff, prefixTokens, b0, 0, cnt, kPtrs, vPtrs, layouts, pBuf, serialize: true);
+                    RunCheckpointPinned(KvLayers, pIdx, pOff, prefixTokens, prefixTokens, b0, 0, cnt, kPtrs, vPtrs, layouts, pBuf, serialize: true);
                 }
             }
         }
@@ -562,54 +592,106 @@ public sealed class LlmSequenceState : IDisposable
             throw new InvalidOperationException("Hybrid recurrent sequences have no state for a shorter prefix.");
     }
 
-    /// <summary>Restore a sequence state with the default KV cache type (<see cref="KvCacheType.F16"/>) from a RAM checkpoint produced by <see cref="SerializeCheckpoint"/>.</summary>
-    public static LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot) =>
-        DeserializeCheckpoint(hparams, maxContextTokens, snapshot, LlmEngineOptions.DefaultKvCacheType);
-
-    /// <summary>Restore a sequence state with KV cache type <paramref name="kvCacheType"/> from a RAM checkpoint. Snapshots do not depend on the cache type.</summary>
-    public static unsafe LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot, KvCacheType kvCacheType)
+    /// <summary>Restore all tokens of <paramref name="snapshot"/> into this host sequence state.</summary>
+    public void RestoreCheckpoint(byte[] snapshot)
     {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        RestoreCheckpoint(snapshot, GetCheckpointTokenCount(snapshot), null);
+    }
+
+    /// <summary>Restore the first <paramref name="prefixTokens"/> tokens of <paramref name="snapshot"/> into this host sequence state, optionally applying a saved <paramref name="recurrentState"/>.</summary>
+    public unsafe void RestoreCheckpoint(byte[] snapshot, int prefixTokens, LlmRecurrentState recurrentState = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (_disposed || GpuSlotId >= 0)
+            throw new InvalidOperationException("Cannot restore a host checkpoint directly onto a disposed or GPU-attached sequence; use LlmEngine.RestoreCheckpoint.");
+
         var span = snapshot.AsSpan();
         if (span.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(span[0..4]) != 0x4B564353u)
             throw new InvalidDataException("Invalid LLM KV cache snapshot header.");
 
-        var prefixTokens = BinaryPrimitives.ReadInt32LittleEndian(span[4..8]);
+        var snapshotTokens = BinaryPrimitives.ReadInt32LittleEndian(span[4..8]);
         var layerCount = BinaryPrimitives.ReadInt32LittleEndian(span[8..12]);
-        if (layerCount != hparams.BlockCount || prefixTokens > maxContextTokens)
+        if (layerCount != Params.BlockCount || snapshotTokens < 0 || prefixTokens > MaxContextTokens)
             throw new InvalidDataException("LLM KV cache snapshot does not match model geometry.");
+        if (prefixTokens < 0 || prefixTokens > snapshotTokens)
+            throw new InvalidDataException($"Requested prefix ({prefixTokens} tokens) exceeds snapshot length ({snapshotTokens} tokens).");
 
-        var state = new LlmSequenceState(hparams, maxContextTokens, kvCacheType, Math.Max(64, prefixTokens));
-        state.TokenCount = prefixTokens;
+        if (recurrentState != null)
+        {
+            if (!ReferenceEquals(recurrentState.Params, Params) || recurrentState.TokenCount != prefixTokens)
+                throw new ArgumentException("The recurrent state does not match the model or prefix length.", nameof(recurrentState));
+        }
+        else if (Params.HasAnyRecurrentLayer && prefixTokens != snapshotTokens && prefixTokens != 0)
+        {
+            throw new InvalidDataException("Hybrid recurrent snapshots cannot be partially restored without a saved recurrent state.");
+        }
 
         Span<int> layerIndices = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
         Span<int> dataOffsets = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
+        Span<int> recIndices = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
+        Span<int> recOffsets = layerCount <= 256 ? stackalloc int[layerCount] : new int[layerCount];
         var entryCount = 0;
+        var recCount = 0;
         var recurrentBytes = 0L;
         var pos = 12;
         while (pos < span.Length)
         {
+            if (span.Length - pos < 4) throw new InvalidDataException("The snapshot is incomplete.");
             var il = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
+            if ((uint)il >= (uint)layerCount) throw new InvalidDataException($"Snapshot contains invalid layer index {il}.");
             pos += 4;
-            if (hparams.IsRecurrentLayer[il])
+            if (Params.IsRecurrentLayer[il])
             {
-                foreach (var part in new[] { state.ConvStates[il], state.SsmStates[il] })
-                {
-                    var bytes = MemoryMarshal.AsBytes(part.AsSpan());
-                    span.Slice(pos, bytes.Length).CopyTo(bytes);
-                    pos += bytes.Length;
-                    recurrentBytes += bytes.Length;
-                }
-                recurrentBytes += 4;
+                var recLen = (LlmRecurrentState.ConvLength(Params, il) + LlmRecurrentState.SsmLength(Params, il)) * sizeof(float);
+                if (span.Length - pos < recLen) throw new InvalidDataException("The snapshot is incomplete.");
+                recIndices[recCount] = il;
+                recOffsets[recCount] = pos;
+                recCount++;
+                pos += recLen;
+                recurrentBytes += 4L + recLen;
                 continue;
             }
-            var layer = state.KvLayers[il] ?? throw new InvalidDataException($"Snapshot contains KV for non-KV layer {il}.");
-            var floats = prefixTokens * layer.KvDim;
+            var layer = KvLayers[il] ?? throw new InvalidDataException($"Snapshot contains KV for non-KV layer {il}.");
+            var bytes = (long)snapshotTokens * layer.KvDim * 4;
+            if (span.Length - pos < bytes) throw new InvalidDataException("The snapshot is incomplete.");
             layerIndices[entryCount] = il;
             dataOffsets[entryCount] = pos;
             entryCount++;
-            pos += floats * 4;
+            pos += checked((int)bytes);
         }
-        CheckSnapshotState(hparams, prefixTokens, recurrentBytes);
+        CheckSnapshotState(Params, snapshotTokens, recurrentBytes);
+
+        EnsureKvCapacity(Math.Max(64, prefixTokens));
+        TokenCount = 0;
+        NextnStart = 0;
+        _hiddenStart = 0;
+        _hiddenCount = 0;
+        Vocabulary = null;
+        TokenCount = prefixTokens;
+
+        if (prefixTokens == 0)
+        {
+            _recurrent.Clear();
+        }
+        else if (recurrentState != null)
+        {
+            _recurrent.CopyFrom(recurrentState);
+        }
+        else
+        {
+            for (var r = 0; r < recCount; r++)
+            {
+                var il = recIndices[r];
+                var rPos = recOffsets[r];
+                foreach (var part in new[] { ConvStates[il], SsmStates[il] })
+                {
+                    var bytes = MemoryMarshal.AsBytes(part.AsSpan());
+                    span.Slice(rPos, bytes.Length).CopyTo(bytes);
+                    rPos += bytes.Length;
+                }
+            }
+        }
 
         if (entryCount > 0 && prefixTokens > 0)
         {
@@ -623,11 +705,40 @@ public sealed class LlmSequenceState : IDisposable
                 for (var b0 = 0; b0 < entryCount; b0 += MaxPinChunk)
                 {
                     var cnt = Math.Min(MaxPinChunk, entryCount - b0);
-                    RunCheckpointPinned(state.KvLayers, pIdx, pOff, prefixTokens, b0, 0, cnt, kPtrs, vPtrs, layouts, pSnap, serialize: false);
+                    RunCheckpointPinned(KvLayers, pIdx, pOff, prefixTokens, snapshotTokens, b0, 0, cnt, kPtrs, vPtrs, layouts, pSnap, serialize: false);
                 }
             }
         }
-        return state;
+    }
+
+    /// <summary>Restore a sequence state with the default KV cache type (<see cref="KvCacheType.F16"/>) from a RAM checkpoint produced by <see cref="SerializeCheckpoint(int)"/>.</summary>
+    public static LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot) =>
+        DeserializeCheckpoint(hparams, maxContextTokens, snapshot, LlmEngineOptions.DefaultKvCacheType);
+
+    /// <summary>Restore a sequence state with KV cache type <paramref name="kvCacheType"/> from a RAM checkpoint. Snapshots do not depend on the cache type.</summary>
+    public static LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot, KvCacheType kvCacheType)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        return DeserializeCheckpoint(hparams, maxContextTokens, snapshot, GetCheckpointTokenCount(snapshot), kvCacheType);
+    }
+
+    /// <summary>Restore the first <paramref name="prefixTokens"/> tokens of a RAM checkpoint into a new sequence state.</summary>
+    public static LlmSequenceState DeserializeCheckpoint(LlmHyperParams hparams, int maxContextTokens, byte[] snapshot, int prefixTokens, KvCacheType kvCacheType)
+    {
+        ArgumentNullException.ThrowIfNull(hparams);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var initial = Math.Clamp(Math.Max(64, prefixTokens), 64, Math.Max(64, maxContextTokens));
+        var state = new LlmSequenceState(hparams, maxContextTokens, kvCacheType, initial);
+        try
+        {
+            state.RestoreCheckpoint(snapshot, prefixTokens, null);
+            return state;
+        }
+        catch
+        {
+            state.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()

@@ -38,6 +38,9 @@ public sealed class LoadedModel : IDisposable
     /// <summary>Generations that can run at the same time. Each one can use the complete <see cref="ContextLength"/>.</summary>
     public int Parallel => Slots.Count;
 
+    /// <summary>Maximum host-RAM bytes used to cache evicted conversations (0 when disabled).</summary>
+    public long MaxCacheRamBytes => Slots.MaxCacheBytes;
+
     internal SequenceSlots Slots { get; }
     internal EngineScheduler Scheduler { get; }
 
@@ -66,6 +69,7 @@ public sealed class LoadedModel : IDisposable
         long loadDurationNs,
         TimeSpan keepAlive,
         int parallel,
+        long maxCacheBytes,
         TimeProvider time)
     {
         Entry = entry;
@@ -80,7 +84,7 @@ public sealed class LoadedModel : IDisposable
         _time = time;
         _keepAlive = keepAlive;
         _unusedSince = time.GetUtcNow();
-        Slots = new SequenceSlots(engine, parallel, maxIdleTokens: contextLength);
+        Slots = new SequenceSlots(engine, parallel, maxIdleTokens: contextLength, maxCacheBytes: maxCacheBytes);
         Scheduler = new EngineScheduler(engine);
     }
 
@@ -96,7 +100,8 @@ public sealed class LoadedModel : IDisposable
         int? parallel = null,
         TimeProvider time = null,
         DraftModelSettings draft = null,
-        bool shareLookup = true)
+        bool shareLookup = true,
+        long? cacheRamMib = null)
     {
         var sw = Stopwatch.StartNew();
         var weights = LlmWeights.Load(entry.ModelPath);
@@ -161,7 +166,7 @@ public sealed class LoadedModel : IDisposable
             if (kvNote != null)
                 Console.Error.WriteLine(kvNote);
 
-            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, keepAlive ?? GetDefaultKeepAlive(), ResolveParallel(parallel, engine.IsGpuActive), time ?? TimeProvider.System)
+            return new LoadedModel(entry, weights, engine, ctx, dThreads, bThreads, ngl, gpuDiag, loadNs, keepAlive ?? GetDefaultKeepAlive(), ResolveParallel(parallel, engine.IsGpuActive), SequenceSlots.ResolveCacheRamBytes(cacheRamMib), time ?? TimeProvider.System)
             {
                 _draftSource = draft.SourceOf(entry)
             };

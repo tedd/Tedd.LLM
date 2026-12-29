@@ -25,7 +25,7 @@ const backendProfiles = {
     computeDetail: "55 GLSL shaders · CoopMat Tensor Cores + FlashAttention + fused Gate+Up · CB reuse",
     computeTag: "VRAM · Silk.NET",
     cacheTitle: "GPU sequence slots + FP16 checkpoints",
-    cacheDetail: "VRAM KV/conv/SSM slots · device-side copy/rewind · RAM checkpoint serialization",
+    cacheDetail: "VRAM KV/conv/SSM slots · automatic RAM-to-VRAM chat swap · batched FP16 checkpoints",
     cacheTag: "GPU Slots",
     placement: "Vulkan (GPU); GPU layers N/N · automatic CPU fallback"
   },

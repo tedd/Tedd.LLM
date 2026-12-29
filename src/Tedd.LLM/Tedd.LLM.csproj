@@ -15,7 +15,7 @@
     <PackageId>Tedd.LLM</PackageId>
     <AssemblyName>Tedd.LLM</AssemblyName>
     <RootNamespace>Tedd.LLM</RootNamespace>
-    <Description>Pure-C# GGUF Large Language Model (LLM) inference engine for .NET with AVX2/FMA SIMD CPU execution and Silk.NET Vulkan 1.2 compute GPU offload. Includes zero-copy GGUF v2/v3 reader, GPT-2 BPE and Gemma 4 SPM tokenizers, incremental GBNF grammar-constrained greedy sampling, lockstep multi-sequence batching, FP16 KV checkpointing, and support for Llama, Qwen2, Qwen3, Qwen3.5 (Gated DeltaNet), LFM2 (ShortConv), and Gemma 4 (SWA/shared-KV/PLE) architectures.</Description>
+    <Description>Pure-C# GGUF Large Language Model (LLM) inference engine for .NET with L3-topology-aware AVX2/FMA SIMD CPU execution and Silk.NET Vulkan 1.2 compute GPU offload. Includes zero-copy GGUF v2/v3 reader, GPT-2 BPE and Gemma 4 SPM tokenizers, incremental GBNF grammar-constrained sampling, lockstep multi-sequence batching, portable CPU/GPU FP16 KV and recurrent checkpointing with in-place slot restoration, and support for Llama, Qwen2, Qwen3, Qwen3.5 (Gated DeltaNet), LFM2 (ShortConv), and Gemma 4 (SWA/shared-KV/PLE) architectures.</Description>
     <PackageTags>llm;gguf;ai;inference;vulkan;simd;avx2;gbnf;bpe;tokenizer;gemma;qwen;llama;lfm2;dotnet</PackageTags>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

@@ -11,8 +11,8 @@ A pure-C# .NET native CPU and GPU Large Language Model (LLM) inference engine an
 - **Pure C# + GLSL** — Memory-mapped GGUF v2/v3 reader, tokenizers, GBNF grammar sampler, quantized CPU SIMD kernels, and runtime-compiled SPIR-V Vulkan compute shaders owned directly in managed .NET.
 - **CPU & GPU Execution** — Multi-threaded AVX2/FMA CPU backend (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `BF16`, `F16`, `F32`) with L3-cache topology placement and adaptive load control across Windows, Linux, and macOS, plus full-offload Vulkan 1.2 Compute backend (Buffer Device Address push constants, subgroup-cooperative quantized MatMul, cooperative matrix tensor cores, single-submit staging fusion, automatic CPU fallback).
 - **Modern Model Architectures** — `llama` (Llama / SmolLM2), `qwen2`, `qwen3`, `qwen35` (Gated DeltaNet + Conv1D + QG attention + partial NeoX RoPE, multi-token prediction), `lfm2` (ShortConv hybrid), and `gemma4` (SWA, shared KV layers, proportional RoPE, Per-Layer Embeddings, final logit softcapping, and its draft model for speculative decoding).
-- **Drop-In CLI & HTTP Server (`tedd-llm`)** — Single self-contained executable supporting both **Ollama** (`serve`, `run`, `pull`, `create`, `list`, `show`, `ps`, `cp`, `rm`, `stop` + `/api/*`) and **llama.cpp** (`-m`, `-p`, `-cnv`, `-ngl`, `--grammar`, `-j`, `server`, `bench` + `/completion`, `/tokenize`, `/v1/*`).
-- **Production Serving Features** — Prefix fork/rewind, FP16 KV checkpoint serialization, lockstep multi-sequence batched decode (`ForwardBatchSingleToken`), zero-allocation `TokenToSpan` UTF-8 decoding, and 3-tier AVX2 GBNF grammar-constrained sampling.
+- **Drop-In CLI & HTTP Server (`tedd-llm`)** — Single self-contained executable supporting both **Ollama** (`serve`, `run`, `pull`, `create`, `list`, `show`, `ps`, `cp`, `rm`, `stop` + `/api/*`) and **llama.cpp** (`-m`, `-p`, `-cnv`, `-ngl`, `-cram`, `--slot-save-path`, `--grammar`, `-j`, `server`, `bench` + `/completion`, `/slots`, `/tokenize`, `/v1/*`).
+- **Production Serving Features** — Multi-chat host-RAM KV/recurrent swapping (`--cache-ram`) with batched GPU VRAM upload on resume, persistent `/slots` disk checkpoints (`--slot-save-path`), prefix fork/rewind, portable CPU/GPU FP16 checkpoint serialization, lockstep multi-sequence batched decode (`ForwardBatchSingleToken`), zero-allocation `TokenToSpan` UTF-8 decoding, and 3-tier AVX2 GBNF grammar-constrained sampling.
 
 ## Benchmarks (RTX 4090 & Ryzen 9 5950X)
 
@@ -77,7 +77,7 @@ tedd-llm -m model.gguf -p "Return status JSON" --format json --temp 0
 tedd-llm -m model.gguf -p "Return object" -j '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}'
 
 # llama-server compatible HTTP server (default port 8080) and benchmark runner
-tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all
+tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all -cram 4096 --slot-save-path ./slots
 tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
 ```
 
@@ -92,6 +92,21 @@ A model makes drafts of any kind only while one of its generations decodes: seve
 On the CPU, the engine computes only the logits that the sampler can use: the best tokens for greedy or top-k sampling, or the tokens that a grammar permits. These logits are bit-identical to those of the complete output layer. A small copy of the output matrix (13 to 72 MB for the models above) finds the candidates by an estimate with a margin of 6 standard deviations. Thus a missing candidate is very improbable, but not impossible. Use `--no-logit-selection` to compute all logits. The engine also does this without top-k and with Mirostat.
 
 The server runs up to 4 generations of one model at the same time on the CPU (1 with GPU layers). They share each pass over the weights, so the total speed is much higher than one after the other. Each generation can use the complete context, and each of the last conversations keeps its KV cache. Set the number with `-np <n>`, `OLLAMA_NUM_PARALLEL` or `LLAMA_ARG_N_PARALLEL`.
+
+### Multi-Chat Caching, GPU Slot Swapping & Persistent Checkpoints
+
+When more conversations are active than `-np` live slots (for example, multiple chats sharing the default single GPU slot `-np 1`), `tedd-llm` automatically parks evicted conversations in host RAM as compact `f16` KV (and `f32` Conv1D/DeltaNet recurrent) snapshots. When a parked conversation resumes, its cached state is uploaded straight back into a GPU VRAM or CPU slot via batched staging transfers instead of re-evaluating earlier turns:
+
+- **Host-RAM chat cache (`-cram` / `--cache-ram <MiB>`, `LLAMA_ARG_CACHE_RAM`):** enabled by default up to one quarter of physical RAM (between `256` and `8192` MiB), using least-recently-used eviction. Pass `-cram 0` to disable parking, or `-cram -1` for no limit.
+- **Shared prefix branching & stripped `<think>` blocks:** a new conversation that shares at least 32 prefix tokens (such as a system prompt) with a live slot or a parked snapshot forks or uploads only that prefix without discarding the parked conversation. For hybrid recurrent models (`qwen35`, `lfm2`), the server also saves pre-reply recurrent checkpoints on both CPU and GPU so multi-turn chats still reuse their full prompt history when clients strip `<think>...</think>` blocks.
+- **Prefix-only boundary (no arbitrary chunk fusion):** cached keys store their exact RoPE positional rotation (`0..N-1`) and depend causally on all earlier tokens. Two independently cached chunks cannot be concatenated ("fused") together; tokens after the shared prefix are prefilled normally.
+- **Persistent disk slot checkpoints (`--slot-save-path <dir>`, `LLAMA_ARG_SLOT_SAVE_PATH`):** start `serve` or `server` with `--slot-save-path <dir>` to enable `llama-server`-compatible slot persistence across server restarts (`GET /slots`, `POST /slots/{id}?action=save`, `POST /slots/{id}?action=restore`, `POST /slots/{id}?action=erase`, and optional `"id_slot"` in `POST /completion`):
+
+```bash
+curl -X POST "http://127.0.0.1:8080/slots/0?action=save" -H "Content-Type: application/json" -d '{"filename":"chat1.bin"}'
+curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: application/json" -d '{"filename":"chat1.bin"}'
+curl -X POST "http://127.0.0.1:8080/slots/0?action=erase"
+```
 
 You can also rename or symlink `tedd-llm` to `ollama`, `llama-cli`, `llama-server`, or `llama-bench` to match their default entry points directly.
 
@@ -112,6 +127,10 @@ using var seq = engine.CreateSequence();
 var tokens = weights.Tokenizer.Tokenize("Hello, world!", addBos: true, parseSpecial: true);
 var logits = new float[weights.Params.VocabSize];
 engine.ForwardTokens(seq, tokens, logits, computeLogits: true);
+
+// Park chat state from GPU VRAM (or CPU) into a portable FP16 byte[] snapshot, and upload back on resume:
+byte[] chatSnapshot = engine.SerializeCheckpoint(seq);
+engine.RestoreCheckpoint(seq, chatSnapshot); // in-place restore (or engine.DeserializeCheckpoint(chatSnapshot))
 ```
 
 ## Differences from llama.cpp and Ollama
@@ -174,7 +193,7 @@ using var engine = new LlmEngine(weights, new LlmEngineOptions
 - **Scope:** the type applies to all models of the process, or to one engine in the library. An HTTP request cannot select it. The Vulkan backend always uses `f32`, and the CLI uses Vulkan if it finds a suitable GPU. `-ngl 0` selects the CPU, but `num_gpu` in an `/api/*` request has priority.
 - **Other types:** `-ctk q8_0` is an error. An unsupported value in `OLLAMA_KV_CACHE_TYPE`, such as `q8_0`, selects `f16` with a warning.
 - **Range:** Tedd.LLM limits `f16` values to ±65504. llama.cpp stores larger values as infinity.
-- **Checkpoints:** `SerializeCheckpoint` always stores K and V as `f16`, so a restored `f32` sequence contains rounded values. An `f16` sequence does not change.
+- **Checkpoints:** `SerializeCheckpoint` always stores K and V as `f16` (and recurrent Conv1D/SSM state as `f32`), so a restored `f32` sequence contains rounded K/V values while an `f16` sequence does not change. Checkpoints are portable between CPU and Vulkan GPU across all six architectures, and non-recurrent snapshots also support partial prefix restoration (`RestoreCheckpoint(seq, snapshot, prefixTokens)`).
 
 **Memory:** the table shows the KV data of one sequence with 4,096 tokens. The model weights need additional memory, which does not depend on the KV type. On the CPU, the server can use such a cache for each of 4 simultaneous generations (`-np`).
 
@@ -220,6 +239,7 @@ For a true `f32` cache in llama.cpp, use `-fa off -ctk f32 -ctv f32`. With flash
 | Context of the `tg` test in `bench` | the prompt of the `pp` test | empty (`-d` sets a length) | – |
 | Lists of values in `bench`, such as `-p 512,1024`, and options that it does not support | error | one test for each value | – |
 | Prompt that starts with the text of the BOS token | one BOS token | two in a prompt without a chat template | two in a prompt without a chat template |
+| Host-RAM cache for evicted conversations (`-cram`) | 25 % of RAM (`256`–`8,192` MiB), CPU & GPU | `8,192` MiB | active slots only |
 | `/save` in a chat | stores the system prompt, the template, and the parameters | – | stores also the messages |
 
 In a chat, Tedd.LLM removes several messages at a time. The next turns then start with the same text, and the server can use its prompt cache. To get an error in `/api/generate` and `/api/chat` instead of a shorter prompt, set the field `truncate` to `false`. The value `false` for `shift` prevents only the cut of one long prompt.

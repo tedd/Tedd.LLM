@@ -228,7 +228,7 @@ jobs:
 
           ### Quick Usage
           - **Ollama mode:** `tedd-llm serve`, `tedd-llm pull qwen2.5:0.5b`, `tedd-llm run qwen2.5:0.5b`, `tedd-llm create`, `tedd-llm list`, `tedd-llm show`, `tedd-llm ps`, `tedd-llm rm`
-          - **llama.cpp mode:** `tedd-llm -m model.gguf -p "Hello" -n 128 --temp 0.7 -ngl 99`, `tedd-llm server -m model.gguf --port 8080`, `tedd-llm bench -m model.gguf`
+          - **llama.cpp mode:** `tedd-llm -m model.gguf -p "Hello" -n 128 --temp 0.7 -ngl 99`, `tedd-llm server -m model.gguf --port 8080 -cram 4096 --slot-save-path ./slots`, `tedd-llm bench -m model.gguf`
           - **Drop-in aliases:** Rename or symlink `tedd-llm` as `ollama`, `llama-cli`, `llama-server`, or `llama-bench`.
 
           Verify downloads with `SHA256SUMS.txt`.

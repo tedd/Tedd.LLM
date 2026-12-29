@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7faf9">
   <meta name="description" content="Pure-C# .NET native CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute) GGUF LLM inference engine with zero llama.cpp or LLamaSharp native C++ binaries.">
   <meta property="og:title" content="Tedd.LLM — pure-C# GGUF LLM inference for .NET">
-  <meta property="og:description" content="Standalone .NET GGUF inference library with AVX2/FMA CPU kernels, 55 Vulkan 1.2/1.3 SPIR-V compute shaders, BPE/SPM tokenizers, GBNF grammar sampling, and prefix fork/rewind.">
+  <meta property="og:description" content="Standalone .NET GGUF inference library with AVX2/FMA CPU kernels, 55 Vulkan 1.2/1.3 SPIR-V compute shaders, multi-chat RAM-to-GPU cache swapping, BPE/SPM tokenizers, and GBNF grammar sampling.">
   <meta property="og:type" content="website">
   <title>Tedd.LLM — pure-C# GGUF LLM inference for .NET</title>
   <link rel="icon" href="assets/llm-icon.svg" type="image/svg+xml">
@@ -41,7 +41,7 @@
       <div class="hero-copy">
         <p class="eyebrow"><span></span> Pure-C# GGUF inference · .NET 8 / 10 / 11</p>
         <h1>Native .NET LLM inference.<br><em>Zero llama.cpp binaries.</em></h1>
-        <p class="lede">Load and run quantized GGUF v2/v3 Large Language Models directly inside .NET on CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute via Silk.NET)—with built-in BPE/SPM tokenizers, 3-tier GBNF grammar sampling, prefix fork/rewind, and lockstep batching.</p>
+        <p class="lede">Load and run quantized GGUF v2/v3 Large Language Models directly inside .NET on CPU (AVX2/FMA SIMD) and GPU (Vulkan 1.2 Compute via Silk.NET)—with built-in BPE/SPM tokenizers, 3-tier GBNF grammar sampling, multi-chat RAM-to-VRAM cache swapping, prefix fork/rewind, and lockstep batching.</p>
         <p class="hero-evidence"><strong>911.6 tok/s GPU decode &amp; 27,693 tok/s prefill</strong> on SmolLM2-360M Q4_K_M (<strong>1.13× / 1.62× native llama.cpp CUDA</strong>, <strong>1.55× Ollama GPU</strong>, <strong>2.44× LLamaSharp Vulkan</strong>, <strong>47.7× Unsloth 4-bit</strong>) — #1 in GPU prefill and decode across all 4 tested models. <a href="#benchmarks">Compare the measured workloads</a>.</p>
         <div class="hero-badges">
           <a href="https://www.nuget.org/packages/Tedd.LLM"><img src="https://img.shields.io/nuget/v/Tedd.LLM?logo=nuget&amp;label=NuGet" alt="NuGet package version" height="20"></a>
@@ -104,7 +104,7 @@
               <span class="stage-num">04</span>
               <div class="stage-copy">
                 <strong data-cache-title>GPU sequence slots + FP16 checkpoints</strong>
-                <small data-cache-detail>VRAM KV/conv/SSM slots · device-side copy/rewind · RAM checkpoint serialization</small>
+                <small data-cache-detail>VRAM KV/conv/SSM slots · automatic RAM-to-VRAM chat swap · batched FP16 checkpoints</small>
               </div>
               <span class="stage-tag" data-cache-tag>GPU Slots</span>
             </div>
@@ -213,20 +213,20 @@
       <div class="section-intro">
         <div>
           <p class="eyebrow">Production serving</p>
-          <h2>Prefix reuse, checkpoints,<br>and lockstep batching.</h2>
+          <h2>Multi-chat caching, checkpoints,<br>and lockstep batching.</h2>
         </div>
-        <p>Built for real application workloads that share system prompts, branch conversations, persist warm prefixes, or decode multiple sequences concurrently.</p>
+        <p>Built for real multi-chat workloads: share system prompts, automatically park inactive conversations in host RAM and upload them back to GPU VRAM on resume, persist warm slots to disk, or decode multiple sequences concurrently.</p>
       </div>
       <div class="serving-grid">
         <article class="serving-card">
           <span class="step">01 / Prefix branching</span>
           <h3><code>ForkSequence</code> &amp; <code>RewindSequence</code></h3>
-          <p>Prefill a shared system prompt once, then fork independent <code>LlmSequenceState</code> branches on either GPU VRAM or host RAM. Standard KV-cache models rewind back to any prefix length in O(1).</p>
+          <p>Prefill a shared system prompt once, then fork independent <code>LlmSequenceState</code> branches on GPU VRAM or host RAM. Standard KV models rewind in O(1); hybrid recurrent models rewind to saved turn checkpoints even when <code>&lt;think&gt;</code> blocks are stripped.</p>
         </article>
         <article class="serving-card">
-          <span class="step">02 / Warm prefix snapshots</span>
-          <h3>FP16 KV &amp; recurrent checkpoints</h3>
-          <p><code>SerializeCheckpoint</code> compacts active KV caches (FP16) and recurrent conv/SSM states into a portable <code>byte[]</code> snapshot, and <code>DeserializeCheckpoint</code> restores directly into a CPU or GPU slot.</p>
+          <span class="step">02 / Multi-chat GPU &amp; RAM cache</span>
+          <h3>Automatic RAM-to-GPU slot swapping</h3>
+          <p>Evicted conversations park in host RAM (<code>-cram</code> / <code>--cache-ram</code>) as portable FP16 KV + FP32 recurrent snapshots and upload back to GPU VRAM via batched 32 MiB staging transfers on resume, or persist across restarts via <code>--slot-save-path</code>.</p>
         </article>
         <article class="serving-card">
           <span class="step">03 / Multi-sequence throughput</span>
@@ -299,11 +299,11 @@
             <b>Ollama drop-in mode (CLI + /api/* + /v1/*)</b>
             <button type="button" data-copy-target="example-cli-ollama">Copy</button>
           </div>
-          <pre><code id="example-cli-ollama"># Start unified Ollama (/api/*) + OpenAI (/v1/*) server on :11434
+          <pre><code id="example-cli-ollama"># Start unified Ollama (/api/*) + OpenAI (/v1/*) server on :11434 (multi-chat RAM cache enabled automatically)
 tedd-llm serve
 
-# Use the sampling defaults of Ollama
-tedd-llm serve --compat ollama
+# Use the sampling defaults of Ollama and a 4 GiB host-RAM cache for evicted GPU chats
+tedd-llm serve --compat ollama -cram 4096
 
 # Pull from Ollama registry or Hugging Face, or run a local .gguf directly
 tedd-llm pull qwen2.5:0.5b
@@ -333,8 +333,12 @@ tedd-llm -m model.gguf -p "Return status JSON" --format json --temp 0
 # CPU: turn off n-gram lookup (on by default: decodes repeated text several tokens at a time, identical output)
 tedd-llm -m model.gguf -f edit-this-code.txt --no-lookup
 
-# Start llama-server (/completion, /tokenize, /v1/chat/completions, /health)
-tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all
+# Start llama-server (/completion, /slots, /tokenize, /v1/chat/completions, /health)
+tedd-llm server -m model.gguf --host 0.0.0.0 --port 8080 -c 4096 -ngl all -cram 4096 --slot-save-path ./slots
+
+# Persist or reload a warm GPU/CPU slot across server restarts
+curl -X POST http://127.0.0.1:8080/slots/0?action=save -d '{"filename":"chat1.bin"}'
+curl -X POST http://127.0.0.1:8080/slots/0?action=restore -d '{"filename":"chat1.bin"}'
 
 # Measure prefill (pp) and decode (tg) tok/s
 tedd-llm bench -m model.gguf -p 512 -n 128 -r 3
@@ -427,8 +431,8 @@ for (int step = 0; step &lt; 64; step++)
 var sysTokens = weights.Tokenizer.Tokenize(systemPrompt, addBos: true);
 engine.ForwardTokens(seq, sysTokens, Span&lt;float&gt;.Empty, computeLogits: false);
 
-// Save compact FP16 KV + recurrent checkpoint to RAM
-byte[] checkpoint = engine.SerializeCheckpoint(seq, seq.TokenCount);
+// Save compact FP16 KV + recurrent checkpoint (portable across CPU &amp; Vulkan GPU)
+byte[] checkpoint = engine.SerializeCheckpoint(seq);
 
 // Fork an independent branch from the warm prefix
 using var branch = engine.ForkSequence(seq);
@@ -437,8 +441,8 @@ engine.ForwardTokens(branch, userTokens, logits, computeLogits: true);
 // Rewind non-recurrent KV sequence back to the system prompt in O(1)
 engine.RewindSequence(branch, sysTokens.Length);
 
-// Or restore a fresh sequence from the saved RAM checkpoint
-using var restored = engine.DeserializeCheckpoint(checkpoint, sysTokens.Length);</code></pre>
+// Upload saved chat history into an existing GPU/CPU slot (or allocate via DeserializeCheckpoint)
+engine.RestoreCheckpoint(branch, checkpoint);</code></pre>
         </div>
 
         <div class="code-window">
@@ -684,7 +688,8 @@ nextTokens[1] = samplers[1].Sample(batchLogits[1]);</code></pre>
         <p><strong>Runtime targets:</strong> Ships multi-targeted for <code>net8.0</code>, <code>net10.0</code>, and <code>net11.0</code>. .NET Framework is not supported.</p>
         <p><strong>Vulkan GPU offload:</strong> Requires a Vulkan 1.2 driver with Buffer Device Address support and sufficient VRAM for full offload. When unavailable, <code>VulkanComputeBackend.TryCreate</code> returns <code>null</code> and <code>LlmEngine</code> executes on CPU.</p>
         <p><strong>Shader compiler dependency:</strong> GLSL 450 compute shaders compile to SPIR-V 1.5 at runtime via <code>Silk.NET.Shaderc</code> and <code>Ahwoo.BRUTAL.ShaderC.Native</code>—no <code>llama.cpp</code> or <code>LLamaSharp</code> native binaries are used.</p>
-        <p><strong>Hybrid recurrent rewind:</strong> Models with recurrent layers (<code>qwen35</code> Gated DeltaNet and <code>lfm2</code> ShortConv) cannot partially rewind recurrent state in-place; fork from a saved checkpoint or reset to token 0.</p>
+        <p><strong>Prefix caching &amp; non-fusable chunks:</strong> Active slots and parked RAM/disk checkpoints are prefix-ordered (<code>0..N-1</code>) with RoPE rotations baked into cached keys. Resumed chats and shared prefixes upload straight to GPU VRAM or CPU RAM without re-prefilling, whereas independently cached non-prefix chunks cannot be concatenated without evaluating tokens after the shared prefix.</p>
+        <p><strong>Hybrid recurrent rewind:</strong> Models with recurrent layers (<code>qwen35</code> Gated DeltaNet and <code>lfm2</code> ShortConv) cannot rewind to arbitrary unsaved token offsets; save an <code>LlmRecurrentState</code> via <code>engine.SaveRecurrentState(seq)</code> (CPU or GPU), restore a checkpoint, or reset to token 0.</p>
         <p><strong>Differences from llama.cpp and Ollama:</strong> The sampling defaults differ, for example the repeat penalty (1.1 instead of 1.0). The presets <code>--compat ollama</code> and <code>--compat llama.cpp</code> select the sampling defaults of the other tool. On the CPU, all three tools store the KV cache as <code>f16</code> by default. For keys and values without rounding, select <code>f32</code> with <code>LlmEngineOptions.KvCacheType</code>, <code>-ctk f32</code>, or <code>OLLAMA_KV_CACHE_TYPE=f32</code>. This needs twice the memory for the KV cache. The Vulkan backend always uses <code>f32</code>. See the <a href="https://github.com/tedd/Tedd.LLM#differences-from-llamacpp-and-ollama">full comparison</a>.</p>
       </div>
     </section>

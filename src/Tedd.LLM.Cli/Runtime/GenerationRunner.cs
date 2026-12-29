@@ -19,6 +19,8 @@ public sealed class GenerationRequest
     public bool ParseSpecial { get; init; } = true;
     public bool IncludeSpecialInOutput { get; init; }
     public bool CachePrompt { get; init; } = true;
+    /// <summary>Optional preferred slot index (<c>-1</c> = automatic prefix selection).</summary>
+    public int PreferredSlot { get; init; } = -1;
     public int BatchSize { get; init; } = 512;
     /// <summary>Draft repeated text by n-gram lookup. Changes the speed only; ignored with GPU layers. With a draft model, only text that certainly repeats uses it.</summary>
     public bool Lookup { get; init; } = true;
@@ -163,7 +165,7 @@ public static class GenerationRunner
             if (slot == null)
             {
                 ppSw = Stopwatch.StartNew();
-                slot = model.Slots.Take(promptTokens, request.CachePrompt, out commonPrefix, out savePositions);
+                slot = model.Slots.Take(promptTokens, request.CachePrompt, out commonPrefix, out savePositions, request.PreferredSlot);
                 onSlot(slot);
                 seq = slot.Sequence;
                 offset = commonPrefix;
@@ -177,6 +179,11 @@ public static class GenerationRunner
             if (!request.CachePrompt) return;
             slot.Cached = new(promptTokens, offset);
             SequenceSlots.AddStates(slot, states);
+            if (isLast && engine.IsGpuActive && weights.Params.HasAnyRecurrentLayer && seq.TokenCount >= SequenceSlots.MinCopiedTokens
+                && !(slot.States is [.., var lastState] && seq.TokenCount - lastState.TokenCount < SequenceSlots.MinCopiedTokens))
+            {
+                SequenceSlots.AddStates(slot, [engine.SaveRecurrentState(seq)]);
+            }
         }
         do
         {

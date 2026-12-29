@@ -31,6 +31,7 @@ public sealed class ModelManager : IDisposable
     private readonly KvCacheSettings _kvCache;
     private readonly int? _parallel;
     private readonly bool? _repackWeights;
+    private readonly long? _cacheRamMib;
     private readonly object _gate = new();
     private readonly List<Place> _places = []; // Never more than _maxLoaded, and never two with the same key.
     private readonly List<Request> _waiting = []; // In the order of arrival.
@@ -68,7 +69,8 @@ public sealed class ModelManager : IDisposable
         int? defaultBatchThreads = null,
         KvCacheSettings kvCache = null,
         int? parallel = null,
-        bool? repackWeights = null)
+        bool? repackWeights = null,
+        long? cacheRamMib = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _defaultCtx = defaultCtx;
@@ -78,6 +80,7 @@ public sealed class ModelManager : IDisposable
         _kvCache = kvCache;
         _parallel = parallel;
         _repackWeights = repackWeights;
+        _cacheRamMib = cacheRamMib;
 
         var envMax = Environment.GetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS");
         _maxLoaded = int.TryParse(envMax, out var parsed) && parsed > 0 ? parsed : 1;
@@ -188,7 +191,7 @@ public sealed class ModelManager : IDisposable
     {
         var demand = request.Demand;
         Loading?.Invoke(demand.Entry);
-        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, keepAlive: null, _kvCache, _repackWeights, _parallel, Time, Draft, ShareLookup);
+        var model = LoadedModel.Load(demand.Entry, demand.Context, demand.GpuLayers, demand.Threads, _defaultBatchThreads, keepAlive: null, _kvCache, _repackWeights, _parallel, Time, Draft, ShareLookup, _cacheRamMib);
         var use = model.Use(freshlyLoaded: true);
         lock (_gate)
         {
